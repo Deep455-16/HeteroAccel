@@ -10,11 +10,11 @@ void register_default_backends(EngineOrchestrator& orch, const HardwareDetector&
     // HydroXL CPU backend
     BackendCapabilities cpu;
     cpu.backend_id = "hydroxl_cpu";
-    cpu.supported_quant_types = {0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17};
+    cpu.supported_quant_types = {0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15};
     cpu.supported_arch = {
         "llama", "qwen2", "qwen2_vl",
         "mistral", "mistral3",
-        "phi", "phi2", "phi3",
+        "phi2", "phi3",
         "gemma", "gemma2"
     };
     cpu.requires_cuda = false;
@@ -36,7 +36,7 @@ void register_default_backends(EngineOrchestrator& orch, const HardwareDetector&
         vk.supported_arch = {
             "llama", "qwen2", "qwen2_vl",
             "mistral", "mistral3",
-            "phi", "phi2", "phi3",
+            "phi2", "phi3",
             "gemma", "gemma2"
         };
         vk.requires_cuda = false;

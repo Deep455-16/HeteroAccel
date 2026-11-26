@@ -435,6 +435,26 @@ target_link_libraries(agr_hydroxl PUBLIC
 add_dependencies(agr_hydroxl agr_shaders)
 
 # =============================================================================
+# agr_compat - Phase 34: model compatibility registry & header-only GGUF validator
+# =============================================================================
+
+add_library(agr_compat STATIC
+    src/compat/CapabilityRegistry.cpp
+    src/compat/ModelValidator.cpp
+)
+
+target_include_directories(agr_compat PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(agr_compat PUBLIC
+    agr_hydroxl
+    agr_generation
+    agr_core
+    llama
+)
+
+# =============================================================================
 # agr_execution - Phase 15: Heterogeneous Execution Graph
 # =============================================================================
 
@@ -556,6 +576,7 @@ target_link_libraries(adaptive-gpu PRIVATE
     agr_profiler
     agr_primitives
     agr_hydroxl
+    agr_compat
     agr_orchestration
 )
 
@@ -737,6 +758,7 @@ target_include_directories(agr_orchestration PUBLIC
 
 target_link_libraries(agr_orchestration PUBLIC
     agr_hydroxl
+    agr_compat
     agr_execution
     agr_engine
     agr_llm

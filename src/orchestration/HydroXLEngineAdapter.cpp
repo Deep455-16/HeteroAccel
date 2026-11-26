@@ -2,6 +2,7 @@
 // Phase 21: Native HydroXL adapters implementing IInferenceEngine
 
 #include "orchestration/HydroXLEngineAdapter.h"
+#include "compat/ModelValidator.h"
 #include "generation/GenerationBudget.h"
 #include "hydroxl/GGUFLoader.h"
 #include "hydroxl/HydroXLOps.h"
@@ -55,6 +56,12 @@ bool HydroXLCpuEngineAdapter::initialize(const std::string& model_path, std::str
     tokenizer_    = std::make_unique<hydroxl::HydroXLTokenizer>();
     kv_cache_     = std::make_unique<hydroxl::HydroXLKVCache>();
     forward_pass_ = std::make_unique<hydroxl::HydroXLForwardPass>();
+
+    // Phase 34: header-only validation before any weight allocation.
+    if (std::string pre = compat::preflightError(model_path, /*hydroxl=*/true); !pre.empty()) {
+        error = pre;
+        return false;
+    }
 
     if (!model_->load(model_path)) {
         error = "Failed to load GGUF model: " + model_->lastError();
@@ -283,6 +290,13 @@ bool HydroXLVulkanEngineAdapter::initialize(const std::string& model_path, std::
 
     if (model_path.empty()) {
         error = "Model path is empty";
+        return false;
+    }
+
+    // Phase 34: header-only validation before Vulkan setup or any weight allocation.
+    if (std::string pre = compat::preflightError(model_path, /*hydroxl=*/true); !pre.empty()) {
+        error = pre;
+        is_ready_ = false;
         return false;
     }
 

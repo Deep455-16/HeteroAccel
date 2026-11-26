@@ -18,6 +18,9 @@
 #include "orchestration/HydroXLEngineAdapter.h"
 #include "orchestration/MemoryEstimator.h"
 #include "orchestration/IInferenceEngine.h"
+#include "orchestration/HardwareDetector.h"
+#include "compat/CapabilityRegistry.h"
+#include "compat/ModelValidator.h"
 
 #include <algorithm>
 #include <chrono>
@@ -344,6 +347,10 @@ void printUsage() {
     std::cout << "  adaptive-gpu analyze <path.gguf>                            Phase 12 capability analysis\n\n";
     std::cout << "Phase 13 commands:\n";
     std::cout << "  adaptive-gpu plan <path.gguf>                               Phase 13 execution plan\n\n";
+    std::cout << "Phase 34 commands:\n";
+    std::cout << "  adaptive-gpu model info <path.gguf> [--json]                Header-only model inspection\n";
+    std::cout << "  adaptive-gpu model validate <path.gguf> [--engine E] [--json]  Compatibility check (exit 0/2)\n";
+    std::cout << "  adaptive-gpu model matrix [--markdown|--json]               Supported architectures/quantizations\n\n";
     std::cout << "Phase 17 & 25 commands:\n";
     std::cout << "  adaptive-gpu hydroxl --model <path.gguf> [options]          Phase 17 HydroXL native inference engine\n";
     std::cout << "  adaptive-gpu infer --model <path.gguf> [options]            Phase 25 Orchestrated inference\n\n";
@@ -927,6 +934,88 @@ int runAnalyzeCommand(const std::vector<std::string>& args) {
     return 0;
 }
 
+// =============================================================================
+// Phase 34 — Model compatibility: model info | validate | matrix
+// =============================================================================
+void printModelUsage() {
+    std::cout << "adaptive-gpu model - model compatibility inspection (no weights are loaded)\n\n"
+              << "Usage:\n"
+              << "  adaptive-gpu model info <path.gguf> [--json]\n"
+              << "  adaptive-gpu model validate <path.gguf> [--engine hydroxl|llamacpp|all] [--n-ctx <N>]\n"
+              << "                              [--probe-llamacpp] [--json]\n"
+              << "  adaptive-gpu model matrix [--markdown|--json] [--output <file>]\n\n"
+              << "Exit codes (validate): 0 = usable by the selected engine(s), 2 = not usable, 1 = usage/IO error.\n";
+}
+
+int runModelCommand(const std::vector<std::string>& args) {
+    if (args.empty() || args[0] == "--help" || args[0] == "-h") {
+        printModelUsage();
+        return args.empty() ? 1 : 0;
+    }
+    const std::string sub = args[0];
+
+    if (sub == "matrix") {
+        bool json = false;
+        std::string out_file;
+        for (size_t i = 1; i < args.size(); ++i) {
+            if (args[i] == "--json") json = true;
+            else if (args[i] == "--markdown") json = false;
+            else if (args[i] == "--output" && i + 1 < args.size()) out_file = args[++i];
+            else { std::cerr << "Unknown option for 'model matrix': " << args[i] << "\n"; return 1; }
+        }
+        const auto& reg = compat::CapabilityRegistry::instance();
+        const std::string text = json ? reg.renderJson() : reg.renderMarkdown();
+        if (!out_file.empty()) {
+            std::ofstream f(out_file, std::ios::binary | std::ios::trunc);  // binary: keep LF endings
+            if (!f) { std::cerr << "Cannot write " << out_file << "\n"; return 1; }
+            f << text;
+        } else {
+            std::cout << text;
+        }
+        return 0;
+    }
+
+    if (sub != "info" && sub != "validate") {
+        std::cerr << "Unknown model subcommand: " << sub << "\n";
+        printModelUsage();
+        return 1;
+    }
+    if (args.size() < 2 || args[1].rfind("--", 0) == 0) {
+        std::cerr << "Usage: adaptive-gpu model " << sub << " <path.gguf> [options]\n";
+        return 1;
+    }
+
+    const std::string path = args[1];
+    bool json = false;
+    std::string engine = "all";
+    compat::ValidateOptions opt;
+    for (size_t i = 2; i < args.size(); ++i) {
+        if (args[i] == "--json") json = true;
+        else if (args[i] == "--engine" && i + 1 < args.size()) engine = args[++i];
+        else if (args[i] == "--n-ctx" && i + 1 < args.size()) opt.requested_ctx = static_cast<uint32_t>(std::stoul(args[++i]));
+        else if (args[i] == "--probe-llamacpp") opt.probe_llamacpp = true;
+        else { std::cerr << "Unknown option for 'model " << sub << "': " << args[i] << "\n"; return 1; }
+    }
+    if (engine != "hydroxl" && engine != "llamacpp" && engine != "all") {
+        std::cerr << "--engine must be hydroxl, llamacpp or all\n";
+        return 1;
+    }
+
+    auto& hw = orchestration::HardwareDetector::instance();
+    hw.detect();
+    opt.available_ram_bytes = static_cast<uint64_t>(hw.available_system_ram());
+
+    const compat::ValidationReport report = compat::validateModelFile(path, opt);
+    std::cout << (json ? report.toJson() : report.toText());
+    if (sub == "info") return 0;
+
+    bool ok = false;
+    if (engine == "hydroxl")       ok = report.usableBy("hydroxl_cpu");
+    else if (engine == "llamacpp") ok = report.usableBy("llamacpp");
+    else                           ok = report.usableBy("hydroxl_cpu") || report.usableBy("llamacpp");
+    return ok ? 0 : 2;
+}
+
 int runPlanCommand(const std::vector<std::string>& args) {
     if (args.empty()) {
         std::cerr << "Usage: adaptive-gpu plan <path_to_model.gguf>\n";
@@ -1395,6 +1484,11 @@ int main(int argc, char** argv) {
     if (args[0] == "plan") {
         std::vector<std::string> rest(args.begin() + 1, args.end());
         return runPlanCommand(rest);
+    }
+
+    if (args[0] == "model") {
+        std::vector<std::string> rest(args.begin() + 1, args.end());
+        return runModelCommand(rest);
     }
 
     if (args[0] == "residency") {

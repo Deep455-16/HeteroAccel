@@ -1,5 +1,6 @@
 // src/orchestration/LlamaCppEngineAdapter.cpp
 #include "orchestration/LlamaCppEngineAdapter.h"
+#include "compat/ModelValidator.h"
 #include "generation/GenerationBudget.h"
 
 #include <algorithm>
@@ -15,6 +16,13 @@ LlamaCppEngineAdapter::~LlamaCppEngineAdapter() { shutdown(); }
 bool LlamaCppEngineAdapter::initialize(const std::string& model_path, std::string& error) {
     std::lock_guard<std::mutex> lk(mu_);
     if (ready_) return true;
+
+    // Phase 34: header-only validation. Only file-level errors (bad magic,
+    // truncation, ...) block llama.cpp; HydroXL-specific verdicts do not apply.
+    if (std::string pre = compat::preflightError(model_path, /*hydroxl=*/false); !pre.empty()) {
+        error = pre;
+        return false;
+    }
 
     LlmConfig cfg;
     cfg.model_path         = model_path;

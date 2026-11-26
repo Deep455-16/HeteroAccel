@@ -388,3 +388,9 @@ agr_add_test(test_p33_response_quality           test_p33_response_quality.cpp)
 target_link_libraries(test_p33_response_quality PRIVATE agr_sdk)
 set_tests_properties(test_p33_response_quality PROPERTIES TIMEOUT 600)
 
+# Phase 34 - Model Compatibility, Format Support & Capability Registry
+agr_add_test(test_p34_model_compat               test_p34_model_compat.cpp)
+target_link_libraries(test_p34_model_compat PRIVATE agr_sdk agr_compat)
+target_compile_definitions(test_p34_model_compat PRIVATE AGR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+set_tests_properties(test_p34_model_compat PROPERTIES TIMEOUT 600)
+

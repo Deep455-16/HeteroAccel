@@ -284,6 +284,84 @@ inline uint32_t writeTinyLlama(const std::string& path, const TinyLlamaSpec& sp 
     return n_vocab;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 34: minimal reference encoders so fixtures can carry F16 / Q8_0 / Q4_0
+// weight tensors (norms and biases stay F32, as in real GGUF files).
+// F32 (default) is a plain memcpy, byte-identical to the previous behaviour.
+// ---------------------------------------------------------------------------
+enum : uint32_t { GGML_Q4_0 = 2, GGML_Q8_0 = 8 };
+
+inline uint16_t floatToHalf(float f) {
+    uint32_t x; std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t  e = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t m = x & 0x7FFFFFu;
+    if (e <= 0) {
+        if (e < -10) return static_cast<uint16_t>(sign);
+        m |= 0x800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - e);
+        uint32_t half = m >> shift;
+        if ((m >> (shift - 1)) & 1u) ++half;
+        return static_cast<uint16_t>(sign | half);
+    }
+    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    uint32_t half = (static_cast<uint32_t>(e) << 10) | (m >> 13);
+    if (m & 0x1000u) ++half;
+    return static_cast<uint16_t>(sign | half);
+}
+
+inline std::vector<uint8_t> encodeTensorData(const std::vector<float>& v, uint32_t type) {
+    std::vector<uint8_t> raw;
+    if (type == GGML_F16) {
+        raw.resize(v.size() * 2);
+        for (size_t i = 0; i < v.size(); ++i) {
+            const uint16_t h = floatToHalf(v[i]);
+            std::memcpy(raw.data() + i * 2, &h, 2);
+        }
+    } else if (type == GGML_Q8_0) {
+        const size_t nb = v.size() / 32;
+        raw.resize(nb * 34);
+        for (size_t b = 0; b < nb; ++b) {
+            float amax = 0.0f;
+            for (size_t j = 0; j < 32; ++j) amax = std::fmax(amax, std::fabs(v[b * 32 + j]));
+            const float d  = amax / 127.0f;
+            const float id = d != 0.0f ? 1.0f / d : 0.0f;
+            const uint16_t dh = floatToHalf(d);
+            uint8_t* out = raw.data() + b * 34;
+            std::memcpy(out, &dh, 2);
+            for (size_t j = 0; j < 32; ++j) {
+                out[2 + j] = static_cast<uint8_t>(static_cast<int8_t>(std::lround(v[b * 32 + j] * id)));
+            }
+        }
+    } else if (type == GGML_Q4_0) {
+        const size_t nb = v.size() / 32;
+        raw.resize(nb * 18);
+        for (size_t b = 0; b < nb; ++b) {
+            float amax = 0.0f, mx = 0.0f;
+            for (size_t j = 0; j < 32; ++j) {
+                const float a = std::fabs(v[b * 32 + j]);
+                if (a > amax) { amax = a; mx = v[b * 32 + j]; }
+            }
+            const float d  = mx / -8.0f;
+            const float id = d != 0.0f ? 1.0f / d : 0.0f;
+            const uint16_t dh = floatToHalf(d);
+            uint8_t* out = raw.data() + b * 18;
+            std::memcpy(out, &dh, 2);
+            for (size_t j = 0; j < 16; ++j) {
+                const float x0 = v[b * 32 + j] * id;
+                const float x1 = v[b * 32 + 16 + j] * id;
+                int q0 = static_cast<int>(x0 + 8.5f); if (q0 > 15) q0 = 15; if (q0 < 0) q0 = 0;
+                int q1 = static_cast<int>(x1 + 8.5f); if (q1 > 15) q1 = 15; if (q1 < 0) q1 = 0;
+                out[2 + j] = static_cast<uint8_t>(q0 | (q1 << 4));
+            }
+        }
+    } else {  // F32
+        raw.resize(v.size() * 4);
+        std::memcpy(raw.data(), v.data(), raw.size());
+    }
+    return raw;
+}
+
 // Universal architecture fixture generator (Phase 27)
 struct TinyArchSpec {
     std::string arch       = "llama"; // "llama", "mistral", "mistral3", "qwen2", "phi3", "gemma", "gemma2"
@@ -306,6 +384,7 @@ struct TinyArchSpec {
     uint32_t sliding_win   = 0;
     uint64_t seed          = 2027;
     float    weight_scale  = 0.08f;
+    uint32_t weight_type   = GGML_F32; // Phase 34: GGML_F32 | GGML_F16 | GGML_Q8_0 | GGML_Q4_0 for weight matrices
 };
 
 inline uint32_t writeTinyArchModel(const std::string& path, const TinyArchSpec& sp) {
@@ -377,7 +456,12 @@ inline uint32_t writeTinyArchModel(const std::string& path, const TinyArchSpec& 
     Rng rng(sp.seed);
     const float s = sp.weight_scale;
     auto mat = [&](const std::string& name, uint64_t in, uint64_t out) {
-        w.tensorF32(name, {in, out}, randomMatrix(rng, static_cast<size_t>(in * out), s));
+        auto vals = randomMatrix(rng, static_cast<size_t>(in * out), s);
+        if (sp.weight_type == GGML_F32) {
+            w.tensorF32(name, {in, out}, vals);
+        } else {
+            w.tensor(name, {in, out}, sp.weight_type, encodeTensorData(vals, sp.weight_type));
+        }
     };
     auto vec_rand = [&](const std::string& name, uint64_t n, float scale) {
         w.tensorF32(name, {n}, randomMatrix(rng, static_cast<size_t>(n), scale));
