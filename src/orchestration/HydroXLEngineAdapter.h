@@ -59,7 +59,7 @@ public:
     bool is_ready() const override;
 
 private:
-    bool forward_token(uint32_t token_id, uint32_t pos, std::vector<float>& logits, std::string& err);
+    bool forward_token(uint32_t token_id, uint32_t pos, std::vector<float>& logits, std::string& err, bool compute_logits = true);
 
     std::unique_ptr<hydroxl::HydroXLModel>       model_;
     std::unique_ptr<hydroxl::HydroXLTokenizer>   tokenizer_;

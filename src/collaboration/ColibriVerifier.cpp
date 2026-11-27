@@ -193,7 +193,20 @@ ColibriVerificationResult ColibriVerifier::verifyReport(
         return ver;
     }
 
-    // Filter individual claims: keep only non-empty, evidence-supported claims
+    // Filter individual claims: keep only non-empty, evidence-supported, query-relevant claims
+    const std::string query_lower = toLowerAscii(query);
+    const bool query_asks_model_arch =
+        query_lower.find("gguf") != std::string::npos ||
+        query_lower.find("metadata") != std::string::npos ||
+        query_lower.find("gqa") != std::string::npos ||
+        query_lower.find("grouped-query") != std::string::npos ||
+        query_lower.find("kv cache") != std::string::npos ||
+        query_lower.find("kv-cache") != std::string::npos ||
+        query_lower.find("attention") != std::string::npos ||
+        query_lower.find("transformer") != std::string::npos ||
+        query_lower.find("model") != std::string::npos ||
+        query_lower.find("vocab") != std::string::npos;
+
     for (const auto& claim : report.key_findings) {
         if (claim.empty()) {
             ver.rejected_claims.push_back("Empty claim rejected");
@@ -203,6 +216,13 @@ ColibriVerificationResult ColibriVerifier::verifyReport(
         const std::string cl = toLowerAscii(claim);
         if (cl.find("loop nesting depth 0") != std::string::npos && !has_algo_or_struct_signal && upstream_context.empty()) {
             ver.rejected_claims.push_back(claim);
+            continue;
+        }
+        if (!query_asks_model_arch &&
+            (cl.find("grouped-query attention") != std::string::npos ||
+             cl.find("gqa ") != std::string::npos ||
+             cl.find("gguf model profile") != std::string::npos)) {
+            ver.rejected_claims.push_back(claim + " [rejected: off-topic model metadata]");
             continue;
         }
         ver.verified_claims.push_back(claim);

@@ -95,7 +95,13 @@ bool LlamaCppEngineAdapter::run_stream(const InferenceRequest& req,
     result_out.output_token_ids  = r.output_token_ids;
     result_out.prompt_tokens     = r.prompt_tokens;
     result_out.output_tokens     = static_cast<int>(r.output_token_ids.size());
+    result_out.prompt_eval_ms    = r.prompt_eval_ms;
+    result_out.generation_ms     = r.generation_ms;
+    result_out.ttft_ms           = r.prompt_eval_ms + (r.output_token_ids.empty() ? 0.0 : (r.generation_ms / static_cast<double>(r.output_token_ids.size())));
     result_out.tokens_per_second = static_cast<float>(r.tokens_per_sec);
+    result_out.prompt_tokens_per_second = (r.prompt_eval_ms > 0.0 && r.prompt_tokens > 0)
+        ? static_cast<float>(static_cast<double>(r.prompt_tokens) / (r.prompt_eval_ms / 1000.0))
+        : 0.0f;
     result_out.finish_reason     = r.finish_reason;
     result_out.gpu_used          = (r.backend == "CUDA" || r.backend == "Vulkan");
     if (r.device_total_bytes > 0) {

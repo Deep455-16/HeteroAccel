@@ -95,6 +95,11 @@ public:
     // Memory footprint of all dequantized weights (bytes)
     size_t memoryBytes() const { return memory_bytes_; }
 
+    /// Phase 35: After HydroXLVulkanEngineAdapter uploads layer weights, output_norm,
+    /// and lm_head to device-local Vulkan buffers, release the duplicate host F32
+    /// copies while retaining token_embd and CPU-side biases/post-norms.
+    void releaseUploadedGpuWeights();
+
 private:
     bool loadHParams(GGUFLoader& gguf);
     bool loadTensor(GGUFLoader& gguf, const std::string& name,

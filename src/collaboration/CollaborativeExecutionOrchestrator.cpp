@@ -34,7 +34,9 @@ std::string CollaborativeResult::formatTelemetryReport() const {
         << ")\n";
     out << "Memory Budget   : " << (resource_telemetry.effective_ram_budget_bytes / (1024 * 1024))
         << " MB (Available RAM=" << (resource_telemetry.available_ram_bytes / (1024 * 1024))
-        << " MB, Est Peak Resident=" << (resource_telemetry.peak_resident_bytes / (1024 * 1024))
+        << " MB, Est Peak Resident=" << ((resource_telemetry.peak_resident_bytes > 0
+                                              ? resource_telemetry.peak_resident_bytes
+                                              : resource_telemetry.plan_estimated_peak_bytes) / (1024 * 1024))
         << " MB, Actual Process RSS=" << (resource_telemetry.actual_process_rss_bytes / (1024 * 1024))
         << " MB, Peak Process RSS=" << (resource_telemetry.actual_process_peak_rss_bytes / (1024 * 1024))
         << " MB, Loaded=" << resource_telemetry.models_loaded_count
@@ -90,6 +92,7 @@ std::string CollaborativeResult::formatTelemetryReport() const {
 
     out << "\n--- Validation & Fusion Metrics ---\n";
     out << "  Validation Passed : " << (fusion.validation_passed ? "YES" : "NO") << "\n";
+    out << "  Verification Level: " << verificationLevelToString(fusion.verification_level) << "\n";
     out << "  Overall Confidence: " << std::fixed << std::setprecision(2) << fusion.overall_confidence << "\n";
     out << "  Findings          : " << fusion.raw_findings_count << " raw -> "
         << fusion.deduplicated_findings_count << " deduplicated\n";
@@ -347,6 +350,10 @@ IntermediateResult CollaborativeExecutionOrchestrator::runEngineBackend(
     out.prompt_tokens = ires.prompt_tokens;
     out.tokens_generated = ires.output_tokens;
     out.tokens_per_second = ires.tokens_per_second;
+    out.prompt_tokens_per_second = ires.prompt_tokens_per_second;
+    out.prompt_eval_ms = ires.prompt_eval_ms;
+    out.generation_ms = ires.generation_ms;
+    out.ttft_ms = ires.ttft_ms;
     out.peak_memory_bytes = ires.peak_memory_bytes > 0 ? ires.peak_memory_bytes : est_bytes;
     out.gpu_used = ires.gpu_used;
     out.success = ires.success;
@@ -419,13 +426,18 @@ IntermediateResult CollaborativeExecutionOrchestrator::executeSingleTask(
     if (!res.success && req.allow_engine_fallback && !optional_colibri_unavailable &&
         !(req.cancel_flag && req.cancel_flag->load())) {
         std::string primary_eng_err = res.error;
+        const bool mem_budget_fail = (primary_eng_err.find("Memory budget exceeded") != std::string::npos);
         std::vector<std::pair<EngineId, std::string>> backup_candidates;
         if (task.assigned_engine == EngineId::HYDROXL) {
             backup_candidates.push_back({EngineId::LLAMA_CPP, "llamacpp_cpu"});
-            backup_candidates.push_back({EngineId::COLIBRI, "colibri_cpu"});
+            if (!mem_budget_fail) {
+                backup_candidates.push_back({EngineId::COLIBRI, "colibri_cpu"});
+            }
         } else if (task.assigned_engine == EngineId::LLAMA_CPP) {
             backup_candidates.push_back({EngineId::HYDROXL, "hydroxl_cpu"});
-            backup_candidates.push_back({EngineId::COLIBRI, "colibri_cpu"});
+            if (!mem_budget_fail) {
+                backup_candidates.push_back({EngineId::COLIBRI, "colibri_cpu"});
+            }
         } else {
             backup_candidates.push_back({EngineId::HYDROXL, "hydroxl_cpu"});
             backup_candidates.push_back({EngineId::LLAMA_CPP, "llamacpp_cpu"});
@@ -492,6 +504,7 @@ CollaborativeResult CollaborativeExecutionOrchestrator::executeStreaming(
 
     ensureEnginesRegistered();
     resource_mgr_.configureBudget(req.max_ram_budget_bytes);
+    resource_mgr_.beginExecutionSession();
 
     // 1. Planning & Task Decomposition
     auto t_plan0 = std::chrono::steady_clock::now();
@@ -628,11 +641,47 @@ CollaborativeResult CollaborativeExecutionOrchestrator::executeStreaming(
         }
     }
 
+    // Compute planned peak resident bytes across scheduled waves
+    size_t plan_estimated_peak_bytes = 0;
+    if (plan.memory_constrained_mode || plan.waves.empty()) {
+        for (const auto& t : result.tasks) {
+            if (t.estimated_memory_bytes > plan_estimated_peak_bytes) {
+                plan_estimated_peak_bytes = t.estimated_memory_bytes;
+            }
+        }
+    } else {
+        for (const auto& wave : plan.waves) {
+            size_t wave_bytes = 0;
+            std::vector<std::string> seen_backends;
+            for (const auto& tid : wave) {
+                for (const auto& t : result.tasks) {
+                    if (t.task_id == tid) {
+                        bool seen = false;
+                        for (const auto& sb : seen_backends) {
+                            if (sb == t.orchestrator_backend_id) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                        if (!seen) {
+                            seen_backends.push_back(t.orchestrator_backend_id);
+                            wave_bytes += t.estimated_memory_bytes;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (wave_bytes > plan_estimated_peak_bytes) {
+                plan_estimated_peak_bytes = wave_bytes;
+            }
+        }
+    }
+
     if (!any_completed) {
         result.success = false;
         result.error = first_err.empty() ? "All collaborative tasks failed" : first_err;
         result.resource_telemetry = resource_mgr_.telemetrySnapshot(
-            model_profile, plan.memory_constrained_mode, concurrent_wave_ran);
+            model_profile, plan.memory_constrained_mode, concurrent_wave_ran, plan_estimated_peak_bytes);
         return result;
     }
 
@@ -665,7 +714,7 @@ CollaborativeResult CollaborativeExecutionOrchestrator::executeStreaming(
     auto t_total1 = std::chrono::steady_clock::now();
     result.total_ms = std::chrono::duration<double, std::milli>(t_total1 - t_total0).count();
     result.resource_telemetry = resource_mgr_.telemetrySnapshot(
-        model_profile, plan.memory_constrained_mode, concurrent_wave_ran);
+        model_profile, plan.memory_constrained_mode, concurrent_wave_ran, plan_estimated_peak_bytes);
     result.success = true;
     return result;
 }

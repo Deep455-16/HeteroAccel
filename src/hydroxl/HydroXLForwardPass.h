@@ -42,10 +42,13 @@ public:
     bool isReady() const { return model_ && kv_cache_ && kv_cache_->isAllocated(); }
 
     /// Run one forward pass for the given token at position pos.
-    /// Fills logits[0..vocab_size-1].
+    /// When compute_logits is true (default), fills logits[0..vocab_size-1].
+    /// When compute_logits is false (non-final prefill tokens), updates the KV
+    /// cache across all layers and skips the final RMSNorm + LM-head matvec.
     /// Returns false on error. lastError() contains the reason.
     bool forward(uint32_t token_id, uint32_t pos,
-                 std::vector<float>& logits);
+                 std::vector<float>& logits,
+                 bool compute_logits = true);
 
     std::string lastError() const { return last_error_; }
 

@@ -435,5 +435,29 @@ bool HydroXLModel::load(const std::string& path) {
     return true;
 }
 
+void HydroXLModel::releaseUploadedGpuWeights() {
+    auto drop = [this](std::vector<float>& v) {
+        const size_t bytes = v.size() * sizeof(float);
+        if (memory_bytes_ >= bytes) memory_bytes_ -= bytes;
+        else memory_bytes_ = 0;
+        std::vector<float>().swap(v);
+    };
+    drop(output_norm_);
+    if (!lm_head_tied_) {
+        drop(lm_head_);
+    }
+    for (auto& w : layers_) {
+        drop(w.attn_norm);
+        drop(w.ffn_norm);
+        drop(w.attn_q);
+        drop(w.attn_k);
+        drop(w.attn_v);
+        drop(w.attn_out);
+        drop(w.ffn_gate);
+        drop(w.ffn_up);
+        drop(w.ffn_down);
+    }
+}
+
 } // namespace hydroxl
 } // namespace agr

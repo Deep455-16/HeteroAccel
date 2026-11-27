@@ -145,6 +145,10 @@ struct IntermediateResult {
     int         prompt_tokens = 0;
     int         tokens_generated = 0;
     float       tokens_per_second = 0.0f;
+    float       prompt_tokens_per_second = 0.0f;
+    double      prompt_eval_ms = 0.0;
+    double      generation_ms = 0.0;
+    double      ttft_ms = 0.0;
     double      execution_ms = 0.0;
     size_t      peak_memory_bytes = 0;
     bool        gpu_used = false;
@@ -159,6 +163,10 @@ struct IntermediateResult {
     bool        colibri_abstained = false;
     std::string colibri_abstention_reason;
     int         retries_used = 0;
+
+    // Phase 35: explicit verification level flags
+    bool        test_verified = false;
+    bool        benchmark_verified = false;
 };
 
 /// Single task node in the collaborative dependency DAG (Section 7).
@@ -207,6 +215,24 @@ struct EngineContributionSummary {
     size_t      peak_memory_bytes = 0;
 };
 
+/// Explicit verification semantics (Phase 35A Section 3).
+enum class VerificationLevel {
+    ANALYZED,
+    CROSS_ENGINE_VALIDATED,
+    TEST_VERIFIED,
+    BENCHMARK_VERIFIED
+};
+
+inline const char* verificationLevelToString(VerificationLevel v) noexcept {
+    switch (v) {
+        case VerificationLevel::ANALYZED:               return "ANALYZED";
+        case VerificationLevel::CROSS_ENGINE_VALIDATED: return "CROSS_ENGINE_VALIDATED";
+        case VerificationLevel::TEST_VERIFIED:          return "TEST_VERIFIED";
+        case VerificationLevel::BENCHMARK_VERIFIED:     return "BENCHMARK_VERIFIED";
+    }
+    return "ANALYZED";
+}
+
 /// Result validation and fusion report (Section 12).
 struct FusionReport {
     std::vector<std::string> deduplicated_findings;
@@ -218,6 +244,7 @@ struct FusionReport {
     int                      conflicts_detected = 0;
     bool                     validation_passed = false;
     float                    overall_confidence = 0.0f;
+    VerificationLevel        verification_level = VerificationLevel::ANALYZED;
     std::vector<EngineContributionSummary> engine_contributions;
     std::string              synthesized_response;
 
@@ -232,6 +259,7 @@ struct ResourceCoordinationTelemetry {
     size_t available_ram_bytes = 0;
     size_t effective_ram_budget_bytes = 0;
     size_t estimated_concurrent_neural_bytes = 0;
+    size_t plan_estimated_peak_bytes = 0;
     size_t peak_resident_bytes = 0;
     size_t actual_process_rss_bytes = 0;      ///< Actual OS process working-set RSS
     size_t actual_process_peak_rss_bytes = 0; ///< Actual OS process peak working-set RSS

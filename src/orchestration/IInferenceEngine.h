@@ -36,7 +36,11 @@ struct InferenceResult {
     std::string output_text;
     int prompt_tokens = 0;
     int output_tokens = 0;
+    double prompt_eval_ms = 0.0;
+    double generation_ms = 0.0;
+    double ttft_ms = 0.0;
     float tokens_per_second = 0.0f;
+    float prompt_tokens_per_second = 0.0f;
     size_t peak_memory_bytes = 0;
     bool gpu_used = false;
     std::string backend_used;

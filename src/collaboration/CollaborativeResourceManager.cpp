@@ -115,6 +115,26 @@ ModelMemoryProfile CollaborativeResourceManager::estimateModelMemory(
                     }
                 }
             }
+            bool tied_embeddings = (loader.findTensor("token_embd.weight") != nullptr &&
+                                    loader.findTensor("output.weight") == nullptr);
+            if (tied_embeddings) {
+                auto est = orchestration::MemoryEstimator::estimate(
+                    prof.n_layers, prof.n_embd, prof.n_heads, prof.n_kv_heads,
+                    prof.n_ff, prof.vocab_size, prof.n_ctx
+                );
+                const size_t tied_bytes = static_cast<size_t>(
+                    static_cast<double>(prof.vocab_size) * prof.n_embd * sizeof(float) * 1.15);
+                prof.hydroxl_estimated_bytes = (est.total_estimated > tied_bytes)
+                                                   ? (est.total_estimated - tied_bytes)
+                                                   : est.total_estimated;
+                size_t base_weights = prof.file_size_bytes > 0
+                                          ? prof.file_size_bytes
+                                          : (est.weights_bytes / 4);
+                prof.llamacpp_estimated_bytes = static_cast<size_t>(base_weights * 1.20) +
+                                                est.kv_cache_bytes +
+                                                (64ULL * 1024ULL * 1024ULL);
+                return prof;
+            }
         }
     }
 
@@ -137,6 +157,37 @@ ModelMemoryProfile CollaborativeResourceManager::estimateModelMemory(
 void CollaborativeResourceManager::configureBudget(size_t budget_bytes) {
     std::lock_guard<std::mutex> lk(mu_);
     configured_budget_bytes_ = budget_bytes;
+}
+
+void CollaborativeResourceManager::beginExecutionSession() {
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t budget = configured_budget_bytes_;
+    if (budget == 0) {
+        size_t avail = availableRamBytes();
+        budget = static_cast<size_t>(static_cast<double>(avail) * 0.80);
+    }
+    if (current_resident_bytes_ > budget) {
+        for (auto it = resident_.begin(); it != resident_.end();) {
+            if (it->second.is_heavy_neural) {
+                if (it->second.engine) {
+                    it->second.engine->shutdown();
+                }
+                if (current_resident_bytes_ >= it->second.estimated_bytes) {
+                    current_resident_bytes_ -= it->second.estimated_bytes;
+                } else {
+                    current_resident_bytes_ = 0;
+                }
+                models_evicted_count_++;
+                it = resident_.erase(it);
+                if (current_resident_bytes_ <= budget) {
+                    break;
+                }
+            } else {
+                ++it;
+            }
+        }
+    }
+    peak_resident_bytes_ = current_resident_bytes_;
 }
 
 size_t CollaborativeResourceManager::availableRamBytes() const {
@@ -291,6 +342,13 @@ std::shared_ptr<orchestration::IInferenceEngine> CollaborativeResourceManager::a
     }
 
     // 3. Instantiate via EngineOrchestrator
+    if (is_heavy && (current_resident_bytes_ + estimated_engine_bytes > budget)) {
+        error_out = "Memory budget exceeded for '" + orchestrator_backend_id +
+                    "': estimated footprint (" + std::to_string(estimated_engine_bytes / (1024 * 1024)) +
+                    " MB) exceeds effective RAM budget (" + std::to_string(budget / (1024 * 1024)) + " MB)";
+        return nullptr;
+    }
+
     auto& orch = orchestration::EngineOrchestrator::instance();
     orchestration::EngineOrchestrator::SelectionResult sel;
     sel.selected_backend = orchestrator_backend_id;
@@ -360,7 +418,8 @@ std::unique_lock<std::mutex> CollaborativeResourceManager::acquireGpuExecutionLo
 ResourceCoordinationTelemetry CollaborativeResourceManager::telemetrySnapshot(
     const ModelMemoryProfile& profile,
     bool memory_constrained_mode,
-    bool concurrent_wave_executed) const {
+    bool concurrent_wave_executed,
+    size_t plan_estimated_peak_bytes) const {
     std::lock_guard<std::mutex> lk(mu_);
     ResourceCoordinationTelemetry t;
     t.available_ram_bytes = availableRamBytes();
@@ -370,7 +429,8 @@ ResourceCoordinationTelemetry CollaborativeResourceManager::telemetrySnapshot(
     t.estimated_concurrent_neural_bytes = profile.hydroxl_estimated_bytes +
                                           profile.llamacpp_estimated_bytes +
                                           profile.colibri_estimated_bytes;
-    t.peak_resident_bytes = peak_resident_bytes_;
+    t.plan_estimated_peak_bytes = plan_estimated_peak_bytes;
+    t.peak_resident_bytes = (peak_resident_bytes_ > 0) ? peak_resident_bytes_ : plan_estimated_peak_bytes;
     t.actual_process_rss_bytes = currentProcessResidentBytes();
     t.actual_process_peak_rss_bytes = peakProcessResidentBytes();
     t.memory_constrained_mode = memory_constrained_mode;

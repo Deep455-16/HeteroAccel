@@ -243,7 +243,8 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
     uint32_t pos = 0;
 
     auto t_prefill0 = std::chrono::steady_clock::now();
-    for (hydroxl::TokenID tok : prompt_tokens) {
+    for (size_t pi = 0; pi < prompt_tokens.size(); ++pi) {
+        hydroxl::TokenID tok = prompt_tokens[pi];
         if (ctx.cancel_flag && ctx.cancel_flag->load()) {
             result.success = false;
             result.error   = "Cancelled during prefill";
@@ -255,7 +256,8 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
             result.error   = "Prompt exceeds max_seq_len";
             return result;
         }
-        if (!forward_pass_->forward(static_cast<uint32_t>(tok), pos, logits)) {
+        const bool is_last_prompt_tok = (pi + 1 == prompt_tokens.size());
+        if (!forward_pass_->forward(static_cast<uint32_t>(tok), pos, logits, is_last_prompt_tok)) {
             result.success = false;
             result.error   = "Forward pass failed: " + forward_pass_->lastError();
             return result;
@@ -318,14 +320,16 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
         // Streaming callback
         if (cb && !piece.empty()) cb(piece);
 
-        // Forward pass for the new token
-        if (!forward_pass_->forward(static_cast<uint32_t>(next_tok), pos, logits)) {
-            result.success = false;
-            result.error   = "Forward pass failed at token " + std::to_string(i)
-                           + ": " + forward_pass_->lastError();
-            return result;
+        // Forward pass for the new token (only needed if another token will be sampled)
+        if (i + 1 < max_new) {
+            if (!forward_pass_->forward(static_cast<uint32_t>(next_tok), pos, logits, true)) {
+                result.success = false;
+                result.error   = "Forward pass failed at token " + std::to_string(i)
+                               + ": " + forward_pass_->lastError();
+                return result;
+            }
+            ++pos;
         }
-        ++pos;
     }
     utf8_pending.clear();
     auto t_gen1 = std::chrono::steady_clock::now();

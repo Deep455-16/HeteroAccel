@@ -167,7 +167,10 @@ bool matvec(const float* A, const float* x, float* out,
     if (!A || !x || !out || m_rows == 0 || k_cols == 0) return false;
 
     // Small products are cheaper serially than the hand-off to worker threads.
-    constexpr size_t kParallelThresholdElems = 1u << 20;
+    // Phase 35: lowered from 1M to 64K elements so Qwen2.5-0.5B attention projections
+    // (attn_q/attn_out = 896x896 = 802,816, attn_k/attn_v = 128x896 = 114,688) execute
+    // across the worker pool instead of running single-threaded.
+    constexpr size_t kParallelThresholdElems = 1u << 16;
     const size_t elems = static_cast<size_t>(m_rows) * k_cols;
     if (elems >= kParallelThresholdElems) {
         auto& pool = ParallelPool::instance();
@@ -219,14 +222,33 @@ bool rope_apply_ext(float* q, uint32_t n_heads,
 
     uint32_t half = rope_dim / 2;
 
+    // Phase 35: precompute (cos, sin) once per rotary pair i in [0, half)
+    // instead of recomputing std::pow/cos/sin inside the per-head loop.
+    constexpr uint32_t kStackPairs = 128;
+    float cos_stack[kStackPairs];
+    float sin_stack[kStackPairs];
+    std::vector<float> cos_heap, sin_heap;
+    float* cos_tab = cos_stack;
+    float* sin_tab = sin_stack;
+    if (half > kStackPairs) {
+        cos_heap.resize(half);
+        sin_heap.resize(half);
+        cos_tab = cos_heap.data();
+        sin_tab = sin_heap.data();
+    }
+    for (uint32_t i = 0; i < half; ++i) {
+        float theta = freq_scale / std::pow(freq_base, static_cast<float>(2 * i) / static_cast<float>(rope_dim));
+        float angle = static_cast<float>(pos) * theta;
+        cos_tab[i] = std::cos(angle);
+        sin_tab[i] = std::sin(angle);
+    }
+
     auto rotate_heads = [&](float* buf, uint32_t count) {
         for (uint32_t h = 0; h < count; ++h) {
             float* hd = buf + static_cast<size_t>(h) * head_dim;
             for (uint32_t i = 0; i < half; ++i) {
-                float theta = freq_scale / std::pow(freq_base, static_cast<float>(2 * i) / static_cast<float>(rope_dim));
-                float angle = static_cast<float>(pos) * theta;
-                float cos_a = std::cos(angle);
-                float sin_a = std::sin(angle);
+                const float cos_a = cos_tab[i];
+                const float sin_a = sin_tab[i];
 
                 if (neox_style) {
                     float v0 = hd[i];

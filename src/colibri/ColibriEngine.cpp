@@ -336,6 +336,7 @@ ColibriAnalysisReport ColibriEngine::analyze(const std::string& query,
     ColibriAnalysisReport rep;
     std::string combined = query + "\n" + upstream_context;
     std::string lower = toLowerCopy(combined);
+    std::string query_lower = toLowerCopy(query);
 
     // 1. Classify task specialization
     bool has_code_markers = containsWordOrSubstr(lower, "for(") ||
@@ -480,8 +481,8 @@ ColibriAnalysisReport ColibriEngine::analyze(const std::string& query,
             "Replace tree-based std::map with std::unordered_map or flat sorted vector for O(1) average lookup.");
     }
 
-    if (containsWordOrSubstr(lower, "float") || containsWordOrSubstr(lower, "softmax") ||
-        containsWordOrSubstr(lower, "rmsnorm") || containsWordOrSubstr(lower, "quant")) {
+    if (containsWordOrSubstr(query_lower, "float") || containsWordOrSubstr(query_lower, "softmax") ||
+        containsWordOrSubstr(query_lower, "rmsnorm") || containsWordOrSubstr(query_lower, "quant")) {
         rep.key_findings.push_back(
             "Numerical precision & stability check: guard divisions with epsilon and subtract max logit before exp().");
         rep.supporting_evidence.push_back(
@@ -490,8 +491,22 @@ ColibriAnalysisReport ColibriEngine::analyze(const std::string& query,
             "Vectorize inner dot-product reductions with SIMD FMA or dispatch to Vulkan/CUDA compute kernels.");
     }
 
-    // 5. Include GGUF model architecture telemetry when a model is attached
-    if (model_loaded_ && !arch_.empty()) {
+    // 5. Include GGUF model architecture telemetry ONLY when the user query itself
+    // requests model/architecture/GGUF/GQA/attention/KV-cache inspection (prevents
+    // leaking "GQA 7:1" into unrelated algorithmic complexity analyses).
+    const bool query_asks_model_arch =
+        containsWordOrSubstr(query_lower, "gguf") ||
+        containsWordOrSubstr(query_lower, "metadata") ||
+        containsWordOrSubstr(query_lower, "gqa") ||
+        containsWordOrSubstr(query_lower, "grouped-query") ||
+        containsWordOrSubstr(query_lower, "kv cache") ||
+        containsWordOrSubstr(query_lower, "kv-cache") ||
+        containsWordOrSubstr(query_lower, "attention") ||
+        containsWordOrSubstr(query_lower, "head_count") ||
+        containsWordOrSubstr(query_lower, "transformer") ||
+        containsWordOrSubstr(query_lower, "model") ||
+        containsWordOrSubstr(query_lower, "vocab");
+    if (model_loaded_ && !arch_.empty() && (upstream_context.empty() || query_asks_model_arch)) {
         std::ostringstream oss;
         oss << "Attached GGUF model profile: arch=" << arch_
             << ", layers=" << n_layers_

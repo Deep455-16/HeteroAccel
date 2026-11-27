@@ -386,6 +386,20 @@ FusionReport ResultFusionEngine::fuse(
             ++completed_tasks;
             ++confident_tasks;
 
+            const std::string prompt_lower = toLowerCopy(original_prompt);
+            const bool query_asks_model_arch =
+                (category == QueryCategory::MODEL_METADATA_INSPECTION) ||
+                prompt_lower.find("gguf") != std::string::npos ||
+                prompt_lower.find("metadata") != std::string::npos ||
+                prompt_lower.find("gqa") != std::string::npos ||
+                prompt_lower.find("grouped-query") != std::string::npos ||
+                prompt_lower.find("kv cache") != std::string::npos ||
+                prompt_lower.find("kv-cache") != std::string::npos ||
+                prompt_lower.find("attention") != std::string::npos ||
+                prompt_lower.find("transformer") != std::string::npos ||
+                prompt_lower.find("model") != std::string::npos ||
+                prompt_lower.find("vocab") != std::string::npos;
+
             const bool accept_claims = task_validated && clean_conf >= 0.40f;
             for (const auto& f : t.output.key_findings) {
                 std::string clean = trimCopy(f);
@@ -393,6 +407,22 @@ FusionReport ResultFusionEngine::fuse(
                     if (!clean.empty()) {
                         report.rejected_claims.push_back("[" + eid + "] rejected degenerate claim: " + clean);
                     }
+                    continue;
+                }
+                const std::string clean_lower = toLowerCopy(clean);
+                if (!query_asks_model_arch &&
+                    (clean_lower.find("grouped-query attention") != std::string::npos ||
+                     clean_lower.find("gqa ") != std::string::npos ||
+                     clean_lower.find("gguf model profile") != std::string::npos)) {
+                    report.rejected_claims.push_back("[" + eid + "] rejected off-topic model metadata claim: " + clean);
+                    continue;
+                }
+                if (!t.output.benchmark_verified &&
+                    (clean_lower.find("benchmark-verified") != std::string::npos ||
+                     clean_lower.find("benchmark verified") != std::string::npos ||
+                     clean_lower.find("measured speedup") != std::string::npos)) {
+                    report.rejected_claims.push_back(
+                        "[" + eid + "] rejected unsubstantiated benchmark claim (no benchmark executed): " + clean);
                     continue;
                 }
                 if (!accept_claims) {
@@ -406,6 +436,12 @@ FusionReport ResultFusionEngine::fuse(
             for (const auto& ev : t.output.supporting_evidence) {
                 std::string clean_ev = trimCopy(ev);
                 if (!clean_ev.empty()) {
+                    const std::string ev_lower = toLowerCopy(clean_ev);
+                    if (!query_asks_model_arch &&
+                        (ev_lower.find("gguf model profile") != std::string::npos ||
+                         ev_lower.find("grouped-query attention") != std::string::npos)) {
+                        continue;
+                    }
                     report.supporting_evidence.push_back("[" + eid + "] " + clean_ev);
                 }
             }
@@ -600,11 +636,63 @@ FusionReport ResultFusionEngine::fuse(
                                     ? sanitizeConfidence(confidence_sum / static_cast<float>(confident_tasks))
                                     : 0.0f;
 
+    const bool has_unresolved_disagreement =
+        !report.preserved_disagreements.empty() && report.resolved_conflicts.empty();
+    if (has_unresolved_disagreement) {
+        report.overall_confidence = std::min(report.overall_confidence, 0.65f);
+    } else if (!report.resolved_conflicts.empty()) {
+        report.overall_confidence = std::min(report.overall_confidence, 0.85f);
+    }
+
+    bool any_benchmark_verified = false;
+    bool any_test_verified = false;
+    std::vector<std::string> distinct_validated_engines;
+    for (const auto& t : tasks) {
+        if (t.state != TaskState::COMPLETED || !t.output.success || t.output.colibri_abstained) continue;
+        if (!t.output.validated) continue;
+        std::string eid = t.output.engine_id.empty()
+                              ? std::string(engineIdToString(t.assigned_engine))
+                              : t.output.engine_id;
+        if (std::find(distinct_validated_engines.begin(), distinct_validated_engines.end(), eid) ==
+            distinct_validated_engines.end()) {
+            distinct_validated_engines.push_back(eid);
+        }
+        if (t.output.benchmark_verified) {
+            any_benchmark_verified = true;
+        }
+        if (t.output.test_verified) {
+            any_test_verified = true;
+        }
+    }
+    if (any_benchmark_verified && report.validation_passed && !has_unresolved_disagreement) {
+        report.verification_level = VerificationLevel::BENCHMARK_VERIFIED;
+    } else if (any_test_verified && !has_unresolved_disagreement) {
+        report.verification_level = VerificationLevel::TEST_VERIFIED;
+    } else if (distinct_validated_engines.size() >= 2 && !has_unresolved_disagreement && report.validation_passed) {
+        report.verification_level = VerificationLevel::CROSS_ENGINE_VALIDATED;
+    } else {
+        report.verification_level = VerificationLevel::ANALYZED;
+    }
+
     // 4. Synthesize one coherent, unified final response (never raw concatenation)
     std::string hydroxl_text, llamacpp_text;
     bool hydroxl_trustworthy = false, llamacpp_trustworthy = false;
     std::vector<std::string> colibri_highlights;
     std::string colibri_abstention;
+
+    const std::string prompt_lower_synth = toLowerCopy(original_prompt);
+    const bool query_asks_model_arch_synth =
+        (category == QueryCategory::MODEL_METADATA_INSPECTION) ||
+        prompt_lower_synth.find("gguf") != std::string::npos ||
+        prompt_lower_synth.find("metadata") != std::string::npos ||
+        prompt_lower_synth.find("gqa") != std::string::npos ||
+        prompt_lower_synth.find("grouped-query") != std::string::npos ||
+        prompt_lower_synth.find("kv cache") != std::string::npos ||
+        prompt_lower_synth.find("kv-cache") != std::string::npos ||
+        prompt_lower_synth.find("attention") != std::string::npos ||
+        prompt_lower_synth.find("transformer") != std::string::npos ||
+        prompt_lower_synth.find("model") != std::string::npos ||
+        prompt_lower_synth.find("vocab") != std::string::npos;
 
     for (const auto& t : tasks) {
         if (t.state != TaskState::COMPLETED || !t.output.success) continue;
@@ -620,7 +708,21 @@ FusionReport ResultFusionEngine::fuse(
             llamacpp_trustworthy = t.output.validated && sanitizeConfidence(t.output.confidence_score) >= 0.50f;
         } else if (t.assigned_engine == EngineId::COLIBRI) {
             for (const auto& f : t.output.key_findings) {
-                colibri_highlights.push_back(trimCopy(f));
+                std::string cf = trimCopy(f);
+                std::string cfl = toLowerCopy(cf);
+                if (!query_asks_model_arch_synth &&
+                    (cfl.find("grouped-query attention") != std::string::npos ||
+                     cfl.find("gqa ") != std::string::npos ||
+                     cfl.find("gguf model profile") != std::string::npos)) {
+                    continue;
+                }
+                if (!t.output.benchmark_verified &&
+                    (cfl.find("benchmark-verified") != std::string::npos ||
+                     cfl.find("benchmark verified") != std::string::npos ||
+                     cfl.find("measured speedup") != std::string::npos)) {
+                    continue;
+                }
+                colibri_highlights.push_back(cf);
             }
         }
     }
@@ -666,6 +768,7 @@ FusionReport ResultFusionEngine::fuse(
     synth << "\n3. Validation & Fusion Summary:\n";
     synth << "   - Validation Status: " << (report.validation_passed ? "VERIFIED" : "FLAGGED_WARNINGS")
           << " (Confidence: " << static_cast<int>( std::round(report.overall_confidence * 100.0f) ) << "%)\n";
+    synth << "   - Verification Level: " << verificationLevelToString(report.verification_level) << "\n";
     synth << "   - Findings Deduplicated: " << report.raw_findings_count
           << " raw -> " << report.deduplicated_findings_count << " unique\n";
     if (!report.resolved_conflicts.empty()) {

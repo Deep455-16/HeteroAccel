@@ -55,6 +55,10 @@ public:
     /// detected available system RAM.
     void configureBudget(size_t budget_bytes);
 
+    /// Resets per-execution peak residency tracking and evicts resident heavy
+    /// engines if they exceed the currently configured budget.
+    void beginExecutionSession();
+
     size_t availableRamBytes() const;
     size_t effectiveBudgetBytes() const;
 
@@ -91,7 +95,8 @@ public:
 
     ResourceCoordinationTelemetry telemetrySnapshot(const ModelMemoryProfile& profile,
                                                     bool memory_constrained_mode,
-                                                    bool concurrent_wave_executed) const;
+                                                    bool concurrent_wave_executed,
+                                                    size_t plan_estimated_peak_bytes = 0) const;
 
 private:
     struct ResidentEntry {

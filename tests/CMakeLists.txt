@@ -394,3 +394,9 @@ target_link_libraries(test_p34_model_compat PRIVATE agr_sdk agr_compat)
 target_compile_definitions(test_p34_model_compat PRIVATE AGR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 set_tests_properties(test_p34_model_compat PROPERTIES TIMEOUT 600)
 
+# Phase 35 & 35A - HydroXL Native Engine & Runtime Correctness/Performance Audit
+agr_add_test(test_p35_runtime_audit              test_p35_runtime_audit.cpp)
+target_link_libraries(test_p35_runtime_audit PRIVATE agr_sdk agr_compat)
+target_compile_definitions(test_p35_runtime_audit PRIVATE AGR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+set_tests_properties(test_p35_runtime_audit PROPERTIES TIMEOUT 600)
+

@@ -186,6 +186,7 @@ Every quantization type listed below is decoded by `HydroXLDequant` and verified
 | 32 | Final cross-validation, UTF-8 streaming stabilization, OS RSS telemetry & release | ✅ Implemented | Streaming UTF-8 codepoint buffer, single-line nested loop parser, selective 1-engine fast paths, anti-majority-vote fusion, 136/136 tests (`test_p32_release_validation`), [docs/PHASE_32_FINAL_ENGINEERING_REPORT.md](docs/PHASE_32_FINAL_ENGINEERING_REPORT.md). |
 | 33 | Response quality, generation budgets, prompt isolation & optional Colibri verification | Implemented + Build-tested + Runtime-tested | Central `GenerationBudget` task profiles, versioned `PromptRegistry` (`<data>` delimiting & control-token sanitization), optional `ColibriVerifier` abstention/relevance gate, evidence-driven fusion, constrained Python + semantic eval (`test_p33_response_quality`), 137/137 tests, [docs/PHASE_33_EVALUATION_REPORT.md](docs/PHASE_33_EVALUATION_REPORT.md). |
 | 34 | Model compatibility registry, GGUF preflight validation & `model` CLI | Implemented + Build-tested + Runtime-tested | 4-level `CapabilityRegistry` (`recognized`, `loadable`, `generates-correctly`, `performance-validated`), header-only `ModelValidator` preflight before allocation, 24 `(arch × quant)` smoke generation pairs, drift-checked [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md), `adaptive-gpu model info|validate|matrix`, 138/138 tests (`test_p34_model_compat`), [docs/PHASE_34_REPORT.md](docs/PHASE_34_REPORT.md). |
+| 35 / 35A | HydroXL native engine optimization, memory budget enforcement & runtime correctness audit | Implemented + Build-tested + Runtime-tested | Non-final prefill LM-head elimination (**3.09x faster TTFT**), multi-threaded attention `matvec` (**2.68x faster decode**), post-upload CPU weight release (`-1.89 GB`), pre-allocation memory budget gate, off-topic `GQA 7:1` & unsubstantiated benchmark claim rejection, `VerificationLevel` (`ANALYZED`, `CROSS_ENGINE_VALIDATED`, `TEST_VERIFIED`, `BENCHMARK_VERIFIED`), 139/139 tests (`test_p35_runtime_audit`), [docs/PHASE_35_RUNTIME_AUDIT_REPORT.md](docs/PHASE_35_RUNTIME_AUDIT_REPORT.md). |
 
 ---
 
@@ -530,8 +531,8 @@ ctest --test-dir build -C Release -R "test_p26|test_p27|test_p28|test_p29|test_p
 ├── examples/                 Public C (c_example.c) and C++ (cpp_example.cpp) consumer examples
 ├── python/                   Python ctypes bindings (heteroaccel.py) and unit tests
 ├── shaders/                  GLSL compute shaders compiled to SPIR-V at build time
-├── tests/                    138 automated CTest executables (Phases 1–34)
-├── docs/                     Architecture notes, benchmark reports, COMPATIBILITY_MATRIX.md, PHASE_32/33/34 reports
+├── tests/                    139 automated CTest executables (Phases 1–35)
+├── docs/                     Architecture notes, benchmark reports, COMPATIBILITY_MATRIX.md, PHASE_32/33/34/35 reports
 ├── LICENSE                   MIT License
 └── Security.md               Security policy and vulnerability reporting
 ```
@@ -570,6 +571,7 @@ ctest --test-dir build -C Release -R "test_p26|test_p27|test_p28|test_p29|test_p
 ## 🔗 Links
 
 - Repository: <https://github.com/Deep455-16/HeteroAccel>
+- Phase 35 & 35A Runtime Correctness & Performance Audit Report: [docs/PHASE_35_RUNTIME_AUDIT_REPORT.md](docs/PHASE_35_RUNTIME_AUDIT_REPORT.md)
 - Phase 34 Model Compatibility & Capability Registry Report: [docs/PHASE_34_REPORT.md](docs/PHASE_34_REPORT.md)
 - Auto-Generated Compatibility Matrix: [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md)
 - Phase 33 Response Quality & Evaluation Report: [docs/PHASE_33_EVALUATION_REPORT.md](docs/PHASE_33_EVALUATION_REPORT.md)

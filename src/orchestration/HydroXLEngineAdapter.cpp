@@ -137,16 +137,37 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
     kv_cache_->reset();
 
+    generation::Deadline deadline(req.time_budget_ms);
+
     std::vector<float> logits;
     uint32_t pos = 0;
 
-    for (auto tok : prompt_tokens) {
-        if (!forward_pass_->forward(static_cast<uint32_t>(tok), pos, logits)) {
+    auto t_prefill_start = std::chrono::steady_clock::now();
+    for (size_t pi = 0; pi < prompt_tokens.size(); ++pi) {
+        if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
+            res.success = false;
+            res.error = "Cancelled";
+            res.finish_reason = generation::finish::kCancelled;
+            return false;
+        }
+        if (deadline.expired()) {
+            res.success = true;
+            res.finish_reason = generation::finish::kTimeBudget;
+            return true;
+        }
+        const bool compute_logits = (pi + 1 == prompt_tokens.size());
+        if (!forward_pass_->forward(static_cast<uint32_t>(prompt_tokens[pi]), pos, logits, compute_logits)) {
             res.success = false;
             res.error = "Prefill failed: " + forward_pass_->lastError();
             return false;
         }
         ++pos;
+    }
+    auto t_prefill_end = std::chrono::steady_clock::now();
+    res.prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
+    if (res.prompt_eval_ms > 0.0 && res.prompt_tokens > 0) {
+        res.prompt_tokens_per_second = static_cast<float>(
+            static_cast<double>(res.prompt_tokens) / (res.prompt_eval_ms / 1000.0));
     }
 
     hydroxl::SamplerParams sp;
@@ -167,12 +188,13 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     std::string utf8_pending;
     int max_new = req.max_new_tokens > 0 ? req.max_new_tokens : 16;
 
-    generation::Deadline deadline(req.time_budget_ms);
     generation::StopSequenceFilter stop_filter(req.stop_sequences);
     std::string finish_reason = generation::finish::kMaxTokens;
     bool stop_hit = false;
 
     auto t_gen_start = std::chrono::steady_clock::now();
+    auto t_first_token = t_gen_start;
+    bool recorded_first_token = false;
     bool cancelled = false;
     for (int i = 0; i < max_new; ++i) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
@@ -197,6 +219,10 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
             static_cast<uint32_t>(logits.size()),
             recent_tokens
         );
+        if (!recorded_first_token) {
+            t_first_token = std::chrono::steady_clock::now();
+            recorded_first_token = true;
+        }
 
         if (tokenizer_->isEndOfGeneration(next_tok) || next_tok == hydroxl::TOKEN_INVALID) {
             finish_reason = generation::finish::kEos;
@@ -221,15 +247,17 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
             break;
         }
 
-        if (!forward_pass_->forward(static_cast<uint32_t>(next_tok), pos, logits)) {
-            res.success = false;
-            res.error = "Forward pass failed during generation: " + forward_pass_->lastError();
-            res.output_token_ids = out_ids;
-            res.output_text = out_text;
-            res.output_tokens = static_cast<int>(out_ids.size());
-            return false;
+        if (i + 1 < max_new) {
+            if (!forward_pass_->forward(static_cast<uint32_t>(next_tok), pos, logits, true)) {
+                res.success = false;
+                res.error = "Forward pass failed during generation: " + forward_pass_->lastError();
+                res.output_token_ids = out_ids;
+                res.output_text = out_text;
+                res.output_tokens = static_cast<int>(out_ids.size());
+                return false;
+            }
+            ++pos;
         }
-        ++pos;
     }
     if (!stop_hit && !cancelled) {
         const std::string tail = stop_filter.flush();
@@ -245,9 +273,18 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     res.output_text = out_text;
     res.output_tokens = static_cast<int>(out_ids.size());
     res.finish_reason = finish_reason;
+    res.generation_ms = std::chrono::duration<double, std::milli>(t_gen_end - t_gen_start).count();
+    res.ttft_ms = recorded_first_token
+        ? std::chrono::duration<double, std::milli>(t_first_token - t_prefill_start).count()
+        : res.prompt_eval_ms;
     double gen_sec = std::chrono::duration<double>(t_gen_end - t_gen_start).count();
-    if (gen_sec > 0.0 && res.output_tokens > 0) {
-        res.tokens_per_second = static_cast<float>(res.output_tokens / gen_sec);
+    if (res.output_tokens > 1 && gen_sec > 0.0) {
+        res.tokens_per_second = static_cast<float>(static_cast<double>(res.output_tokens - 1) / gen_sec);
+    } else if (res.output_tokens == 1) {
+        double total_sec = (res.prompt_eval_ms + res.generation_ms) / 1000.0;
+        if (total_sec > 0.0) {
+            res.tokens_per_second = static_cast<float>(1.0 / total_sec);
+        }
     }
     res.success = !cancelled;
     if (cancelled) {
@@ -440,6 +477,8 @@ bool HydroXLVulkanEngineAdapter::initialize(const std::string& model_path, std::
     ffn_out_.resize(n_embd);
     attn_scores_.resize(max_seq);
 
+    model_->releaseUploadedGpuWeights();
+
     model_path_ = model_path;
     is_ready_ = true;
     return true;
@@ -447,7 +486,8 @@ bool HydroXLVulkanEngineAdapter::initialize(const std::string& model_path, std::
 
 bool HydroXLVulkanEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
                                                std::vector<float>& logits,
-                                               std::string& err) {
+                                               std::string& err,
+                                               bool compute_logits) {
     if (!model_ || !kv_cache_ || !vk_ops_.isReady()) {
         err = "Model or Vulkan ops not ready";
         return false;
@@ -603,6 +643,10 @@ bool HydroXLVulkanEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
         }
     }
 
+    if (!compute_logits) {
+        return true;
+    }
+
     // Step 3: Final RMSNorm on GPU
     if (!vk_ops_.rmsnorm(hidden_.data(), "output_norm", normed_.data(), n_embd, hp.rms_norm_eps)) {
         err = "GPU final rmsnorm failed: " + vk_ops_.lastError();
@@ -670,17 +714,38 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
     kv_cache_->reset();
 
+    generation::Deadline deadline(req.time_budget_ms);
+
     std::vector<float> logits;
     std::string err;
     uint32_t pos = 0;
 
-    for (auto tok : prompt_tokens) {
-        if (!forward_token(static_cast<uint32_t>(tok), pos, logits, err)) {
+    auto t_prefill_start = std::chrono::steady_clock::now();
+    for (size_t pi = 0; pi < prompt_tokens.size(); ++pi) {
+        if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
+            res.success = false;
+            res.error = "Cancelled";
+            res.finish_reason = generation::finish::kCancelled;
+            return false;
+        }
+        if (deadline.expired()) {
+            res.success = true;
+            res.finish_reason = generation::finish::kTimeBudget;
+            return true;
+        }
+        const bool compute_logits = (pi + 1 == prompt_tokens.size());
+        if (!forward_token(static_cast<uint32_t>(prompt_tokens[pi]), pos, logits, err, compute_logits)) {
             res.success = false;
             res.error = "Prefill failed: " + err;
             return false;
         }
         ++pos;
+    }
+    auto t_prefill_end = std::chrono::steady_clock::now();
+    res.prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
+    if (res.prompt_eval_ms > 0.0 && res.prompt_tokens > 0) {
+        res.prompt_tokens_per_second = static_cast<float>(
+            static_cast<double>(res.prompt_tokens) / (res.prompt_eval_ms / 1000.0));
     }
 
     hydroxl::SamplerParams sp;
@@ -701,12 +766,13 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
     std::string utf8_pending;
     int max_new = req.max_new_tokens > 0 ? req.max_new_tokens : 16;
 
-    generation::Deadline deadline(req.time_budget_ms);
     generation::StopSequenceFilter stop_filter(req.stop_sequences);
     std::string finish_reason = generation::finish::kMaxTokens;
     bool stop_hit = false;
 
     auto t_gen_start = std::chrono::steady_clock::now();
+    auto t_first_token = t_gen_start;
+    bool recorded_first_token = false;
     bool cancelled = false;
     for (int i = 0; i < max_new; ++i) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
@@ -731,6 +797,10 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
             static_cast<uint32_t>(logits.size()),
             recent_tokens
         );
+        if (!recorded_first_token) {
+            t_first_token = std::chrono::steady_clock::now();
+            recorded_first_token = true;
+        }
 
         if (tokenizer_->isEndOfGeneration(next_tok) || next_tok == hydroxl::TOKEN_INVALID) {
             finish_reason = generation::finish::kEos;
@@ -755,15 +825,17 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
             break;
         }
 
-        if (!forward_token(static_cast<uint32_t>(next_tok), pos, logits, err)) {
-            res.success = false;
-            res.error = "Forward pass failed during generation: " + err;
-            res.output_token_ids = out_ids;
-            res.output_text = out_text;
-            res.output_tokens = static_cast<int>(out_ids.size());
-            return false;
+        if (i + 1 < max_new) {
+            if (!forward_token(static_cast<uint32_t>(next_tok), pos, logits, err, true)) {
+                res.success = false;
+                res.error = "Forward pass failed during generation: " + err;
+                res.output_token_ids = out_ids;
+                res.output_text = out_text;
+                res.output_tokens = static_cast<int>(out_ids.size());
+                return false;
+            }
+            ++pos;
         }
-        ++pos;
     }
     if (!stop_hit && !cancelled) {
         const std::string tail = stop_filter.flush();
@@ -779,9 +851,18 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
     res.output_text = out_text;
     res.output_tokens = static_cast<int>(out_ids.size());
     res.finish_reason = finish_reason;
+    res.generation_ms = std::chrono::duration<double, std::milli>(t_gen_end - t_gen_start).count();
+    res.ttft_ms = recorded_first_token
+        ? std::chrono::duration<double, std::milli>(t_first_token - t_prefill_start).count()
+        : res.prompt_eval_ms;
     double gen_sec = std::chrono::duration<double>(t_gen_end - t_gen_start).count();
-    if (gen_sec > 0.0 && res.output_tokens > 0) {
-        res.tokens_per_second = static_cast<float>(res.output_tokens / gen_sec);
+    if (res.output_tokens > 1 && gen_sec > 0.0) {
+        res.tokens_per_second = static_cast<float>(static_cast<double>(res.output_tokens - 1) / gen_sec);
+    } else if (res.output_tokens == 1) {
+        double total_sec = (res.prompt_eval_ms + res.generation_ms) / 1000.0;
+        if (total_sec > 0.0) {
+            res.tokens_per_second = static_cast<float>(1.0 / total_sec);
+        }
     }
     res.success = !cancelled;
     if (cancelled) {

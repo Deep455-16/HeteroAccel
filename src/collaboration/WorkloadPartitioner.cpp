@@ -358,6 +358,13 @@ PartitionPlan WorkloadPartitioner::createPlan(
         };
         std::string eng_reason, hw_reason;
         t_qa.assigned_engine = selectEngineForTask(t_qa.task_type, model_profile, eng_reason);
+        if (t_qa.assigned_engine == EngineId::HYDROXL &&
+            model_profile.hydroxl_estimated_bytes > resource_mgr.effectiveBudgetBytes() &&
+            model_profile.llamacpp_estimated_bytes <= resource_mgr.effectiveBudgetBytes()) {
+            t_qa.assigned_engine = EngineId::LLAMA_CPP;
+            eng_reason = "HydroXL F32 footprint exceeds effective RAM budget; routed to quantized llama.cpp";
+            plan.budget_warnings.push_back(eng_reason);
+        }
         t_qa.estimated_memory_bytes = (t_qa.assigned_engine == EngineId::HYDROXL)
                                           ? model_profile.hydroxl_estimated_bytes
                                           : model_profile.llamacpp_estimated_bytes;
@@ -450,7 +457,13 @@ PartitionPlan WorkloadPartitioner::createPlan(
         eng_reason1 = "requested context window n_ctx=" + std::to_string(req.n_ctx) +
                       " exceeds HydroXL default KV allocation limit (2048); reassigned to llama.cpp";
     }
+    t1.estimated_memory_bytes = (t1.assigned_engine == EngineId::HYDROXL)
+                                    ? model_profile.hydroxl_estimated_bytes
+                                    : model_profile.llamacpp_estimated_bytes;
     t2.assigned_engine = selectEngineForTask(t2.task_type, model_profile, eng_reason2);
+    t2.estimated_memory_bytes = (t2.assigned_engine == EngineId::HYDROXL)
+                                    ? model_profile.hydroxl_estimated_bytes
+                                    : model_profile.llamacpp_estimated_bytes;
     t3.assigned_engine = selectEngineForTask(t3.task_type, model_profile, eng_reason3);
 
     // Step 2: Hardware backend selection per engine
@@ -589,6 +602,38 @@ PartitionPlan WorkloadPartitioner::createPlan(
             plan.waves = {{"task_1_hydroxl", "task_2_llamacpp"}, {"task_3_colibri"}};
         } else {
             plan.waves = {{"task_1_hydroxl", "task_2_llamacpp"}};
+        }
+    }
+
+    // Recompute Wave 0 concurrent footprint from the actual scheduled Wave 0 engines
+    if (!plan.waves.empty()) {
+        size_t wave0_bytes = 0;
+        std::vector<std::string> counted_backends;
+        for (const auto& tid : plan.waves[0]) {
+            for (const auto& task : plan.tasks) {
+                if (task.task_id == tid) {
+                    bool seen = false;
+                    for (const auto& b : counted_backends) {
+                        if (b == task.orchestrator_backend_id) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) {
+                        counted_backends.push_back(task.orchestrator_backend_id);
+                        wave0_bytes += task.estimated_memory_bytes;
+                    }
+                    break;
+                }
+            }
+        }
+        const size_t eff_budget = resource_mgr.effectiveBudgetBytes();
+        plan.memory_constrained_mode = (wave0_bytes > eff_budget);
+        if (plan.memory_constrained_mode) {
+            plan.budget_warnings.push_back(
+                "Wave 0 concurrent footprint (" + std::to_string(wave0_bytes / (1024 * 1024)) +
+                " MB) exceeds effective RAM budget (" + std::to_string(eff_budget / (1024 * 1024)) +
+                " MB); enforcing sequential execution (ConcurrentWave=NO, MemoryConstrainedSwap=YES)");
         }
     }
 

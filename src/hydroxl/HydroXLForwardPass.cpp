@@ -19,7 +19,8 @@ void HydroXLForwardPass::attach(const HydroXLModel* model,
 }
 
 bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
-                                  std::vector<float>& logits) {
+                                  std::vector<float>& logits,
+                                  bool compute_logits) {
     if (!model_ || !kv_cache_) {
         last_error_ = "Forward pass not attached to model/cache";
         return false;
@@ -168,6 +169,10 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
 
         // --- 2j. Residual add (FFN) ---
         residual_add(hidden_.data(), ffn_out_.data(), n_embd);
+    }
+
+    if (!compute_logits) {
+        return true;
     }
 
     // ---- Step 3: Final RMSNorm ----
