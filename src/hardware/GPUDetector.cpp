@@ -6,6 +6,9 @@
 #include <cwchar>
 
 #if defined(_WIN32)
+    #ifndef NOMINMAX
+    #define NOMINMAX
+    #endif
     #include <windows.h>
     #include <dxgi1_4.h>
     #pragma comment(lib, "dxgi.lib")

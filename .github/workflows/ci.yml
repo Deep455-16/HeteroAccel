@@ -28,10 +28,58 @@ jobs:
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
           -DHETEROACCEL_ENABLE_VULKAN=OFF -DHETEROACCEL_ENABLE_CUDA=OFF
-      - name: Build
-        run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4
-      - name: Test
-        run: ctest --test-dir build -C ${{ env.BUILD_TYPE }} --output-on-failure --parallel 2
+      - name: Build (Linux)
+        if: matrix.os != 'windows-2022'
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4 2>&1 | tee build.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -E "fatal error|: error:|undefined reference|error C[0-9]+|error LNK[0-9]+" build.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
+      - name: Build (Windows)
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4 2>&1 | Tee-Object -FilePath build.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $errs = Select-String -Path build.log -Pattern 'error C\d+|error LNK\d+|fatal error|: error:|LINK : fatal error' | Select-Object -First 30
+            if (-not $errs) { $errs = Get-Content build.log | Select-Object -Last 25 }
+            foreach ($e in $errs) { Write-Host "::error::$($e.ToString())" }
+            exit $rc
+          }
+      - name: Test (Linux)
+        if: matrix.os != 'windows-2022'
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          ctest --test-dir build -C ${{ env.BUILD_TYPE }} --output-on-failure --parallel 2 2>&1 | tee ctest.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -E "\*\*\*Failed|The following tests FAILED|\[FAIL\]|^[0-9]+: " ctest.log | tail -n 40 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
+      - name: Test (Windows)
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          ctest --test-dir build -C ${{ env.BUILD_TYPE }} --output-on-failure --parallel 2 2>&1 | Tee-Object -FilePath ctest.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $errs = Select-String -Path ctest.log -Pattern '\*\*\*Failed|The following tests FAILED|\[FAIL\]|^\d+: ' | Select-Object -Last 40
+            if (-not $errs) { $errs = Get-Content ctest.log | Select-Object -Last 25 }
+            foreach ($e in $errs) { Write-Host "::error::$($e.ToString())" }
+            exit $rc
+          }
 
   cpu-macos:
     name: CPU-only (macos-14)
@@ -44,9 +92,29 @@ jobs:
           cmake -B build -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
           -DHETEROACCEL_ENABLE_VULKAN=OFF -DHETEROACCEL_ENABLE_CUDA=OFF
       - name: Build
-        run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4 2>&1 | tee build.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -E "fatal error|: error:|undefined reference" build.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
       - name: Test
-        run: ctest --test-dir build -C ${{ env.BUILD_TYPE }} --output-on-failure --parallel 2
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          ctest --test-dir build -C ${{ env.BUILD_TYPE }} --output-on-failure --parallel 2 2>&1 | tee ctest.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -E "\*\*\*Failed|The following tests FAILED|\[FAIL\]|^[0-9]+: " ctest.log | tail -n 40 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
 
   # ---------------------------------------------------------------------------
   # Vulkan-enabled builds. Hosted runners have NO physical GPU: Vulkan here is
@@ -69,9 +137,29 @@ jobs:
       - name: Configure
         run: cmake -B build -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} -DHETEROACCEL_ENABLE_VULKAN=ON
       - name: Build
-        run: cmake --build build --parallel 4
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          cmake --build build --parallel 4 2>&1 | tee build.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -E "fatal error|: error:|undefined reference" build.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
       - name: Test
-        run: ctest --test-dir build --output-on-failure --parallel 2
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          ctest --test-dir build --output-on-failure --parallel 2 2>&1 | tee ctest.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -E "\*\*\*Failed|The following tests FAILED|\[FAIL\]|^[0-9]+: " ctest.log | tail -n 40 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
 
   vulkan-windows:
     name: Vulkan build (Windows)
@@ -88,9 +176,29 @@ jobs:
       - name: Configure
         run: cmake -B build -DHETEROACCEL_ENABLE_VULKAN=ON
       - name: Build
-        run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4 2>&1 | Tee-Object -FilePath build.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $errs = Select-String -Path build.log -Pattern 'error C\d+|error LNK\d+|fatal error|: error:|LINK : fatal error' | Select-Object -First 30
+            if (-not $errs) { $errs = Get-Content build.log | Select-Object -Last 25 }
+            foreach ($e in $errs) { Write-Host "::error::$($e.ToString())" }
+            exit $rc
+          }
       - name: Test
-        run: ctest --test-dir build -C ${{ env.BUILD_TYPE }} --output-on-failure --parallel 2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          ctest --test-dir build -C ${{ env.BUILD_TYPE }} --output-on-failure --parallel 2 2>&1 | Tee-Object -FilePath ctest.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            $errs = Select-String -Path ctest.log -Pattern '\*\*\*Failed|The following tests FAILED|\[FAIL\]|^\d+: ' | Select-Object -Last 40
+            if (-not $errs) { $errs = Get-Content ctest.log | Select-Object -Last 25 }
+            foreach ($e in $errs) { Write-Host "::error::$($e.ToString())" }
+            exit $rc
+          }
 
   # ---------------------------------------------------------------------------
   # CUDA compilation (no GPU needed to compile). Runtime tests are exercised in
@@ -117,9 +225,29 @@ jobs:
           -DHETEROACCEL_CUDA_ARCHITECTURES="75"
           -DGGML_CUDA_FORCE_CUBLAS=ON -DGGML_CUDA_FA=OFF
       - name: Build
-        run: cmake --build build --parallel 4
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          cmake --build build --parallel 4 2>&1 | tee build.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -E "fatal error|: error:|undefined reference" build.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
       - name: Test
-        run: ctest --test-dir build --output-on-failure --parallel 2
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          ctest --test-dir build --output-on-failure --parallel 2 2>&1 | tee ctest.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -E "\*\*\*Failed|The following tests FAILED|\[FAIL\]|^[0-9]+: " ctest.log | tail -n 40 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit "$rc"
+          fi
 
   # ---------------------------------------------------------------------------
   # OPTIONAL: real NVIDIA GPU validation on a self-hosted runner. Requires a

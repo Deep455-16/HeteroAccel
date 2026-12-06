@@ -18,6 +18,7 @@
 #include "orchestration/HydroXLEngineAdapter.h"
 #include "orchestration/OrchestratorInit.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>

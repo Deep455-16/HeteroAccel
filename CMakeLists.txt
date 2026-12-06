@@ -139,7 +139,12 @@ endif()
 set(GGML_VULKAN          ${AGR_USE_VULKAN} CACHE BOOL "Enable Vulkan backend in ggml/llama.cpp" FORCE)
 
 # --- Phase 36: optional Apple Metal inference (macOS) ------------------------
-option(HETEROACCEL_ENABLE_METAL "Build Apple Metal backend (llama.cpp GGML_METAL + HydroXL Metal ops) on macOS" ${APPLE})
+if(APPLE)
+    set(_AGR_DEFAULT_METAL ON)
+else()
+    set(_AGR_DEFAULT_METAL OFF)
+endif()
+option(HETEROACCEL_ENABLE_METAL "Build Apple Metal backend (llama.cpp GGML_METAL + HydroXL Metal ops) on macOS" ${_AGR_DEFAULT_METAL})
 if(APPLE AND HETEROACCEL_ENABLE_METAL)
     enable_language(OBJC OBJCXX)
     find_library(METAL_FRAMEWORK Metal REQUIRED)

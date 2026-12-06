@@ -1,6 +1,7 @@
 // src/hydroxl/MetalTensorOpsStub.cpp
 #include "hydroxl/MetalTensorOps.h"
 #include <memory>
+#include <string>
 
 namespace agr {
 namespace hydroxl {

@@ -2,6 +2,8 @@
 // Phase 21 / Phase 27: Default Backend Registration
 
 #include "orchestration/OrchestratorInit.h"
+#include <string>
+#include <vector>
 
 namespace agr {
 namespace orchestration {
