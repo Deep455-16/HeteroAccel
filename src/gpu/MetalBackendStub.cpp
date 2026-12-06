@@ -1,5 +1,6 @@
 // src/gpu/MetalBackendStub.cpp
 #include "gpu/MetalBackend.h"
+#include <memory>
 
 namespace agr {
 

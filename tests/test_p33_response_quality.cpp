@@ -21,6 +21,7 @@
 #include "orchestration/HydroXLEngineAdapter.h"
 #include "orchestration/LlamaCppEngineAdapter.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -29,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <thread>

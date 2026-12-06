@@ -25,6 +25,8 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <iomanip>
 
 namespace agr {
@@ -38,7 +40,8 @@ static DeviceInfo::Vendor detectVendorFromIdOrName(uint32_t vendor_id, const std
     if (vendor_id == 0x106B) return DeviceInfo::Vendor::Apple;
 
     std::string lower = name;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (lower.find("intel") != std::string::npos) return DeviceInfo::Vendor::Intel;
     if (lower.find("nvidia") != std::string::npos || lower.find("geforce") != std::string::npos) return DeviceInfo::Vendor::NVIDIA;
     if (lower.find("amd") != std::string::npos || lower.find("radeon") != std::string::npos) return DeviceInfo::Vendor::AMD;

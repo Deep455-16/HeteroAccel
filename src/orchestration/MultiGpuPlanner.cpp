@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <map>
 #include <numeric>
 #include <sstream>
+#include <vector>
 
 namespace agr {
 namespace orchestration {

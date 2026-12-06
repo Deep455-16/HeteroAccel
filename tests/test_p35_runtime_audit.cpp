@@ -222,6 +222,30 @@ void installMockBackends(std::atomic<int>* active = nullptr, std::atomic<int>* p
             "CUDA implementation: O(log N) time, O(1) space.",
             active, peak);
     });
+    orch.register_engine_factory("cuda", [active, peak]() -> std::shared_ptr<orchestration::IInferenceEngine> {
+        return std::make_shared<CountingMockEngine>(
+            "cuda",
+            "CUDA implementation: O(log N) time, O(1) space.",
+            active, peak);
+    });
+    orch.register_engine_factory("hydroxl_metal", [active, peak]() -> std::shared_ptr<orchestration::IInferenceEngine> {
+        return std::make_shared<CountingMockEngine>(
+            "hydroxl_metal",
+            "Binary search divides the sorted range in half per step: O(log N) time, O(1) space.",
+            active, peak);
+    });
+    orch.register_engine_factory("metal", [active, peak]() -> std::shared_ptr<orchestration::IInferenceEngine> {
+        return std::make_shared<CountingMockEngine>(
+            "metal",
+            "Metal implementation: O(log N) time, O(1) space.",
+            active, peak);
+    });
+    orch.register_engine_factory("llamacpp_metal", [active, peak]() -> std::shared_ptr<orchestration::IInferenceEngine> {
+        return std::make_shared<CountingMockEngine>(
+            "llamacpp_metal",
+            "Metal implementation: O(log N) time, O(1) space.",
+            active, peak);
+    });
 }
 
 // 1. Memory Budget Exhaustion & Controlled Fallback
@@ -349,6 +373,9 @@ void testCancellationPropagation() {
         return std::make_shared<CancellingEngine>(&cancel_flag);
     });
     orch.register_engine_factory("hydroxl_vulkan", [&cancel_flag]() -> std::shared_ptr<orchestration::IInferenceEngine> {
+        return std::make_shared<CancellingEngine>(&cancel_flag);
+    });
+    orch.register_engine_factory("hydroxl_metal", [&cancel_flag]() -> std::shared_ptr<orchestration::IInferenceEngine> {
         return std::make_shared<CancellingEngine>(&cancel_flag);
     });
 

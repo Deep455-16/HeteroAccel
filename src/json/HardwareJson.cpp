@@ -1,4 +1,5 @@
 #include "json/HardwareJson.h"
+#include <cstdio>
 #include <sstream>
 
 namespace agr {

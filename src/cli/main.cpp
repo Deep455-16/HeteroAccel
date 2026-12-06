@@ -33,6 +33,7 @@
 #include "colibri/ColibriEngine.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <sstream>
 

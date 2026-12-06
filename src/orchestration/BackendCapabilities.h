@@ -4,6 +4,7 @@
 #pragma once
 
 #include "orchestration/HardwareDetector.h"
+#include <cctype>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -84,11 +85,13 @@ struct BackendCapabilities {
         if (required_ops.empty() || supported_ops.empty()) return true;
         for (const auto& req_op : required_ops) {
             std::string lr = req_op;
-            std::transform(lr.begin(), lr.end(), lr.begin(), ::tolower);
+            std::transform(lr.begin(), lr.end(), lr.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             bool found = false;
             for (const auto& sup_op : supported_ops) {
                 std::string ls = sup_op;
-                std::transform(ls.begin(), ls.end(), ls.begin(), ::tolower);
+                std::transform(ls.begin(), ls.end(), ls.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                 if (ls == lr) {
                     found = true;
                     break;
@@ -110,10 +113,12 @@ struct BackendCapabilities {
     bool supports_arch(const std::string& arch) const {
         if (arch.empty() || supported_arch.empty()) return true; // empty = wildcard
         std::string lower_arch = arch;
-        std::transform(lower_arch.begin(), lower_arch.end(), lower_arch.begin(), ::tolower);
+        std::transform(lower_arch.begin(), lower_arch.end(), lower_arch.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         for (const auto& a : supported_arch) {
             std::string lower_a = a;
-            std::transform(lower_a.begin(), lower_a.end(), lower_a.begin(), ::tolower);
+            std::transform(lower_a.begin(), lower_a.end(), lower_a.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             if (lower_a == lower_arch) return true;
         }
         return false;

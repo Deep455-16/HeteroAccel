@@ -96,14 +96,23 @@ int main() {
     if (hw.has_vulkan()) {
         EngineOrchestrator::SelectionRequest req;
         req.model_arch = "qwen2";
-        req.quant_type = 8; // Q8_0 supported by Vulkan and CPU, Vulkan throughput=1.5
+        req.quant_type = 8; // Q8_0 supported by Vulkan and CPU
         req.model_size_bytes = 100 * 1024 * 1024;
         req.allow_cpu_fallback = true;
 
         auto res = orch.select_backend(req);
         std::cout << "[INFO] Vulkan-compatible quant selection: " << res.selected_backend
                   << " (reason: " << res.reason << ")\n";
-        AGR_CHECK(res.selected_backend == "hydroxl_vulkan");
+        if (HardwareDetector::cuda_inference_compiled() && hw.has_cuda()) {
+            AGR_CHECK(res.selected_backend == "cuda");
+        } else if (HardwareDetector::metal_inference_compiled() && hw.has_metal()) {
+            AGR_CHECK(res.selected_backend == "metal");
+        } else if (hw.has_physical_vulkan_gpu()) {
+            AGR_CHECK(res.selected_backend == "hydroxl_vulkan");
+        } else {
+            // Software-emulated Vulkan (e.g. llvmpipe) must not outrank native CPU.
+            AGR_CHECK(res.selected_backend == "hydroxl_cpu");
+        }
     }
 
     // 3. Test forced_backend override
