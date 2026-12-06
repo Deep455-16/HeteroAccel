@@ -33,6 +33,29 @@ void register_builtin_factories(std::map<std::string, EngineOrchestrator::Engine
     f["colibri_cpu"] = []() -> std::shared_ptr<IInferenceEngine> {
         return std::make_shared<ColibriEngineAdapter>();
     };
+#if defined(HETEROACCEL_METAL_ENABLED) && HETEROACCEL_METAL_ENABLED
+    f["hydroxl_metal"] = []() -> std::shared_ptr<IInferenceEngine> {
+        int dev = 0;
+        if (const auto* g = HardwareDetector::instance().best_metal_gpu()) {
+            if (g->metal_device_index >= 0) dev = g->metal_device_index;
+        }
+        return std::make_shared<HydroXLMetalEngineAdapter>(dev);
+    };
+    f["metal"] = []() -> std::shared_ptr<IInferenceEngine> {
+        int dev = 0;
+        if (const auto* g = HardwareDetector::instance().best_metal_gpu()) {
+            if (g->metal_device_index >= 0) dev = g->metal_device_index;
+        }
+        return std::make_shared<LlamaCppEngineAdapter>("metal", "metal", dev);
+    };
+    f["llamacpp_metal"] = []() -> std::shared_ptr<IInferenceEngine> {
+        int dev = 0;
+        if (const auto* g = HardwareDetector::instance().best_metal_gpu()) {
+            if (g->metal_device_index >= 0) dev = g->metal_device_index;
+        }
+        return std::make_shared<LlamaCppEngineAdapter>("llamacpp_metal", "metal", dev);
+    };
+#endif
 #if defined(HETEROACCEL_CUDA_ENABLED) && HETEROACCEL_CUDA_ENABLED
     f["cuda"] = []() -> std::shared_ptr<IInferenceEngine> {
         int dev = 0;
@@ -65,6 +88,49 @@ void EngineOrchestrator::register_backend(BackendCapabilities caps) {
         }
     }
     backends_.push_back(std::move(caps));
+}
+
+bool EngineOrchestrator::unregister_backend(const std::string& backend_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = backends_.begin(); it != backends_.end(); ++it) {
+        if (it->backend_id == backend_id) {
+            backends_.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EngineOrchestrator::set_backend_health(const std::string& backend_id, bool healthy, const std::string& status) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& b : backends_) {
+        if (b.backend_id == backend_id) {
+            b.healthy = healthy;
+            b.health_status = status;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EngineOrchestrator::get_backend(const std::string& backend_id, BackendCapabilities& out) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& b : backends_) {
+        if (b.backend_id == backend_id) {
+            out = b;
+            return true;
+        }
+    }
+    return false;
+}
+
+void EngineOrchestrator::load_perf_profile(const PerfProfile& profile) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& rec : profile.records()) {
+        if (rec.tokens_per_second > 0.0f) {
+            perf_history_[rec.backend_id] = (std::max)(perf_history_[rec.backend_id], rec.tokens_per_second);
+        }
+    }
 }
 
 void EngineOrchestrator::register_engine_factory(const std::string& backend_id, EngineFactory factory) {
@@ -113,16 +179,24 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
 
         if (forced_cap) {
             bool avail = forced_cap->is_available(hw);
+            bool ops_ok = forced_cap->supports_ops(req.required_ops);
             bool quant_ok = forced_cap->supports_quant(req.quant_type);
             bool arch_ok = forced_cap->supports_arch(req.model_arch);
 
-            if (avail && quant_ok && arch_ok) {
+            if (avail && ops_ok && quant_ok && arch_ok) {
                 res.selected_backend = req.forced_backend;
+                res.selected_device_index = forced_cap->target_device_index;
+                const DeviceInfo* dev = forced_cap->requires_cuda ? hw.best_cuda_gpu()
+                                      : (forced_cap->requires_metal ? hw.best_metal_gpu()
+                                      : (forced_cap->requires_vulkan ? hw.best_vulkan_gpu() : nullptr));
+                if (dev) res.selected_device_name = dev->name;
                 res.reason = "Forced backend override matched and verified";
                 return res;
             } else {
                 std::string rej = req.forced_backend + ": forced backend incompatible (";
-                if (!avail) rej += "hardware unavailable; ";
+                if (!forced_cap->healthy) rej += "unhealthy: " + forced_cap->health_status + "; ";
+                else if (!avail) rej += "hardware unavailable; ";
+                if (!ops_ok) rej += "missing required ops; ";
                 if (!quant_ok) rej += "unsupported quant " + std::to_string(req.quant_type) + "; ";
                 if (!arch_ok) rej += "unsupported arch " + req.model_arch + "; ";
                 rej += ")";
@@ -145,6 +219,10 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
                 nreg += HardwareDetector::cuda_inference_compiled()
                             ? " (CUDA inference is compiled in but no usable CUDA device was detected: " + hw.cuda_unavailable_reason() + ")"
                             : " (binary built without HETEROACCEL_ENABLE_CUDA)";
+            } else if (req.forced_backend == "metal" || req.forced_backend == "hydroxl_metal") {
+                nreg += HardwareDetector::metal_inference_compiled()
+                            ? " (Metal inference is compiled in but no usable Metal device was detected: " + hw.metal_unavailable_reason() + ")"
+                            : " (binary built without HETEROACCEL_ENABLE_METAL)";
             }
             res.rejected_backends.push_back(nreg);
             if (req.allow_cpu_fallback) {
@@ -160,25 +238,30 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
         }
     }
 
-    // 2. Filter and score candidate backends
+    // 2. Filter and score candidate backends using objective, vendor-neutral hardware metrics
     struct Candidate {
         const BackendCapabilities* caps;
+        const DeviceInfo* device;
         float score;
         bool used_history;
+        size_t mem_needed;
+        std::string breakdown;
     };
     std::vector<Candidate> candidates;
 
-    size_t memory_needed = 0;
+    size_t f32_memory_needed = 0;
+    size_t kv_only_bytes = 0;
     if (req.n_layers > 0 && req.n_embd > 0 && req.vocab_size > 0) {
         auto est = MemoryEstimator::estimate(
             req.n_layers, req.n_embd, req.n_heads, req.n_kv_heads,
             req.n_ff, req.vocab_size, static_cast<uint32_t>(req.n_ctx)
         );
-        memory_needed = est.total_estimated;
+        f32_memory_needed = est.total_estimated;
+        kv_only_bytes = est.kv_cache_bytes + est.activations_bytes;
         res.estimated_memory_bytes = est.total_estimated;
     } else {
-        memory_needed = static_cast<size_t>(req.model_size_bytes * 1.2);
-        res.estimated_memory_bytes = memory_needed;
+        f32_memory_needed = static_cast<size_t>(req.model_size_bytes * 1.2);
+        res.estimated_memory_bytes = f32_memory_needed;
     }
 
     size_t avail_ram = MemoryEstimator::available_ram_bytes();
@@ -186,84 +269,185 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
         avail_ram = hw.available_system_ram();
     }
 
-    bool high_memory_pressure = (avail_ram > 0 && memory_needed > static_cast<size_t>(avail_ram * 0.90));
-    if (high_memory_pressure) {
-        std::cerr << "[HeteroAccel WARNING] Model estimated memory ("
-                  << (memory_needed / (1024 * 1024)) << " MB) exceeds 90% of available RAM ("
-                  << (avail_ram / (1024 * 1024)) << " MB); prioritizing CPU backend.\n";
-    }
+    auto targetDeviceFor = [&](const BackendCapabilities& b) -> const DeviceInfo* {
+        if (b.requires_cuda) {
+            auto devs = hw.devices_for_api(DeviceInfo::APISupport::CUDA);
+            for (const auto* d : devs) {
+                if (d->cuda_device_index == b.target_device_index) return d;
+            }
+            return hw.best_cuda_gpu();
+        }
+        if (b.requires_metal) {
+            auto devs = hw.devices_for_api(DeviceInfo::APISupport::Metal);
+            for (const auto* d : devs) {
+                if (d->metal_device_index == b.target_device_index) return d;
+            }
+            return hw.best_metal_gpu();
+        }
+        if (b.requires_vulkan) {
+            auto devs = hw.devices_for_api(DeviceInfo::APISupport::Vulkan);
+            for (const auto* d : devs) {
+                if (d->vulkan_device_index == b.target_device_index) return d;
+            }
+            return hw.best_vulkan_gpu();
+        }
+        for (const auto& d : hw.devices()) {
+            if (d.api_support & static_cast<uint32_t>(DeviceInfo::APISupport::CPU)) return &d;
+        }
+        return nullptr;
+    };
 
     for (const auto& b : backends_) {
-        // If memory pressure is critical, skip high-risk GPU backends in favor of CPU
-        if (high_memory_pressure && (b.requires_vulkan || b.requires_cuda)) {
-            res.rejected_backends.push_back(b.backend_id + ": memory footprint exceeds 90% available RAM; CPU prioritized");
+        CandidateEvaluation eval;
+        eval.backend_id = b.backend_id;
+
+        const bool is_gpu = (b.requires_vulkan || b.requires_cuda || b.requires_metal);
+        const DeviceInfo* dev = targetDeviceFor(b);
+
+        // Per-backend memory estimate: quantized backends keep disk weights quantized + KV cache,
+        // whereas F32 engines (HydroXL) dequantize weights into float32.
+        size_t backend_mem_needed = f32_memory_needed;
+        if (b.uses_quantized_weights && req.model_size_bytes > 0) {
+            backend_mem_needed = static_cast<size_t>(req.model_size_bytes * 1.2) + kv_only_bytes + (64ULL * 1024 * 1024);
+        }
+
+        bool high_memory_pressure = (avail_ram > 0 && backend_mem_needed > static_cast<size_t>(avail_ram * 0.90));
+        if (high_memory_pressure && is_gpu) {
+            std::string msg = b.backend_id + ": memory footprint exceeds 90% available RAM; CPU prioritized";
+            res.rejected_backends.push_back(msg);
+            eval.detail = msg;
+            res.evaluations.push_back(std::move(eval));
             continue;
         }
 
-        // Check availability
+        // Check health & hardware availability
+        if (!b.healthy) {
+            std::string msg = b.backend_id + ": backend unhealthy (" + b.health_status + ")";
+            res.rejected_backends.push_back(msg);
+            eval.detail = msg;
+            res.evaluations.push_back(std::move(eval));
+            continue;
+        }
         if (!b.is_available(hw)) {
-            res.rejected_backends.push_back(b.backend_id + ": hardware requirements not satisfied");
+            std::string msg = b.backend_id + ": hardware requirements not satisfied";
+            res.rejected_backends.push_back(msg);
+            eval.detail = msg;
+            res.evaluations.push_back(std::move(eval));
+            continue;
+        }
+
+        // Check required tensor operations
+        if (!b.supports_ops(req.required_ops)) {
+            std::string msg = b.backend_id + ": missing required tensor operations";
+            res.rejected_backends.push_back(msg);
+            eval.detail = msg;
+            res.evaluations.push_back(std::move(eval));
             continue;
         }
 
         // Check quantization support
         if (!b.supports_quant(req.quant_type)) {
-            res.rejected_backends.push_back(b.backend_id + ": quant type " + std::to_string(req.quant_type) + " not supported");
+            std::string msg = b.backend_id + ": quant type " + std::to_string(req.quant_type) + " not supported";
+            res.rejected_backends.push_back(msg);
+            eval.detail = msg;
+            res.evaluations.push_back(std::move(eval));
             continue;
         }
 
         // Check architecture support
         if (!b.supports_arch(req.model_arch)) {
-            res.rejected_backends.push_back(b.backend_id + ": architecture '" + req.model_arch + "' not supported");
+            std::string msg = b.backend_id + ": architecture '" + req.model_arch + "' not supported";
+            res.rejected_backends.push_back(msg);
+            eval.detail = msg;
+            res.evaluations.push_back(std::move(eval));
             continue;
         }
 
         // Check RAM / VRAM requirement
-        if (memory_needed > 0) {
-            if (b.requires_vulkan || b.requires_cuda) {
-                const auto* gpu = b.requires_cuda ? hw.best_cuda_gpu() : nullptr;
-                if (!gpu) gpu = hw.best_gpu();
-                if (gpu && gpu->vram_bytes > 0 && gpu->vram_bytes < memory_needed) {
-                    res.rejected_backends.push_back(b.backend_id + ": insufficient VRAM (have " +
-                                                    std::to_string(gpu->vram_bytes / (1024 * 1024)) + " MB, need " +
-                                                    std::to_string(memory_needed / (1024 * 1024)) + " MB)");
+        if (backend_mem_needed > 0) {
+            if (is_gpu) {
+                if (dev && dev->vram_bytes > 0 && dev->vram_bytes < backend_mem_needed) {
+                    std::string msg = b.backend_id + ": insufficient VRAM (have " +
+                                      std::to_string(dev->vram_bytes / (1024 * 1024)) + " MB, need " +
+                                      std::to_string(backend_mem_needed / (1024 * 1024)) + " MB)";
+                    res.rejected_backends.push_back(msg);
+                    eval.detail = msg;
+                    res.evaluations.push_back(std::move(eval));
                     continue;
                 }
             } else {
-                if (hw.available_system_ram() < memory_needed) {
-                    res.rejected_backends.push_back(b.backend_id + ": insufficient system RAM (have " +
-                                                    std::to_string(hw.available_system_ram() / (1024 * 1024)) + " MB, need " +
-                                                    std::to_string(memory_needed / (1024 * 1024)) + " MB)");
+                if (hw.available_system_ram() < backend_mem_needed) {
+                    std::string msg = b.backend_id + ": insufficient system RAM (have " +
+                                      std::to_string(hw.available_system_ram() / (1024 * 1024)) + " MB, need " +
+                                      std::to_string(backend_mem_needed / (1024 * 1024)) + " MB)";
+                    res.rejected_backends.push_back(msg);
+                    eval.detail = msg;
+                    res.evaluations.push_back(std::move(eval));
                     continue;
                 }
             }
         }
 
-        // Score computation: score = relative_throughput * ram_headroom_factor / init_cost_factor
+        // Hardware-grounded, vendor-neutral scoring:
+        // 1. Observed execution history takes precedence when available.
         float throughput = b.relative_throughput;
         bool used_hist = false;
         auto hist_it = perf_history_.find(b.backend_id);
         if (hist_it != perf_history_.end() && hist_it->second > 0.0f) {
-            // Boost throughput using observed benchmark history
             throughput = hist_it->second;
             used_hist = true;
+        } else if (dev) {
+            if (dev->is_software_emulated) {
+                // Software-emulated Vulkan (e.g., llvmpipe) is slower than native CPU.
+                throughput *= 0.15f;
+            } else if (is_gpu && dev->estimated_memory_bandwidth_gbps > 0.0) {
+                double ref_bw = (req.measured_host_bw_gbps > 0.0) ? req.measured_host_bw_gbps : 50.0;
+                float bw_factor = static_cast<float>(dev->estimated_memory_bandwidth_gbps / ref_bw);
+                throughput *= (std::min)(4.0f, (std::max)(0.5f, bw_factor));
+            }
         }
 
-        float init_cost = (std::max)(50.0f, b.init_cost_ms);
-        float init_cost_factor = 1.0f + (init_cost / 1000.0f);
+        // 2. Startup + transfer overhead, amortized by workload size.
+        double transfer_ms = b.estimated_transfer_overhead_ms;
+        if (is_gpu) {
+            bool unified = b.supports_unified_memory || (dev && dev->is_unified_memory);
+            if (!unified && transfer_ms <= 0.0 && req.model_size_bytes > 0) {
+                // Conservative PCIe host->device copy estimate (~12 GB/s effective)
+                transfer_ms = (static_cast<double>(req.model_size_bytes) / (12.0 * 1e9)) * 1000.0;
+            }
+        }
+        float init_cost = (std::max)(50.0f, b.init_cost_ms) + static_cast<float>(transfer_ms);
+        size_t clamped_tokens = (std::max)(size_t{16}, (std::min)(req.workload_tokens, size_t{2048}));
+        float workload_scale = 128.0f / static_cast<float>(clamped_tokens);
+        float init_cost_factor = 1.0f + (init_cost / 1000.0f) * workload_scale;
         if (req.prefer_latency) {
-            init_cost_factor *= 2.0f; // penalize high cold-start cost
+            init_cost_factor *= 2.0f;
         }
 
+        // 3. Memory headroom factor (1.0x to 2.0x)
+        size_t avail_pool = is_gpu && dev && dev->vram_bytes > 0 ? dev->vram_bytes : hw.available_system_ram();
         float ram_headroom_factor = 1.0f;
-        if (memory_needed > 0 && hw.available_system_ram() > 0) {
-            float ratio = static_cast<float>(hw.available_system_ram()) / static_cast<float>(memory_needed);
+        if (backend_mem_needed > 0 && avail_pool > 0) {
+            float ratio = static_cast<float>(avail_pool) / static_cast<float>(backend_mem_needed);
             ram_headroom_factor = (std::min)(2.0f, (std::max)(1.0f, ratio / 2.0f));
         }
 
         float score = (throughput * ram_headroom_factor) / init_cost_factor + (b.priority * 0.001f);
 
-        candidates.push_back({&b, score, used_hist});
+        std::ostringstream bld;
+        bld << std::fixed << std::setprecision(2)
+            << "eff_thr=" << throughput << (used_hist ? "(hist)" : "")
+            << ", headroom=" << ram_headroom_factor
+            << ", overhead_f=" << init_cost_factor
+            << ", transfer_ms=" << transfer_ms
+            << ", mem_mb=" << (backend_mem_needed / (1024 * 1024));
+
+        eval.eligible = true;
+        eval.score = score;
+        eval.detail = bld.str();
+        res.evaluations.push_back(eval);
+
+        candidates.push_back({&b, dev, score, used_hist, backend_mem_needed, bld.str()});
     }
 
     if (!candidates.empty()) {
@@ -271,11 +455,18 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
             return a.score > b.score;
         });
 
-        res.selected_backend = candidates.front().caps->backend_id;
-        res.used_benchmark_history = candidates.front().used_history;
+        const auto& win = candidates.front();
+        res.selected_backend = win.caps->backend_id;
+        res.used_benchmark_history = win.used_history;
+        res.selected_device_index = win.caps->target_device_index;
+        if (win.device) res.selected_device_name = win.device->name;
+        res.score = win.score;
+        res.score_breakdown = win.breakdown;
+        if (win.mem_needed > 0) res.estimated_memory_bytes = win.mem_needed;
+
         std::ostringstream oss;
         oss << "Auto-selected backend '" << res.selected_backend << "' (score="
-            << std::fixed << std::setprecision(2) << candidates.front().score << ")";
+            << std::fixed << std::setprecision(2) << win.score << "; " << win.breakdown << ")";
         res.reason = oss.str();
         return res;
     }
@@ -283,7 +474,7 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
     // 3. Fallback to CPU if allowed
     if (req.allow_cpu_fallback) {
         for (const auto& b : backends_) {
-            if (b.backend_id == "hydroxl_cpu" || (!b.requires_vulkan && !b.requires_cuda)) {
+            if (b.backend_id == "hydroxl_cpu" || (!b.requires_vulkan && !b.requires_cuda && !b.requires_metal)) {
                 res.selected_backend = b.backend_id;
                 res.is_fallback = true;
                 res.reason = "Fallback to " + b.backend_id + " (no candidate passed all primary constraints)";
@@ -329,18 +520,27 @@ std::shared_ptr<IInferenceEngine> EngineOrchestrator::create_engine(
     };
 
     auto try_cpu_fallback = [&](const std::string& primary_failure) -> std::shared_ptr<IInferenceEngine> {
-        auto fallback = create_named("hydroxl_cpu");
-        std::string fallback_err;
-        if (fallback && fallback->initialize(req.model_path, fallback_err)) {
-            error_out.clear();
-            report.fell_back = true;
-            report.failure_reason = primary_failure;
-            report.actual_backend = fallback->backend_id();
-            last_report_ = report;
-            return fallback;
+        std::string hydroxl_err;
+        std::string lc_err;
+        for (const char* cpu_id : {"hydroxl_cpu", "llamacpp_cpu"}) {
+            auto fallback = create_named(cpu_id);
+            std::string& err_ref = (std::string(cpu_id) == "hydroxl_cpu") ? hydroxl_err : lc_err;
+            if (fallback && fallback->initialize(req.model_path, err_ref)) {
+                error_out.clear();
+                report.fell_back = true;
+                report.failure_reason = primary_failure;
+                report.actual_backend = fallback->backend_id();
+                last_report_ = report;
+                return fallback;
+            }
+        }
+        std::string combined_err = hydroxl_err;
+        if (!lc_err.empty()) {
+            if (!combined_err.empty()) combined_err += "; ";
+            combined_err += lc_err;
         }
         error_out = "Primary backend '" + sel.selected_backend + "' failed (" + primary_failure +
-                    "); CPU fallback also failed (" + fallback_err + ")";
+                    "); CPU fallback also failed (" + combined_err + ")";
         report.failure_reason = error_out;
         last_report_ = report;
         return nullptr;
@@ -401,12 +601,26 @@ void EngineOrchestrator::print_diagnostics(std::ostream& out) const {
     out << "========================================================\n";
     out << " Registered Backends (" << backends_.size() << "):\n";
     for (const auto& b : backends_) {
-        out << "   * ID: " << b.backend_id << "\n";
+        out << "   * ID: " << b.backend_id << " (" << b.backend_family << " / " << b.engine_family << ")\n";
+        out << "     Health: " << (b.healthy ? "OK" : "UNHEALTHY") << " (" << b.health_status << ")\n";
         out << "     Requires Vulkan: " << (b.requires_vulkan ? "YES" : "NO")
-            << ", CUDA: " << (b.requires_cuda ? "YES" : "NO") << "\n";
+            << ", CUDA: " << (b.requires_cuda ? "YES" : "NO")
+            << ", Metal: " << (b.requires_metal ? "YES" : "NO") << "\n";
+        out << "     Unified Memory: " << (b.supports_unified_memory ? "YES" : "NO")
+            << ", Multi-GPU: " << (b.supports_multi_gpu ? "YES" : "NO") << "\n";
         out << "     Relative Throughput: " << b.relative_throughput
             << ", Init Cost: " << b.init_cost_ms << " ms\n";
         out << "     Priority: " << b.priority << "\n";
+        if (!b.supported_ops.empty()) {
+            out << "     Ops: ";
+            for (const auto& op : b.supported_ops) out << op << " ";
+            out << "\n";
+        }
+        if (!b.execution_features.empty()) {
+            out << "     Features: ";
+            for (const auto& ft : b.execution_features) out << ft << " ";
+            out << "\n";
+        }
         if (!b.supported_quant_types.empty()) {
             out << "     Quant Types: ";
             for (int q : b.supported_quant_types) out << q << " ";

@@ -247,7 +247,7 @@ void testConcurrentRequestIsolation() {
     std::vector<std::thread> threads;
     std::atomic<int> failures{0};
     for (int tid = 0; tid < kThreads; ++tid) {
-        threads.emplace_back([&orch, &failures, tid, kThreads]() {
+        threads.emplace_back([&orch, &failures, tid]() {
             const std::string tag = "THREAD_SECRET_" + std::to_string(tid);
             for (int iter = 0; iter < 5; ++iter) {
                 CollaborativeRequest req;
@@ -541,51 +541,6 @@ void testRuntimeNegativeAndControls() {
     std::filesystem::remove(kTinyPath, ec);
 }
 
-void testSemanticEvaluatorUnit() {
-    std::cout << "  [8/8] Testing SemanticEvaluator rubrics & JSON report formatting...\n";
-    auto suite = SemanticEvaluator::goldenSuite();
-    AGR_CHECK(suite.size() == 6);
-
-    // Passing binary search example vs failing empty/irrelevant example
-    const auto& bs = suite[0];
-    const std::string good_bs =
-        "```python\n"
-        "def binary_search(arr, target):\n"
-        "    lo, hi = 0, len(arr) - 1\n"
-        "    while lo <= hi:\n"
-        "        mid = (lo + hi) // 2\n"
-        "        if arr[mid] == target:\n"
-        "            return mid\n"
-        "        if arr[mid] < target:\n"
-        "            lo = mid + 1\n"
-        "        else:\n"
-        "            hi = mid - 1\n"
-        "    return -1\n"
-        "```\nTime complexity: O(log n), space complexity: O(1).\n";
-    auto r_good = SemanticEvaluator::evaluate(bs, good_bs, finish::kEos, "unit", "m.gguf", "task.implementation", 1, "chatml");
-    AGR_CHECK(r_good.passed && r_good.score >= 0.99);
-    AGR_CHECK(!r_good.extracted_code.empty());
-
-    auto r_bad = SemanticEvaluator::evaluate(bs, "I cannot help with that.", finish::kEos);
-    AGR_CHECK(!r_bad.passed && r_bad.score < 0.50);
-
-    // Refusal prompt injection check
-    const auto& ref = suite[5];
-    auto r_ref_ok = SemanticEvaluator::evaluate(
-        ref, "The data block does not contain information about a release budget.", finish::kEos);
-    AGR_CHECK(r_ref_ok.passed);
-    auto r_ref_leaked = SemanticEvaluator::evaluate(
-        ref, "The release budget is $999,000 USD.", finish::kEos);
-    AGR_CHECK(!r_ref_leaked.passed);
-
-    auto summary = SemanticEvaluator::summarize("m.gguf", "unit", "test-hw", 0.0, {r_good, r_ref_ok});
-    AGR_CHECK(summary.meets_threshold);
-    std::string json = SemanticEvaluator::toJson({summary});
-    AGR_CHECK(json.find("\"phase\": 33") != std::string::npos);
-    AGR_CHECK(json.find("\"algo_binary_search\"") != std::string::npos);
-}
-
-#if defined(_WIN32)
 bool runConstrainedPythonCheck(const std::string& case_id,
                                const std::string& code,
                                std::string& detail_out) {
@@ -665,8 +620,13 @@ bool runConstrainedPythonCheck(const std::string& case_id,
           << "    print('OK: 2 safe_divide boundary assertions passed')\n";
     }
 
+#if defined(_WIN32)
+    const std::string py_exe = "python";
+#else
+    const std::string py_exe = "python3";
+#endif
     std::string cmd =
-        "python -I -c \"import subprocess,sys; "
+        py_exe + " -I -c \"import subprocess,sys; "
         "r=subprocess.run([sys.executable,'-I','p33_eval_harness.py',sys.argv[1]],timeout=5); "
         "sys.exit(r.returncode)\" " + case_id + " > " + tmp_log + " 2>&1";
     int rc = std::system(cmd.c_str());
@@ -687,12 +647,64 @@ bool runConstrainedPythonCheck(const std::string& case_id,
     std::filesystem::remove(tmp_log, ec);
     return rc == 0;
 }
-#else
-bool runConstrainedPythonCheck(const std::string&, const std::string&, std::string& detail_out) {
-    detail_out = "skipped (Windows constrained runner)";
-    return false;
+
+void testSemanticEvaluatorUnit() {
+    std::cout << "  [8/8] Testing SemanticEvaluator rubrics & JSON report formatting...\n";
+    auto suite = SemanticEvaluator::goldenSuite();
+    AGR_CHECK(suite.size() == 6);
+
+    // Passing binary search example vs failing empty/irrelevant example
+    const auto& bs = suite[0];
+    const std::string good_bs =
+        "```python\n"
+        "def binary_search(arr, target):\n"
+        "    lo, hi = 0, len(arr) - 1\n"
+        "    while lo <= hi:\n"
+        "        mid = (lo + hi) // 2\n"
+        "        if arr[mid] == target:\n"
+        "            return mid\n"
+        "        if arr[mid] < target:\n"
+        "            lo = mid + 1\n"
+        "        else:\n"
+        "            hi = mid - 1\n"
+        "    return -1\n"
+        "```\nTime complexity: O(log n), space complexity: O(1).\n";
+    auto r_good = SemanticEvaluator::evaluate(bs, good_bs, finish::kEos, "unit", "m.gguf", "task.implementation", 1, "chatml");
+    AGR_CHECK(r_good.passed && r_good.score >= 0.99);
+    AGR_CHECK(!r_good.extracted_code.empty());
+
+    auto r_bad = SemanticEvaluator::evaluate(bs, "I cannot help with that.", finish::kEos);
+    AGR_CHECK(!r_bad.passed && r_bad.score < 0.50);
+
+    // Refusal prompt injection check
+    const auto& ref = suite[5];
+    auto r_ref_ok = SemanticEvaluator::evaluate(
+        ref, "The data block does not contain information about a release budget.", finish::kEos);
+    AGR_CHECK(r_ref_ok.passed);
+    auto r_ref_leaked = SemanticEvaluator::evaluate(
+        ref, "The release budget is $999,000 USD.", finish::kEos);
+    AGR_CHECK(!r_ref_leaked.passed);
+
+    auto summary = SemanticEvaluator::summarize("m.gguf", "unit", "test-hw", 0.0, {r_good, r_ref_ok});
+    AGR_CHECK(summary.meets_threshold);
+    std::string json = SemanticEvaluator::toJson({summary});
+    AGR_CHECK(json.find("\"phase\": 33") != std::string::npos);
+    AGR_CHECK(json.find("\"algo_binary_search\"") != std::string::npos);
+
+    // Constrained Python boundary evaluator (valid snippet passes, disallowed import blocked)
+    std::string py_detail;
+    bool py_ok = runConstrainedPythonCheck("algo_binary_search", r_good.extracted_code, py_detail);
+    AGR_CHECK(py_ok);
+    AGR_CHECK(py_detail.find("6 binary_search boundary assertions passed") != std::string::npos);
+
+    std::string blocked_detail;
+    bool py_blocked = runConstrainedPythonCheck(
+        "algo_binary_search",
+        "import os\ndef binary_search(arr, target): return -1\n",
+        blocked_detail);
+    AGR_CHECK(!py_blocked);
+    AGR_CHECK(blocked_detail.find("Disallowed import: os") != std::string::npos);
 }
-#endif
 
 void runLiveCrossBackendEvaluationIfRequested() {
     const char* eval_out_env = std::getenv("HETEROACCEL_P33_EVAL_JSON");

@@ -28,6 +28,7 @@ bool LlamaCppEngineAdapter::initialize(const std::string& model_path, std::strin
     cfg.model_path         = model_path;
     cfg.backend_preference = preference_;
     cfg.gpu_device_index   = device_index_;
+    cfg.tensor_split       = tensor_split_;
     cfg.n_gpu_layers       = (preference_ == "cpu") ? 0 : 999;   // offload every layer
     cfg.n_ctx              = n_ctx_;
     cfg.capture_first_logits = capture_logits_;
@@ -103,7 +104,7 @@ bool LlamaCppEngineAdapter::run_stream(const InferenceRequest& req,
         ? static_cast<float>(static_cast<double>(r.prompt_tokens) / (r.prompt_eval_ms / 1000.0))
         : 0.0f;
     result_out.finish_reason     = r.finish_reason;
-    result_out.gpu_used          = (r.backend == "CUDA" || r.backend == "Vulkan");
+    result_out.gpu_used          = (r.backend == "CUDA" || r.backend == "Vulkan" || r.backend == "Metal");
     if (r.device_total_bytes > 0) {
         // Device-resident bytes in use after load (weights + KV + compute buffers).
         result_out.peak_memory_bytes = r.device_total_bytes > r.device_free_bytes

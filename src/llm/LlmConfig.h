@@ -14,13 +14,14 @@ struct LlmConfig {
     int  n_gpu_layers  = 99;          // 99 = "offload as many layers as fit"
     bool cpu_only      = false;       // Force n_gpu_layers = 0 (CPU reference path)
 
-    // Explicit backend selection (HeteroAccel Phase 26). Empty / "auto" keeps the
-    // legacy behaviour (llama.cpp decides across every compiled-in backend).
-    // "cpu" | "cuda" | "vulkan": restrict llama.cpp to exactly that device kind;
+    // Explicit backend selection (HeteroAccel Phase 26 / Phase 36). Empty / "auto"
+    // keeps the legacy behaviour (llama.cpp decides across every compiled-in backend).
+    // "cpu" | "cuda" | "vulkan" | "metal": restrict llama.cpp to that device kind;
     // initialize() FAILS (with a reason) when that kind is unavailable, so callers
     // can fall back deliberately instead of silently running elsewhere.
     std::string backend_preference;
     int         gpu_device_index = 0;  // index among devices of the preferred kind
+    std::vector<float> tensor_split;   // optional multi-GPU layer split proportions
 
     // Context / generation
     int      n_ctx         = 2048;    // Context length (tokens)

@@ -52,7 +52,9 @@ public:
 #ifdef _WIN32
         ptr_ = _aligned_malloc(bytes, kHostBufferAlign);
 #else
-        ptr_ = std::aligned_alloc(kHostBufferAlign, bytes);
+        if (posix_memalign(&ptr_, kHostBufferAlign, bytes) != 0) {
+            ptr_ = nullptr;
+        }
 #endif
         if (!ptr_) throw std::bad_alloc();
     }

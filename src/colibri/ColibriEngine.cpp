@@ -214,7 +214,7 @@ ColibriEngine::~ColibriEngine() {
 EngineIdentity ColibriEngine::identity() const {
     return {
         /* name         */ "Colibri",
-        /* version      */ "0.30.0",
+        /* version      */ "0.36.0",
         /* type         */ "SpecializedAnalyzer",
         /* author       */ "HeteroAccel Collaborative Runtime",
         /* registry_key */ "colibri"

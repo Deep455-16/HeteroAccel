@@ -203,6 +203,43 @@ std::string toJson(const HardwareInfo& info, bool pretty) {
     out << "]";
     w.indentLevel--;
     w.nl();
+    out << "},";
+
+    // ---- metal ----
+    w.nl();
+    out << "\"metal\": {";
+    w.indentLevel++;
+    w.bnum("available", info.metal.available, true);
+    if (!info.metal.available) {
+        w.str("unavailable_reason", info.metal.unavailable_reason, true);
+    }
+    w.nl();
+    out << "\"devices\": [";
+    w.indentLevel++;
+    for (size_t i = 0; i < info.metal.devices.size(); ++i) {
+        const auto& d = info.metal.devices[i];
+        w.nl();
+        out << "{";
+        w.indentLevel++;
+        w.num("index", static_cast<unsigned long long>(d.index), true);
+        w.str("name", d.name, true);
+        w.str("gpu_family", d.gpu_family, true);
+        w.bnum("has_unified_memory", d.has_unified_memory, true);
+        w.num("recommended_max_working_set_bytes", static_cast<unsigned long long>(d.recommended_max_working_set_bytes), true);
+        w.num("max_buffer_length_bytes", static_cast<unsigned long long>(d.max_buffer_length_bytes), true);
+        w.num("max_threads_per_threadgroup", static_cast<unsigned long long>(d.max_threads_per_threadgroup), true);
+        w.bnum("supports_float16", d.supports_float16, true);
+        w.bnum("supports_bfloat16", d.supports_bfloat16, true);
+        w.bnum("supports_simdgroup_matrix", d.supports_simdgroup_matrix, false);
+        w.indentLevel--;
+        w.nl();
+        out << "}" << (i + 1 < info.metal.devices.size() ? "," : "");
+    }
+    w.indentLevel--;
+    w.nl();
+    out << "]";
+    w.indentLevel--;
+    w.nl();
     out << "}";
 
     w.indentLevel--;

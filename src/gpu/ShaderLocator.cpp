@@ -4,6 +4,9 @@
 
 #if defined(_WIN32)
     #include <windows.h>
+#elif defined(__APPLE__)
+    #include <mach-o/dyld.h>
+    #include <climits>
 #else
     #include <unistd.h>
     #include <climits>
@@ -25,6 +28,14 @@ std::string ShaderLocator::executableDir() {
     DWORD len = GetModuleFileNameA(nullptr, path, MAX_PATH);
     if (len == 0) return "";
     std::string full(path, len);
+#elif defined(__APPLE__)
+    uint32_t sz = PATH_MAX;
+    std::string full(sz, '\0');
+    if (_NSGetExecutablePath(&full[0], &sz) != 0) {
+        full.resize(sz);
+        if (_NSGetExecutablePath(&full[0], &sz) != 0) return "";
+    }
+    full.resize(std::char_traits<char>::length(full.c_str()));
 #else
     char path[PATH_MAX] = {0};
     ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);

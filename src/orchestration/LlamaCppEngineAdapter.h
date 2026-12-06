@@ -49,6 +49,9 @@ public:
 
     /// Context window used by initialize(); set before initialize(). Default 2048.
     void set_context_size(int n_ctx) { n_ctx_ = n_ctx; }
+    /// Optional multi-GPU layer split weights; set before initialize().
+    void set_tensor_split(std::vector<float> split) { tensor_split_ = std::move(split); }
+    int device_index() const { return device_index_; }
     /// When true, run() copies first-token logits into last_first_logits().
     void set_capture_logits(bool v) { capture_logits_ = v; }
     const std::vector<float>& last_first_logits() const { return last_logits_; }
@@ -59,6 +62,7 @@ private:
     int         device_index_;
     int         n_ctx_ = 2048;
     bool        capture_logits_ = false;
+    std::vector<float> tensor_split_;
 
     mutable std::mutex mu_;
     std::unique_ptr<LlamaCppEngine> engine_;

@@ -12,37 +12,61 @@ namespace agr {
 namespace orchestration {
 
 struct BackendCapabilities {
-    std::string backend_id;      // "hydroxl_cpu", "hydroxl_vulkan", "llamacpp", "plugin:<name>"
+    std::string backend_id;      // "hydroxl_cpu", "hydroxl_vulkan", "hydroxl_metal", "metal", "cuda", "plugin:<name>"
+    std::string backend_family;  // "CPU", "Vulkan", "Metal", "CUDA", "Plugin"
+    std::string engine_family;   // "HydroXL", "llama.cpp", "Colibri", "Plugin"
 
     // Supported quantization types (GGML type IDs)
     std::vector<int> supported_quant_types;
 
     // Supported model architectures
-    std::vector<std::string> supported_arch;  // "llama", "qwen2", "phi", etc.
+    std::vector<std::string> supported_arch;  // "llama", "qwen2", "phi3", etc.
+
+    // Standardized Phase 36 capabilities
+    std::vector<std::string> supported_ops;      // e.g. "matvec", "rmsnorm", "attention", ...
+    std::vector<std::string> supported_dtypes;   // e.g. "F32", "F16", "Q4_K", "Q8_0"
+    std::vector<std::string> execution_features; // e.g. "streaming", "unified_memory", "multi_gpu"
 
     // Hardware requirements
     bool requires_cuda = false;
     bool requires_vulkan = false;
+    bool requires_metal = false;
+    int target_device_index = 0;
     size_t min_vram_bytes = 0;    // 0 for CPU backends
     size_t min_ram_bytes = 0;
+    bool supports_unified_memory = false;
+    bool supports_multi_gpu = false;
+    bool uses_quantized_weights = false;
+
+    // Health and lifecycle status
+    bool healthy = true;
+    std::string health_status = "OK";
 
     // Performance characteristics (from benchmark history or heuristics)
     float relative_throughput = 1.0f;  // normalized, 1.0 = baseline CPU
     float init_cost_ms = 1000.0f;      // estimated cold-start cost
+    double estimated_transfer_overhead_ms = 0.0;
 
     // Priority for tie-breaking
     int priority = 0;
 
     bool is_available(const HardwareDetector& hw) const {
+        if (!healthy) {
+            return false;
+        }
         if (requires_cuda && !hw.has_cuda()) {
             return false;
         }
         if (requires_vulkan && !hw.has_vulkan()) {
             return false;
         }
+        if (requires_metal && !hw.has_metal()) {
+            return false;
+        }
         if (min_vram_bytes > 0) {
-            // CUDA backends are judged on the best CUDA device, not on whichever GPU has most VRAM.
-            const auto* gpu = requires_cuda ? hw.best_cuda_gpu() : nullptr;
+            const auto* gpu = requires_cuda ? hw.best_cuda_gpu()
+                            : (requires_metal ? hw.best_metal_gpu()
+                            : (requires_vulkan ? hw.best_vulkan_gpu() : nullptr));
             if (!gpu) gpu = hw.best_gpu();
             if (!gpu || gpu->vram_bytes < min_vram_bytes) {
                 return false;
@@ -52,6 +76,25 @@ struct BackendCapabilities {
             if (hw.available_system_ram() < min_ram_bytes) {
                 return false;
             }
+        }
+        return true;
+    }
+
+    bool supports_ops(const std::vector<std::string>& required_ops) const {
+        if (required_ops.empty() || supported_ops.empty()) return true;
+        for (const auto& req_op : required_ops) {
+            std::string lr = req_op;
+            std::transform(lr.begin(), lr.end(), lr.begin(), ::tolower);
+            bool found = false;
+            for (const auto& sup_op : supported_ops) {
+                std::string ls = sup_op;
+                std::transform(ls.begin(), ls.end(), ls.begin(), ::tolower);
+                if (ls == lr) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
         }
         return true;
     }

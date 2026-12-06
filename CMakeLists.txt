@@ -1,6 +1,6 @@
 
 cmake_minimum_required(VERSION 3.20)
-project(AdaptiveGPURuntime VERSION 0.30.0 LANGUAGES CXX C)
+project(AdaptiveGPURuntime VERSION 0.36.0 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -137,7 +137,21 @@ else()
 endif()
 
 set(GGML_VULKAN          ${AGR_USE_VULKAN} CACHE BOOL "Enable Vulkan backend in ggml/llama.cpp" FORCE)
-set(GGML_METAL           OFF CACHE BOOL "Disable Metal backend in ggml/llama.cpp" FORCE)
+
+# --- Phase 36: optional Apple Metal inference (macOS) ------------------------
+option(HETEROACCEL_ENABLE_METAL "Build Apple Metal backend (llama.cpp GGML_METAL + HydroXL Metal ops) on macOS" ${APPLE})
+if(APPLE AND HETEROACCEL_ENABLE_METAL)
+    enable_language(OBJC OBJCXX)
+    find_library(METAL_FRAMEWORK Metal REQUIRED)
+    find_library(FOUNDATION_LIBRARY Foundation REQUIRED)
+    set(AGR_USE_METAL ON)
+    set(GGML_METAL ON CACHE BOOL "Enable Metal backend in ggml/llama.cpp" FORCE)
+    set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "Embed Metal shaders for runtime compilation without Xcode" FORCE)
+    message(STATUS "Apple Metal inference ENABLED (GGML_METAL + HydroXL MetalTensorOps)")
+else()
+    set(AGR_USE_METAL OFF)
+    set(GGML_METAL OFF CACHE BOOL "Disable Metal backend in ggml/llama.cpp" FORCE)
+endif()
 set(LLAMA_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER   OFF CACHE BOOL "" FORCE)
@@ -184,6 +198,26 @@ add_library(agr_core STATIC
     src/gpu/VulkanBackend.cpp
     src/benchmark/VectorAddBenchmark.cpp
 )
+
+if(AGR_USE_METAL)
+    target_sources(agr_core PRIVATE
+        src/hardware/MetalDetector.mm
+        src/gpu/MetalBackend.mm
+    )
+    set_source_files_properties(
+        src/hardware/MetalDetector.mm
+        src/gpu/MetalBackend.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    )
+    target_link_libraries(agr_core PUBLIC ${METAL_FRAMEWORK} ${FOUNDATION_LIBRARY})
+    target_compile_definitions(agr_core PUBLIC HETEROACCEL_METAL_ENABLED=1 AGR_HAVE_METAL=1)
+else()
+    target_sources(agr_core PRIVATE
+        src/hardware/MetalDetectorStub.cpp
+        src/gpu/MetalBackendStub.cpp
+    )
+    target_compile_definitions(agr_core PUBLIC HETEROACCEL_METAL_ENABLED=0 AGR_HAVE_METAL=0)
+endif()
 
 target_include_directories(agr_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -422,6 +456,13 @@ add_library(agr_hydroxl STATIC
     src/hydroxl/VulkanTensorOps.cpp
 )
 
+if(AGR_USE_METAL)
+    target_sources(agr_hydroxl PRIVATE src/hydroxl/MetalTensorOps.mm)
+    set_source_files_properties(src/hydroxl/MetalTensorOps.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+else()
+    target_sources(agr_hydroxl PRIVATE src/hydroxl/MetalTensorOpsStub.cpp)
+endif()
+
 target_include_directories(agr_hydroxl PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
@@ -529,6 +570,12 @@ if(HETEROACCEL_ENABLE_CUDA)
     target_compile_definitions(agr_engine PUBLIC AGR_GGML_CUDA=1)
 else()
     target_compile_definitions(agr_engine PUBLIC AGR_GGML_CUDA=0)
+endif()
+
+if(AGR_USE_METAL)
+    target_compile_definitions(agr_engine PUBLIC AGR_GGML_METAL=1)
+else()
+    target_compile_definitions(agr_engine PUBLIC AGR_GGML_METAL=0)
 endif()
 
 # =============================================================================
@@ -732,6 +779,7 @@ set(ORCHESTRATION_SRCS
     src/orchestration/HydroXLEngineAdapter.cpp
     src/orchestration/LlamaCppEngineAdapter.cpp
     src/orchestration/MemoryEstimator.cpp
+    src/orchestration/MultiGpuPlanner.cpp
     src/orchestration/OrchestratorInit.cpp
     src/orchestration/PerfProfile.cpp
 )

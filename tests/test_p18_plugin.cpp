@@ -43,6 +43,12 @@ using namespace agr;
 #  define PLUG_GOOD "hydroxl_test_plugin.dll"
 #  define PLUG_BAD  "test_plugin_badabi.dll"
 #  define PLUG_EXT  ".dll"
+#elif defined(__APPLE__)
+#  include <stdlib.h>
+#  define AGR_SETENV(k, v) setenv((k), (v), 1)
+#  define PLUG_GOOD "libhydroxl_test_plugin.dylib"
+#  define PLUG_BAD  "libtest_plugin_badabi.dylib"
+#  define PLUG_EXT  ".dylib"
 #else
 #  include <stdlib.h>
 #  define AGR_SETENV(k, v) setenv((k), (v), 1)

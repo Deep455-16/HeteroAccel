@@ -21,6 +21,7 @@ const char* const kEvQuantRef  = "test_p19_dequant_ref";
 const char* const kEvP34       = "test_p34_model_compat";
 const char* const kEvRealEquiv = "test_p29_real_model_equiv";
 const char* const kEvVulkan    = "test_p22_vulkan_engine";
+const char* const kEvMetal     = "test_p36_metal_backend";
 const char* const kEvGate      = "test_p32_release_validation";
 const char* const kEvBench     = "docs/benchmarks/p29_after_i5-1235U_IrisXe.json";
 
@@ -102,7 +103,7 @@ CapabilityRegistry::CapabilityRegistry() {
     // ----------------------------------------------------------------------
     auto addArch = [this](const char* name, std::vector<std::string> aliases,
                           const char* display, const char* chat, const char* rope,
-                          const char* ffn, bool perf_validated, bool vulkan_real) {
+                          const char* ffn, bool perf_validated, bool vulkan_real, bool metal_real = false) {
         ArchEntry a;
         a.name = name;
         a.aliases = std::move(aliases);
@@ -124,15 +125,20 @@ CapabilityRegistry::CapabilityRegistry() {
                    "Greedy tokens match hydroxl_cpu on a real model (needs a physical Vulkan GPU)")
             : make(SL::RECOGNIZED, {kEvGate},
                    "Declared by the orchestrator; no end-to-end Vulkan test for this family");
+        a.hydroxl_metal = metal_real
+            ? make(SL::GENERATES_CORRECTLY, {kEvMetal},
+                   "Greedy tokens match hydroxl_cpu on a synthetic fixture (needs a physical Metal GPU)")
+            : make(SL::RECOGNIZED, {kEvGate},
+                   "Declared by the orchestrator; no end-to-end Metal test for this family");
         archs_.push_back(std::move(a));
     };
 
     addArch("llama",   {"llama"},              "Llama / Llama 2 / Llama 3", "plain",
-            "NORM (interleaved)", "SwiGLU", false, false);
+            "NORM (interleaved)", "SwiGLU", false, false, true);
     addArch("mistral", {"mistral", "mistral3"}, "Mistral / Ministral",       "plain",
-            "NORM (interleaved)", "SwiGLU", false, false);
+            "NORM (interleaved)", "SwiGLU", false, false, false);
     addArch("qwen2",   {"qwen2", "qwen2_vl"},   "Qwen2 / Qwen2.5",           "chatml",
-            "NEOX (half-split)", "SwiGLU", true, true);
+            "NEOX (half-split)", "SwiGLU", true, true, true);
     addArch("phi3",    {"phi3", "phi2"},        "Phi-3",                     "plain",
             "NEOX (half-split)", "SwiGLU", false, false);
     addArch("gemma",   {"gemma"},               "Gemma",                     "plain",
@@ -165,6 +171,7 @@ CapabilityRegistry::CapabilityRegistry() {
             q.name = "Q8_1";
             q.hydroxl_cpu    = make(SL::RECOGNIZED, {}, "Block size known to the GGUF parser; no HydroXL decoder");
             q.hydroxl_vulkan = make(SL::UNSUPPORTED, {}, "No decoder");
+            q.hydroxl_metal  = make(SL::UNSUPPORTED, {}, "No decoder");
             q.llamacpp       = make(SL::UNSUPPORTED, {}, "Activation-side type; not used for model weights");
         } else {
             std::vector<std::string> ev = {kEvQuantDec};
@@ -199,6 +206,16 @@ CapabilityRegistry::CapabilityRegistry() {
             } else {
                 q.hydroxl_vulkan = make(SL::UNSUPPORTED, {},
                                         "Routed to hydroxl_cpu or llamacpp_vulkan by the orchestrator");
+            }
+            if (d.id == 0 || d.id == 1 || d.id == 8) {
+                q.hydroxl_metal = make(SL::GENERATES_CORRECTLY, {kEvMetal},
+                                       "Verified on Metal GPU fixture against hydroxl_cpu");
+            } else if (vulkan_gate.count(d.id)) {
+                q.hydroxl_metal = make(SL::RECOGNIZED, {kEvGate},
+                                       "Orchestrator capability gate for hydroxl_metal");
+            } else {
+                q.hydroxl_metal = make(SL::UNSUPPORTED, {},
+                                       "Routed to hydroxl_cpu or metal (llama.cpp) by the orchestrator");
             }
         }
         quants_.push_back(std::move(q));
@@ -276,8 +293,8 @@ const PairEntry* CapabilityRegistry::findPair(const std::string& gguf_arch, uint
 std::vector<std::string> CapabilityRegistry::allEvidence() const {
     std::set<std::string> s;
     auto add = [&](const EngineSupport& e) { s.insert(e.evidence.begin(), e.evidence.end()); };
-    for (const auto& a : archs_)  { add(a.hydroxl_cpu); add(a.hydroxl_vulkan); add(a.llamacpp); }
-    for (const auto& q : quants_) { add(q.hydroxl_cpu); add(q.hydroxl_vulkan); add(q.llamacpp); }
+    for (const auto& a : archs_)  { add(a.hydroxl_cpu); add(a.hydroxl_vulkan); add(a.hydroxl_metal); add(a.llamacpp); }
+    for (const auto& q : quants_) { add(q.hydroxl_cpu); add(q.hydroxl_vulkan); add(q.hydroxl_metal); add(q.llamacpp); }
     for (const auto& p : pairs_)  { s.insert(p.evidence.begin(), p.evidence.end()); }
     return std::vector<std::string>(s.begin(), s.end());
 }
@@ -296,24 +313,24 @@ std::string CapabilityRegistry::renderMarkdown() const {
     o << "| `unsupported` | Rejected before any weight allocation, with a remediation message. |\n\n";
 
     o << "## Architectures\n\n";
-    o << "| Family | `general.architecture` | Chat template | RoPE | FFN | hydroxl_cpu | hydroxl_vulkan | llama.cpp |\n";
-    o << "|---|---|---|---|---|---|---|---|\n";
+    o << "| Family | `general.architecture` | Chat template | RoPE | FFN | hydroxl_cpu | hydroxl_vulkan | hydroxl_metal | llama.cpp |\n";
+    o << "|---|---|---|---|---|---|---|---|---|\n";
     for (const auto& a : archs_) {
         o << "| " << a.display << " | `" << join(a.aliases, "`, `") << "` | " << a.chat_family
           << " | " << a.rope << " | " << a.ffn << " | " << evCell(a.hydroxl_cpu) << " | "
-          << evCell(a.hydroxl_vulkan) << " | " << evCell(a.llamacpp) << " |\n";
+          << evCell(a.hydroxl_vulkan) << " | " << evCell(a.hydroxl_metal) << " | " << evCell(a.llamacpp) << " |\n";
     }
     o << "\nOnly `qwen2` has a native chat template (ChatML). Every other family uses the plain "
          "`System/User/Assistant` fallback; no Llama-3, Gemma or Phi chat template is implemented.\n";
     o << "Supported tokenizer models (`tokenizer.ggml.model`): `gpt2`, `llama`.\n\n";
 
     o << "## Quantization types\n\n";
-    o << "| GGML type | Id | Block (elems / bytes) | hydroxl_cpu | hydroxl_vulkan | llama.cpp |\n";
-    o << "|---|---:|---|---|---|---|\n";
+    o << "| GGML type | Id | Block (elems / bytes) | hydroxl_cpu | hydroxl_vulkan | hydroxl_metal | llama.cpp |\n";
+    o << "|---|---:|---|---|---|---|---|\n";
     for (const auto& q : quants_) {
         o << "| `" << q.name << "` | " << q.ggml_id << " | " << q.block_size << " / " << q.block_bytes
           << " | " << evCell(q.hydroxl_cpu) << " | " << evCell(q.hydroxl_vulkan) << " | "
-          << evCell(q.llamacpp) << " |\n";
+          << evCell(q.hydroxl_metal) << " | " << evCell(q.llamacpp) << " |\n";
     }
     o << "\nGGUF presets such as `Q4_K_M` mix several tensor types; each tensor is classified by its own type.\n\n";
 
@@ -350,6 +367,7 @@ std::string CapabilityRegistry::renderJson() const {
           << ", \"chat_family\": \"" << a.chat_family << "\", \"tokenizers\": " << jsonStrArray(a.tokenizers)
           << ", \"hydroxl_cpu\": " << jsonEngine(a.hydroxl_cpu)
           << ", \"hydroxl_vulkan\": " << jsonEngine(a.hydroxl_vulkan)
+          << ", \"hydroxl_metal\": " << jsonEngine(a.hydroxl_metal)
           << ", \"llamacpp\": " << jsonEngine(a.llamacpp) << "}" << (i + 1 < archs_.size() ? "," : "") << "\n";
     }
     o << "  ],\n  \"quantizations\": [\n";
@@ -359,6 +377,7 @@ std::string CapabilityRegistry::renderJson() const {
           << ", \"block_size\": " << q.block_size << ", \"block_bytes\": " << q.block_bytes
           << ", \"hydroxl_cpu\": " << jsonEngine(q.hydroxl_cpu)
           << ", \"hydroxl_vulkan\": " << jsonEngine(q.hydroxl_vulkan)
+          << ", \"hydroxl_metal\": " << jsonEngine(q.hydroxl_metal)
           << ", \"llamacpp\": " << jsonEngine(q.llamacpp) << "}" << (i + 1 < quants_.size() ? "," : "") << "\n";
     }
     o << "  ],\n  \"pairs\": [\n";

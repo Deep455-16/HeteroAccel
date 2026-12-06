@@ -6,11 +6,12 @@
 
 **Detect the machine, partition the workload across cooperating engines, validate every capability, and fuse verified results safely.**
 
-![Version 0.32.0](https://img.shields.io/badge/version-0.32.0-2ea44f?style=for-the-badge)
+![Version 0.36.0](https://img.shields.io/badge/version-0.36.0-2ea44f?style=for-the-badge)
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?style=for-the-badge&logo=cplusplus&logoColor=white)
 ![CMake 3.20+](https://img.shields.io/badge/CMake-3.20%2B-064F8C?style=for-the-badge&logo=cmake&logoColor=white)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-0078D4?style=for-the-badge)
 ![Vulkan](https://img.shields.io/badge/Vulkan-compute-AC162C?style=for-the-badge&logo=vulkan&logoColor=white)
+![Metal](https://img.shields.io/badge/Metal-Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white)
 ![CUDA](https://img.shields.io/badge/CUDA-optional-76B900?style=for-the-badge&logo=nvidia&logoColor=white)
 
 [Why](#-why-heteroaccel) · [Status](#-status-at-a-glance) · [Architecture](#-architecture) · [Collaboration](#-collaborative-multi-engine-runtime-phases-3132) · [Models & Quants](#-supported-architectures--quantization-types) · [Phases](#-phase-progress) · [Build](#-platform-build-instructions) · [Usage & Examples](#-usage--sdk-examples) · [Benchmarks](#-performance--reproducible-benchmarks) · [Testing](#-testing) · [Limitations](#-known-limitations) · [Layout](#-repository-layout) · [Developer guide](#-developer-guide) · [Troubleshooting](#-troubleshooting)
@@ -22,7 +23,7 @@ HeteroAccel is a unified, hardware-adaptive, collaborative multi-engine inferenc
 <img src="docs/pipeline.svg" alt="Pipeline: detect, check, plan, execute, fall back safely" width="100%">
 
 > [!IMPORTANT]
-> **Hardware validation scope (`Physically validated` vs. `Runtime-tested` vs. `CI-tested` vs. `Build-tested` vs. `Blocked / Unevidenced`).** Every feature documented below is backed by source code and automated CTest targets (`138/138` passing with zero skips). Physical hardware validation and end-to-end benchmarks in this repository were measured on **12th Gen Intel Core i5-1235U (10C/12T) + Intel Iris Xe Graphics (Vulkan 1.3.250, 16 GB RAM, Windows 11)**. CUDA runtime driver probing, memory management (`cuMemAlloc_v2` / `cuMemcpyHtoD_v2` / `cuMemcpyDtoH_v2`), `GGML_CUDA` compilation (verified on Linux CI with CUDA Toolkit 12.6), and automatic CUDA-to-CPU fallback are `Implemented` + `Build-tested` + `Runtime-tested` (fallback/absence); physical NVIDIA GPU inference execution is **`Blocked / Unevidenced`** on this host because no NVIDIA GPU is installed (documented in [docs/PHASE_34_REPORT.md](docs/PHASE_34_REPORT.md), [docs/PHASE_33_EVALUATION_REPORT.md](docs/PHASE_33_EVALUATION_REPORT.md), [docs/PHASE_32_FINAL_ENGINEERING_REPORT.md](docs/PHASE_32_FINAL_ENGINEERING_REPORT.md), and [docs/RELEASE_VALIDATION_REPORT.md](docs/RELEASE_VALIDATION_REPORT.md)).
+> **Hardware validation scope (`Physically validated` vs. `Runtime-tested` vs. `CI-tested` vs. `Build-tested` vs. `Blocked / Unevidenced`).** Every feature documented below is backed by source code and automated CTest targets (`141/141` passing with zero skips on macOS arm64; `139/139` prior baseline). Physical hardware validation spans both **(a)** Windows 11 **Intel Core i5-1235U (10C/12T) + Intel Iris Xe Graphics (Vulkan 1.3.250, 16 GB RAM)** (including full `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` collaborative benchmarks) and **(b)** macOS **Apple M5 Pro (15C arm64, 24 GB Unified Memory, Metal Family `Apple9`)** for Metal discovery, compute kernels, `HydroXLMetalEngineAdapter` token parity, `GGML_METAL` offloading, CLI diagnostics, and synthetic Qwen2 `Q8_0` benchmarks ([docs/PHASE_36_REPORT.md](docs/PHASE_36_REPORT.md)). CUDA runtime probing, memory management, `GGML_CUDA` compilation (Linux CUDA 12.6 CI), multi-GPU `tensor_split` planning (`MultiGpuPlanner`), and CUDA/Vulkan-absent CPU fallback are `Implemented` + `Build-tested` + `Runtime-tested`; physical NVIDIA GPU and discrete AMD/Intel GPU execution remain **`Blocked / Unevidenced`** on hosts lacking that physical hardware.
 
 ## 📑 Contents
 
@@ -51,8 +52,10 @@ Calling a single inference engine directly assumes the model fits, the backend w
 |---|---|---|---|
 | **HydroXL** *(Native Engine)* | CPU (`hydroxl_cpu`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Multi-threaded row-parallel `matvec` across 7 architectures and 13 GGML quant types; UTF-8 byte-level BPE streaming verified on Intel Core i5-1235U (`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`). |
 | **HydroXL** *(Native Engine)* | Vulkan (`hydroxl_vulkan`) | **`PHYSICALLY HARDWARE-VALIDATED`** | SPIR-V compute shaders (`matvec`, `rmsnorm`, `swiglu`) verified on Intel Iris Xe Graphics (Vulkan 1.3.250); 100% greedy token match with `hydroxl_cpu` (`test_p22_vulkan_engine`). Supports `F32`, `F16`, `Q5_1`, `Q8_0` (`test_p32_release_validation`). |
-| **llama.cpp** *(Compatibility Engine)* | CPU (`llamacpp_cpu`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Verified via `LlamaCppEngineAdapter`, `llm --cpu`, `run`, `chat`, and collaborative execution on Intel Core i5-1235U (`21.00–27.01 tok/s` decode). |
+| **HydroXL** *(Native Engine)* | Metal (`hydroxl_metal`) | **`PHYSICALLY HARDWARE-VALIDATED`** *(Synthetic GGUF / Apple M5 Pro)* | Runtime-compiled MSL compute kernels (`matvec`, `rmsnorm`, `elemwise`, `softmax`) with unified-memory shared buffers (`MTLResourceStorageModeShared`). 100% greedy token match vs `hydroxl_cpu` on Llama F32 & Qwen2 Q8_0 (`test_p36_metal_backend`, [PHASE_36_REPORT.md](docs/PHASE_36_REPORT.md)). |
+| **llama.cpp** *(Compatibility Engine)* | CPU (`llamacpp_cpu`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Verified via `LlamaCppEngineAdapter`, `llm --cpu`, `run`, `chat`, and collaborative execution on Intel Core i5-1235U (`21.00–27.01 tok/s`) and Apple M5 Pro (`3792.95 tok/s` synthetic). |
 | **llama.cpp** *(Compatibility Engine)* | Vulkan (`llamacpp_vulkan`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Built with `HETEROACCEL_ENABLE_VULKAN=ON` (`GGML_VULKAN=ON`). Verified on Intel Iris Xe (`31.34 tok/s` standalone decode; concurrent GPU offload in Wave 0 alongside `HydroXL` on CPU). |
+| **llama.cpp** *(Compatibility Engine)* | Metal (`metal` / `llama_metal`) | **`PHYSICALLY HARDWARE-VALIDATED`** *(Apple M5 Pro)* | Built with `HETEROACCEL_ENABLE_METAL=ON` (`GGML_METAL=ON`, embedded library). Verified full GPU layer offload (`2466.48 tok/s`, `1.89 ms` `ctx=256` TTFT, `2.14%` CPU util on Apple M5 Pro synthetic Qwen2 `Q8_0`). |
 | **llama.cpp** *(Compatibility Engine)* | CUDA (`cuda`) | **`COMPILE-TESTED` + `SOFTWARE-TESTED`** *(Pending Physical NVIDIA GPU)* | `-DHETEROACCEL_ENABLE_CUDA=ON` enables `GGML_CUDA`, `CudaRuntime` driver API, `CUDAAllocator`, and `LlamaCppEngineAdapter` (`cuda`). Compiled with `nvcc` 12.6 in Linux CI (`build-linux-cuda`); driver-absence safety and CPU fallback verified in `test_p26_*` & `test_p32_release_validation`. |
 | **Colibri** *(Specialized Analyzer)* | CPU (`colibri_cpu`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Deterministic AST/loop nesting depth (`O(1)`–`O(N^k)`), concurrency hazard analysis, balanced delimiter verification, GGUF metadata inspection, and intermediate-output verification (`<200 ms`). |
 | **Collaborative Runtime** | Multi-Engine DAG (`HydroXL` + `llama.cpp` + `Colibri`) | **`PHYSICALLY HARDWARE-VALIDATED`** | `QueryUnderstandingEngine`, `WorkloadPartitioner`, `CollaborativeExecutionOrchestrator`, `CollaborativeResourceManager`, and `ResultFusionEngine` verified end-to-end via CLI, C API, and C++ SDK. |
@@ -186,7 +189,8 @@ Every quantization type listed below is decoded by `HydroXLDequant` and verified
 | 32 | Final cross-validation, UTF-8 streaming stabilization, OS RSS telemetry & release | ✅ Implemented | Streaming UTF-8 codepoint buffer, single-line nested loop parser, selective 1-engine fast paths, anti-majority-vote fusion, 136/136 tests (`test_p32_release_validation`), [docs/PHASE_32_FINAL_ENGINEERING_REPORT.md](docs/PHASE_32_FINAL_ENGINEERING_REPORT.md). |
 | 33 | Response quality, generation budgets, prompt isolation & optional Colibri verification | Implemented + Build-tested + Runtime-tested | Central `GenerationBudget` task profiles, versioned `PromptRegistry` (`<data>` delimiting & control-token sanitization), optional `ColibriVerifier` abstention/relevance gate, evidence-driven fusion, constrained Python + semantic eval (`test_p33_response_quality`), 137/137 tests, [docs/PHASE_33_EVALUATION_REPORT.md](docs/PHASE_33_EVALUATION_REPORT.md). |
 | 34 | Model compatibility registry, GGUF preflight validation & `model` CLI | Implemented + Build-tested + Runtime-tested | 4-level `CapabilityRegistry` (`recognized`, `loadable`, `generates-correctly`, `performance-validated`), header-only `ModelValidator` preflight before allocation, 24 `(arch × quant)` smoke generation pairs, drift-checked [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md), `adaptive-gpu model info|validate|matrix`, 138/138 tests (`test_p34_model_compat`), [docs/PHASE_34_REPORT.md](docs/PHASE_34_REPORT.md). |
-| 35 / 35A | HydroXL native engine optimization, memory budget enforcement & runtime correctness audit | Implemented + Build-tested + Runtime-tested | Non-final prefill LM-head elimination (**3.09x faster TTFT**), multi-threaded attention `matvec` (**2.68x faster decode**), post-upload CPU weight release (`-1.89 GB`), pre-allocation memory budget gate, off-topic `GQA 7:1` & unsubstantiated benchmark claim rejection, `VerificationLevel` (`ANALYZED`, `CROSS_ENGINE_VALIDATED`, `TEST_VERIFIED`, `BENCHMARK_VERIFIED`), 139/139 tests (`test_p35_runtime_audit`), [docs/PHASE_35_RUNTIME_AUDIT_REPORT.md](docs/PHASE_35_RUNTIME_AUDIT_REPORT.md). |
+| 35 / 35A | HydroXL native engine optimization, memory budget enforcement & runtime correctness audit | Implemented + Build-tested + Runtime-tested | Non-final prefill LM-head elimination (**3.09x faster TTFT**), multi-threaded attention `matvec` (**2.68x faster decode**), post-upload CPU weight release (`-1.89 GB`), pre-allocation memory budget gate, off-topic `GQA 7:1` & unsubstantiated benchmark claim rejection, `VerificationLevel` (`ANALYZED`, `CROSS_ENGINE_VALIDATED`, `TEST_VERIFIED`, `BENCHMARK_VERIFIED`), 139/139 tests (`test_p35_runtime_audit`), [docs/PHASE_33_34_35_FINALIZATION_REPORT.md](docs/PHASE_33_34_35_FINALIZATION_REPORT.md), [docs/PHASE_35_RUNTIME_AUDIT_REPORT.md](docs/PHASE_35_RUNTIME_AUDIT_REPORT.md). |
+| **36** | **Universal GPU Ecosystem & Intelligent Backend Orchestration (`0.36.0`)** | ✅ Implemented + Hardware-Validated (Apple Metal) | `MetalDetector`, `MetalBackend` (`GPUBackend`), `MetalTensorOps`, `HydroXLMetalEngineAdapter`, `GGML_METAL` integration, runtime registration/health/unregistration, vendor-neutral selection scoring + `PerfProfile`, `MultiGpuPlanner` (`SingleGpu`/`MultiGpuLayerSplit`/`CpuGpuHybrid`), collaborative `HardwareBackend::METAL`, CLI `devices`/`backends`/`backend info\|test`/`benchmark metal`, 141/141 CTest targets (`test_p36_universal_gpu_ecosystem`, `test_p36_metal_backend`), [docs/PHASE_36_REPORT.md](docs/PHASE_36_REPORT.md). |
 
 ---
 
@@ -244,10 +248,15 @@ cmake --build build-cuda --parallel
 ### 3. macOS (Apple Silicon / Intel)
 
 ```bash
-# CPU-only portable build
+# Apple Silicon Metal build (recommended: GGML_METAL embedded + HydroXL MetalTensorOps)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DHETEROACCEL_ENABLE_VULKAN=OFF -DHETEROACCEL_ENABLE_CUDA=OFF
+  -DHETEROACCEL_ENABLE_METAL=ON -DHETEROACCEL_ENABLE_VULKAN=OFF -DHETEROACCEL_ENABLE_CUDA=OFF
 cmake --build build --parallel
+
+# CPU-only portable build
+cmake -S . -B build-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DHETEROACCEL_ENABLE_METAL=OFF -DHETEROACCEL_ENABLE_VULKAN=OFF -DHETEROACCEL_ENABLE_CUDA=OFF
+cmake --build build-cpu --parallel
 ```
 
 ### Installation & CMake Package Verification
@@ -269,13 +278,18 @@ $env:HETEROACCEL_MODEL_PATH = "D:\HeteroAccel\Models\Qwen2.5-0.5B-Instruct-Q4_K_
 $exe = ".\build\Release\adaptive-gpu.exe"
 ```
 
-### Hardware Detection & Model Inspection
+### Hardware Detection, Backend Ecosystem & Model Inspection
 
-```powershell
-& $exe hardware                    # CPU, RAM, physical vs software Vulkan, and CUDA driver probe
-& $exe hardware --json             # Machine-readable hardware report
-& $exe analyze $env:HETEROACCEL_MODEL_PATH
-& $exe plan    $env:HETEROACCEL_MODEL_PATH
+```bash
+./build/adaptive-gpu devices              # Unified CPU + GPU (CUDA/Metal/Vulkan) ecosystem inventory
+./build/adaptive-gpu devices --json       # Machine-readable device capability JSON (v1)
+./build/adaptive-gpu backends             # Registered backends, families, health & capabilities
+./build/adaptive-gpu backend info         # Detailed ops, dtypes, features & availability per backend
+./build/adaptive-gpu backend test         # Live self-test of CPU, Metal, Vulkan & CUDA fallback paths
+./build/adaptive-gpu benchmark metal      # Apple Metal shared-memory vector-add microbenchmark
+./build/adaptive-gpu hardware --json      # Legacy hardware capability JSON report
+./build/adaptive-gpu analyze "$HETEROACCEL_MODEL_PATH"
+./build/adaptive-gpu plan    "$HETEROACCEL_MODEL_PATH"
 ```
 
 ### Multi-Engine Collaborative CLI (`collaborate`, `run --collaborate`, `chat --collaborate`)
@@ -420,7 +434,9 @@ flowchart TD
 | Backend ID | Engine | Registered When | Priority | Notes |
 |---|---|---|---|---|
 | `cuda` | `LlamaCppEngineAdapter` (`GGML_CUDA`) | Built with `HETEROACCEL_ENABLE_CUDA=ON` (available when `CudaRuntime` detects >=1 CUDA device with compute capability >= 5.0) | 30 | Falls back cleanly to `hydroxl_cpu` if CUDA init or VRAM allocation fails. |
+| `metal` | `LlamaCppEngineAdapter` (`GGML_METAL`) | Built with `HETEROACCEL_ENABLE_METAL=ON` on macOS and `HardwareDetector::has_metal()` is true | 28 | Full GGML quant support (`Q4_K_M`, `Q8_0`, `IQ*`, etc.) on Apple Silicon unified memory. |
 | `llamacpp_vulkan` | `LlamaCppEngineAdapter` (`GGML_VULKAN`) | Built with `HETEROACCEL_ENABLE_VULKAN=ON` and `HardwareDetector::has_vulkan()` is true | 25 | Supports all 13 GGML quant formats directly on physical Vulkan GPUs without F32 weight expansion. |
+| `hydroxl_metal` | `HydroXLMetalEngineAdapter` | Built with `HETEROACCEL_ENABLE_METAL=ON` and `HardwareDetector::has_metal()` is true | 24 | Native MSL kernels on shared unified memory (`F32`, `F16`, `Q5_1`, `Q8_0`). |
 | `hydroxl_vulkan` | `HydroXLVulkanEngineAdapter` | `HardwareDetector::has_vulkan()` is true | 20 | Requires a physical Vulkan GPU (`has_physical_vulkan_gpu()`) and supported quant (`F32`, `F16`, `Q5_1`, `Q8_0`). |
 | `llamacpp_cpu` | `LlamaCppEngineAdapter` (CPU) | Always | 15 | High-throughput quantized CPU backend supporting long contexts (`> 2048`). |
 | `hydroxl_cpu` | `HydroXLCpuEngineAdapter` | Always | 10 | Universal native fallback supporting all 7 architectures and 13 GGML quant formats. |
@@ -464,15 +480,15 @@ Detailed methodology and optimization analysis are in [docs/BENCHMARKING.md](doc
 ## 🧪 Testing
 
 ```powershell
-# Run the complete 138-test suite in Release mode
-ctest --test-dir build -C Release --output-on-failure --parallel 2
+# Run the complete 141-test suite in Release mode
+ctest --test-dir build --output-on-failure -j 4
 
-# Run Phase 26–34 verification suites
-ctest --test-dir build -C Release -R "test_p26|test_p27|test_p28|test_p29|test_p31|test_p32|test_p33|test_p34" --output-on-failure
+# Run Phase 26–36 verification suites
+ctest --test-dir build -R "test_p26|test_p27|test_p28|test_p29|test_p31|test_p32|test_p33|test_p34|test_p35|test_p36" --output-on-failure
 ```
 
-- **138 automated test targets** registered in `tests/CMakeLists.txt`.
-- Latest full-suite verification on Windows 11 (Intel Core i5-1235U + Intel Iris Xe Graphics Vulkan 1.3.250): **`100% tests passed, 0 tests failed, 0 skipped out of 138`** (`Runtime-tested` on Windows CPU+Vulkan; NVIDIA CUDA execution remains `Blocked / Unevidenced` without a physical NVIDIA GPU).
+- **141 automated test targets** registered in `tests/CMakeLists.txt`.
+- Latest full-suite verification on macOS 25.5.0 (`Apple M5 Pro` arm64): **`100% tests passed, 0 tests failed, 0 skipped out of 141`** (sandboxed CTest; physical Metal compute, HydroXL Metal token parity, and `GGML_METAL` offloading additionally verified directly outside the App Sandbox in [docs/PHASE_36_REPORT.md](docs/PHASE_36_REPORT.md)). Prior full baseline on Windows 11 (Intel Core i5-1235U + Iris Xe Vulkan `1.3.250`) also passed 100%; physical NVIDIA CUDA & discrete multi-GPU hardware execution remain pending dedicated runners.
 - **Phase 26 (`test_p26_*`)**: CUDA Driver API probing, `CUDAAllocator` allocation/transfer/cleanup, `LlamaCppEngineAdapter` registration, and CUDA-to-CPU fallback.
 - **Phase 27 (`test_p27_*`)**: Exact numerical verification for all 13 GGML quantization decoders (`Q4_0` through `Q8_K`, `F16`, `F32`) and synthetic GGUF v3 end-to-end forward-pass tests for `llama`, `mistral`, `qwen2`, `phi3`, `gemma`, and `gemma2`.
 - **Phase 28 (`test_p28_*`)**: Cross-platform `DynamicLibrary`, filesystem/threading portability, and software-Vulkan (`llvmpipe`/`lavapipe`/`SwiftShader`) rejection.
@@ -480,7 +496,9 @@ ctest --test-dir build -C Release -R "test_p26|test_p27|test_p28|test_p29|test_p
 - **Phase 31 (`test_p31_*`)**: `ColibriEngine` structural & complexity analysis, `WorkloadPartitioner` DAG construction, `CollaborativeResourceManager` contention avoidance, `ResultFusionEngine` synthesis, and `CollaborativeExecutionOrchestrator` end-to-end tests.
 - **Phase 32 (`test_p32_release_validation`)**: 20-case UTF-8 & split-multibyte BPE streaming validation, 12-scenario engine-selection & hardware-scheduling matrix, HydroXL Vulkan quantization capability gates, 11 `ResultFusionEngine` edge cases (including 2-vs-1 anti-majority-voting structural precedence), OS RSS telemetry & 5x repeated execution stability, and live 151,936-vocab Qwen2.5 multilingual streaming.
 - **Phase 33 (`test_p33_response_quality`)**: `GenerationBudget` task profiles & clamping, versioned `PromptRegistry` (`<data>` delimiting & control-token sanitization), 4-thread request isolation, `HydroXLTokenizer` special/EOG handling, optional `ColibriVerifier` abstention/relevance gate, evidence-driven fusion (no fabricated corroboration + preserved disagreements), negative controls (`max_tokens`, `cancel`, `time_budget`), plus optional live 3-backend semantic + constrained Python evaluation (`docs/PHASE_33_EVALUATION_REPORT.md`).
-- **Phase 34 (`test_p34_model_compat`)**: `CapabilityRegistry` <-> `HydroXLTypes` / `OrchestratorInit` consistency & evidence existence check, golden + 13 negative header-only `ModelValidator` preflight tests (rejecting corrupt/unsupported GGUF files before weight allocation), 24 `(architecture × quantization)` smoke generation pairs (`F32`, `F16`, `Q4_0`, `Q8_0`), tokenizer/chat-template checks, `docs/COMPATIBILITY_MATRIX.md` drift guard, and JSON schema verification (`docs/PHASE_34_REPORT.md`).
+- **Phase 34 (`test_p34_model_compat`)**: `CapabilityRegistry` <-> `HydroXLTypes` / `OrchestratorInit` consistency & evidence existence check, golden + 13 negative header-only `ModelValidator` preflight tests, 24 `(architecture × quantization)` smoke generation pairs (`F32`, `F16`, `Q4_0`, `Q8_0`), tokenizer/chat-template checks, `docs/COMPATIBILITY_MATRIX.md` drift guard, and JSON schema verification (`docs/PHASE_34_REPORT.md`).
+- **Phase 35 (`test_p35_runtime_audit`)**: 82 checks validating HydroXL prefill LM-head elimination, multi-threaded attention `matvec`, post-upload CPU weight release, prefill cancellation, pre-allocation memory budget gating, off-topic/claim-suppression guards, and `VerificationLevel` provenance (`docs/PHASE_35_RUNTIME_AUDIT_REPORT.md`).
+- **Phase 36 (`test_p36_universal_gpu_ecosystem`, `test_p36_metal_backend`)**: Runtime backend registration/health/unregistration, `supports_ops`, simulated multi-vendor device enumeration (CUDA + Metal + AMD/Intel Vulkan), vendor-neutral unified-memory vs PCIe selection & `PerfProfile` history, driver-missing/init-failure CPU fallback, `MultiGpuPlanner` (`SingleGpu`, `MultiGpuLayerSplit`, `CpuGpuHybrid`, `planHeterogeneousTasks`), collaborative `HardwareBackend::METAL` routing, live Apple Metal compute kernels (`vector_add`, `matvec`, `rmsnorm`, `elemwise`, `softmax`), `HydroXLMetalEngineAdapter` greedy token parity vs CPU, and `GGML_METAL` offloading ([docs/PHASE_36_REPORT.md](docs/PHASE_36_REPORT.md)).
 
 ---
 
@@ -531,8 +549,8 @@ ctest --test-dir build -C Release -R "test_p26|test_p27|test_p28|test_p29|test_p
 ├── examples/                 Public C (c_example.c) and C++ (cpp_example.cpp) consumer examples
 ├── python/                   Python ctypes bindings (heteroaccel.py) and unit tests
 ├── shaders/                  GLSL compute shaders compiled to SPIR-V at build time
-├── tests/                    139 automated CTest executables (Phases 1–35)
-├── docs/                     Architecture notes, benchmark reports, COMPATIBILITY_MATRIX.md, PHASE_32/33/34/35 reports
+├── tests/                    141 automated CTest executables (Phases 1–36)
+├── docs/                     Architecture notes, benchmark reports, COMPATIBILITY_MATRIX.md, PHASE_32–36 reports
 ├── LICENSE                   MIT License
 └── Security.md               Security policy and vulnerability reporting
 ```
@@ -571,6 +589,8 @@ ctest --test-dir build -C Release -R "test_p26|test_p27|test_p28|test_p29|test_p
 ## 🔗 Links
 
 - Repository: <https://github.com/Deep455-16/HeteroAccel>
+- Phase 36 Universal GPU Ecosystem & Backend Orchestration Report: [docs/PHASE_36_REPORT.md](docs/PHASE_36_REPORT.md)
+- Phases 33–35 Independent Verification & Finalization Report: [docs/PHASE_33_34_35_FINALIZATION_REPORT.md](docs/PHASE_33_34_35_FINALIZATION_REPORT.md)
 - Phase 35 & 35A Runtime Correctness & Performance Audit Report: [docs/PHASE_35_RUNTIME_AUDIT_REPORT.md](docs/PHASE_35_RUNTIME_AUDIT_REPORT.md)
 - Phase 34 Model Compatibility & Capability Registry Report: [docs/PHASE_34_REPORT.md](docs/PHASE_34_REPORT.md)
 - Auto-Generated Compatibility Matrix: [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md)
@@ -583,6 +603,6 @@ ctest --test-dir build -C Release -R "test_p26|test_p27|test_p28|test_p29|test_p
 
 <div align="center">
 
-<sub>HeteroAccel v0.32.0 · detect · partition · collaborate · verify · fuse safely</sub>
+<sub>HeteroAccel v0.36.0 · detect · partition · collaborate · verify · fuse safely</sub>
 
 </div>

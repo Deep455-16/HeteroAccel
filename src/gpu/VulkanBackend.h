@@ -27,6 +27,7 @@ public:
     bool isAvailable() const override { return available_; }
     std::string deviceName() const override { return deviceName_; }
     std::string lastError() const override { return lastError_; }
+    std::string backendName() const override { return "Vulkan"; }
 
     // Phase 4: expose the physical device so VulkanAllocator can query
     // memory heap sizes without creating a second Vulkan instance/device.
@@ -112,6 +113,7 @@ public:
     bool isAvailable() const override { return false; }
     std::string deviceName() const override { return ""; }
     std::string lastError() const override { return "Built without Vulkan loader/headers (AGR_HAVE_VULKAN=0)"; }
+    std::string backendName() const override { return "Vulkan"; }
     Buffer createBuffer(size_t) override { return Buffer{}; }
     void destroyBuffer(Buffer&) override {}
     bool upload(const Buffer&, const float*, size_t, double*) override { return false; }

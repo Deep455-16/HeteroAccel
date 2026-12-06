@@ -6,6 +6,7 @@
 #include "orchestration/BackendCapabilities.h"
 #include "orchestration/HardwareDetector.h"
 #include "orchestration/IInferenceEngine.h"
+#include "orchestration/PerfProfile.h"
 
 #include <functional>
 #include <map>
@@ -37,6 +38,18 @@ public:
         uint32_t n_kv_heads = 0;
         uint32_t n_ff = 0;
         uint32_t vocab_size = 0;
+
+        // Phase 36: operation requirements & workload characterization
+        std::vector<std::string> required_ops;
+        size_t workload_tokens = 128;
+        double measured_host_bw_gbps = 0.0;
+    };
+
+    struct CandidateEvaluation {
+        std::string backend_id;
+        float score = 0.0f;
+        bool eligible = false;
+        std::string detail;
     };
 
     struct SelectionResult {
@@ -46,6 +59,13 @@ public:
         bool is_fallback = false;
         bool used_benchmark_history = false;
         size_t estimated_memory_bytes = 0;
+
+        // Phase 36: device assignment & evaluation audit trail
+        int selected_device_index = 0;
+        std::string selected_device_name;
+        float score = 0.0f;
+        std::string score_breakdown;
+        std::vector<CandidateEvaluation> evaluations;
     };
 
     /// What actually happened in the most recent create_engine() call.
@@ -62,7 +82,11 @@ public:
     static EngineOrchestrator& instance();
 
     void register_backend(BackendCapabilities caps);
+    bool unregister_backend(const std::string& backend_id);
+    bool set_backend_health(const std::string& backend_id, bool healthy, const std::string& status);
+    bool get_backend(const std::string& backend_id, BackendCapabilities& out) const;
     void register_engine_factory(const std::string& backend_id, EngineFactory factory);
+    void load_perf_profile(const PerfProfile& profile);
 
     SelectionResult select_backend(const SelectionRequest& req) const;
 

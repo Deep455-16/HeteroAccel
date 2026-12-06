@@ -12,12 +12,13 @@ struct LlmResult {
     std::string error;                // Populated on failure
 
     // --- Backend / device ---
-    std::string backend;              // "CUDA" | "Vulkan" | "CPU"
-    std::string device_name;          // e.g. "Intel(R) Iris(R) Xe Graphics" (Vulkan only)
+    std::string backend;              // "CUDA" | "Metal" | "Vulkan" | "CPU"
+    std::string device_name;          // e.g. "Apple M5 Pro" or "Intel(R) Iris(R) Xe Graphics"
     int         gpu_layers_requested = 0;
     int         gpu_layers_actual    = 0;  // layers llama.cpp placed on GPU
     bool        vulkan_confirmed     = false;  // true if log intercept saw ggml_vulkan
     bool        cuda_confirmed       = false;  // true if CUDA device was selected and layers offloaded
+    bool        metal_confirmed      = false;  // true if Metal device was selected or ggml_metal confirmed
     size_t      device_total_bytes   = 0;      // selected GPU memory after load (0 if unknown)
     size_t      device_free_bytes    = 0;
 

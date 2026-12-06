@@ -35,7 +35,7 @@ struct MemoryInfo {
 // ---------------------------------------------------------------------
 // GPU enumeration (vendor-neutral)
 // ---------------------------------------------------------------------
-enum class GPUVendor { Unknown, Intel, AMD, NVIDIA };
+enum class GPUVendor { Unknown, Intel, AMD, NVIDIA, Apple };
 enum class GPUKind { Unknown, Integrated, Dedicated };
 
 struct GPUInfo {
@@ -127,6 +127,32 @@ struct CUDAInfo {
 };
 
 // ---------------------------------------------------------------------
+// Apple Metal (optional)
+// ---------------------------------------------------------------------
+struct MetalDeviceInfo {
+    int index = 0;
+    std::string name;
+    uint64_t registry_id = 0;
+    bool has_unified_memory = false;
+    bool is_low_power = false;
+    bool is_removable = false;
+    bool is_headless = false;
+    uint64_t recommended_max_working_set_bytes = 0;
+    uint64_t max_buffer_length_bytes = 0;
+    uint32_t max_threads_per_threadgroup = 0;
+    std::string gpu_family;
+    bool supports_float16 = true;
+    bool supports_bfloat16 = false;
+    bool supports_simdgroup_matrix = false;
+};
+
+struct MetalInfo {
+    bool available = false;
+    std::string unavailable_reason;
+    std::vector<MetalDeviceInfo> devices;
+};
+
+// ---------------------------------------------------------------------
 // Aggregate
 // ---------------------------------------------------------------------
 struct HardwareInfo {
@@ -135,6 +161,7 @@ struct HardwareInfo {
     std::vector<GPUInfo> gpus;
     VulkanInfo vulkan;
     CUDAInfo cuda;
+    MetalInfo metal;
 };
 
 inline const char* toString(GPUVendor v) {
@@ -142,6 +169,7 @@ inline const char* toString(GPUVendor v) {
         case GPUVendor::Intel: return "Intel";
         case GPUVendor::AMD: return "AMD";
         case GPUVendor::NVIDIA: return "NVIDIA";
+        case GPUVendor::Apple: return "Apple";
         default: return "Unknown";
     }
 }

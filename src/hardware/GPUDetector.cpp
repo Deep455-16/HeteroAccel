@@ -9,6 +9,8 @@
     #include <windows.h>
     #include <dxgi1_4.h>
     #pragma comment(lib, "dxgi.lib")
+#elif defined(__APPLE__)
+    #include "hardware/MetalDetector.h"
 #else
     #include <cstdlib>
     #include <dirent.h>
@@ -93,7 +95,32 @@ std::vector<GPUInfo> GPUDetector::detect() {
     return gpus;
 }
 
-#else // Non-Windows dev-time fallback (NOT the Phase-1 target platform)
+#elif defined(__APPLE__)
+
+std::vector<GPUInfo> GPUDetector::detect() {
+    std::vector<GPUInfo> gpus;
+    MetalInfo minfo = MetalDetector::detect();
+    for (const auto& d : minfo.devices) {
+        GPUInfo info;
+        info.name = d.name;
+        info.vendor = GPUVendor::Apple;
+        info.kind = d.has_unified_memory ? GPUKind::Integrated : GPUKind::Dedicated;
+        const uint64_t mb = d.recommended_max_working_set_bytes / (1024ULL * 1024ULL);
+        if (d.has_unified_memory) {
+            info.dedicated_vram_mb = 0;
+            info.shared_system_memory_mb = mb;
+        } else {
+            info.dedicated_vram_mb = mb;
+            info.shared_system_memory_mb = 0;
+        }
+        info.total_accessible_memory_mb = mb;
+        info.detected_via_native_api = true;
+        gpus.push_back(std::move(info));
+    }
+    return gpus;
+}
+
+#else // Linux / POSIX dev fallback
 
 namespace {
 

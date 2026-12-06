@@ -4,6 +4,7 @@
 #include "hardware/GPUDetector.h"
 #include "hardware/VulkanDetector.h"
 #include "hardware/CUDADetector.h"
+#include "hardware/MetalDetector.h"
 
 namespace agr {
 
@@ -39,6 +40,13 @@ HardwareInfo HardwareDetector::detectAll() {
     } catch (...) {
         info.cuda.available = false;
         info.cuda.unavailable_reason = "CUDA detection threw an exception";
+    }
+
+    try {
+        info.metal = MetalDetector::detect();
+    } catch (...) {
+        info.metal.available = false;
+        info.metal.unavailable_reason = "Metal detection threw an exception";
     }
 
     return info;

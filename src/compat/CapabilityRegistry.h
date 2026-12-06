@@ -50,6 +50,7 @@ struct ArchEntry {
     std::string ffn;
     EngineSupport hydroxl_cpu;
     EngineSupport hydroxl_vulkan;
+    EngineSupport hydroxl_metal;
     EngineSupport llamacpp;
 };
 
@@ -60,6 +61,7 @@ struct QuantEntry {
     uint32_t    block_bytes = 0;
     EngineSupport hydroxl_cpu;
     EngineSupport hydroxl_vulkan;
+    EngineSupport hydroxl_metal;
     EngineSupport llamacpp;
 };
 

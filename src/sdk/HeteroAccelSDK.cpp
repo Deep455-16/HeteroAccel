@@ -131,7 +131,7 @@ void ha_runtime_destroy(HaRuntime rt) {
 }
 
 const char* ha_version_string(void) {
-    return "0.30.0";
+    return "0.36.0";
 }
 
 HaError ha_runtime_perf_reset(HaRuntime rt) {

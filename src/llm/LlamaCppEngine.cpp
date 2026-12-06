@@ -23,6 +23,8 @@ namespace agr {
 LlamaCppEngine* LlamaCppEngine::s_currentEngine_ = nullptr;
 bool LlamaCppEngine::s_vulkanConfirmed_ = false;
 std::string LlamaCppEngine::s_vulkanDevice_;
+bool LlamaCppEngine::s_metalConfirmed_ = false;
+std::string LlamaCppEngine::s_metalDevice_;
 
 static int s_backendRefCount = 0;
 static std::mutex s_backendMutex;
@@ -43,11 +45,13 @@ std::string lowerCopy(std::string s) {
     return s;
 }
 
-// ggml backend registry name ("CUDA", "Vulkan", "CPU", ...) for a device.
+// ggml backend registry name ("CUDA", "Vulkan", "MTL"->"metal", "CPU", ...) for a device.
 std::string deviceKind(ggml_backend_dev_t dev) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     const char* n = reg ? ggml_backend_reg_name(reg) : nullptr;
-    return lowerCopy(n ? n : "");
+    std::string k = lowerCopy(n ? n : "");
+    if (k == "mtl") return "metal";
+    return k;
 }
 
 // GPU-class devices of one backend kind, in ggml enumeration order.
@@ -89,6 +93,20 @@ void LlamaCppEngine::logCallback(int level, const char* text, void* /*user_data*
                 auto last  = device.find_last_not_of(" \t\r\n");
                 if (first != std::string::npos)
                     s_vulkanDevice_ = device.substr(first, last - first + 1);
+            }
+        }
+    }
+
+    // Detect Metal initialization
+    if (msg.find("ggml_metal") != std::string::npos) {
+        s_metalConfirmed_ = true;
+        auto gpuPos = msg.find("GPU name:");
+        if (gpuPos != std::string::npos) {
+            std::string dev = msg.substr(gpuPos + 9);
+            auto first = dev.find_first_not_of(" \t\r\n");
+            auto last  = dev.find_last_not_of(" \t\r\n");
+            if (first != std::string::npos) {
+                s_metalDevice_ = dev.substr(first, last - first + 1);
             }
         }
     }
@@ -182,13 +200,18 @@ bool LlamaCppEngine::initialize(const LlmConfig& config) {
             mparams.n_gpu_layers = 0;
             selectedDevices.push_back(nullptr);          // empty device list: CPU only
             activeBackend_ = "CPU";
-        } else if (pref == "cuda" || pref == "vulkan") {
+        } else if (pref == "cuda" || pref == "vulkan" || pref == "metal") {
             auto devs = gpuDevicesOfKind(pref);
-            const std::string label = (pref == "cuda") ? "CUDA" : "Vulkan";
+            const std::string label =
+                (pref == "cuda") ? "CUDA" : ((pref == "metal") ? "Metal" : "Vulkan");
             if (devs.empty()) {
-                lastError_ = label + " backend unavailable: llama.cpp was " +
-                             (pref == "cuda" ? "not built with GGML_CUDA (configure with -DHETEROACCEL_ENABLE_CUDA=ON) or no usable CUDA device exists"
-                                             : "not built with GGML_VULKAN or no usable Vulkan device exists");
+                std::string hint = "not built with GGML_VULKAN or no usable Vulkan device exists";
+                if (pref == "cuda") {
+                    hint = "not built with GGML_CUDA (configure with -DHETEROACCEL_ENABLE_CUDA=ON) or no usable CUDA device exists";
+                } else if (pref == "metal") {
+                    hint = "not built with GGML_METAL (configure with -DHETEROACCEL_ENABLE_METAL=ON on macOS) or no usable Metal device exists";
+                }
+                lastError_ = label + " backend unavailable: llama.cpp was " + hint;
                 s_currentEngine_ = nullptr;
                 {
                     std::lock_guard<std::mutex> lk(s_backendMutex);
@@ -198,32 +221,48 @@ bool LlamaCppEngine::initialize(const LlmConfig& config) {
                 backendInited_ = false;
                 return false;
             }
-            int idx = config_.gpu_device_index;
-            if (idx < 0 || idx >= static_cast<int>(devs.size())) {
-                lastError_ = label + " device index " + std::to_string(idx) + " out of range (" +
-                             std::to_string(devs.size()) + " device(s) available)";
-                s_currentEngine_ = nullptr;
-                {
-                    std::lock_guard<std::mutex> lk(s_backendMutex);
-                    s_backendRefCount--;
-                    if (s_backendRefCount == 0) llama_backend_free();
+            if (config_.tensor_split.size() > 1 && devs.size() >= config_.tensor_split.size()) {
+                for (size_t di = 0; di < config_.tensor_split.size(); ++di) {
+                    selectedDevices.push_back(devs[di]);
                 }
-                backendInited_ = false;
-                return false;
+                selectedDevices.push_back(nullptr);
+                mparams.devices      = selectedDevices.data();
+                mparams.main_gpu     = 0;
+                mparams.split_mode   = LLAMA_SPLIT_MODE_LAYER;
+                mparams.tensor_split = config_.tensor_split.data();
+                const char* desc = ggml_backend_dev_description(devs[0]);
+                activeDevice_ = (desc ? std::string(desc) : label) +
+                                " (+" + std::to_string(config_.tensor_split.size() - 1) + " more)";
+                activeBackend_ = label;
+                if (config_.effective_gpu_layers() <= 0) activeBackend_ = "CPU";
+            } else {
+                int idx = config_.gpu_device_index;
+                if (idx < 0 || idx >= static_cast<int>(devs.size())) {
+                    lastError_ = label + " device index " + std::to_string(idx) + " out of range (" +
+                                 std::to_string(devs.size()) + " device(s) available)";
+                    s_currentEngine_ = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lk(s_backendMutex);
+                        s_backendRefCount--;
+                        if (s_backendRefCount == 0) llama_backend_free();
+                    }
+                    backendInited_ = false;
+                    return false;
+                }
+                ggml_backend_dev_t dev = devs[static_cast<size_t>(idx)];
+                selectedDevices.push_back(dev);
+                selectedDevices.push_back(nullptr);
+                mparams.devices    = selectedDevices.data();
+                mparams.main_gpu   = 0;
+                mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
+                const char* desc = ggml_backend_dev_description(dev);
+                activeDevice_  = desc ? desc : "";
+                activeBackend_ = label;
+                if (config_.effective_gpu_layers() <= 0) activeBackend_ = "CPU";
             }
-            ggml_backend_dev_t dev = devs[static_cast<size_t>(idx)];
-            selectedDevices.push_back(dev);
-            selectedDevices.push_back(nullptr);
-            mparams.devices    = selectedDevices.data();
-            mparams.main_gpu   = 0;
-            mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
-            const char* desc = ggml_backend_dev_description(dev);
-            activeDevice_  = desc ? desc : "";
-            activeBackend_ = label;
-            if (config_.effective_gpu_layers() <= 0) activeBackend_ = "CPU";
         } else {
             lastError_ = "Unknown backend preference '" + config_.backend_preference +
-                         "' (expected auto, cpu, cuda or vulkan)";
+                         "' (expected auto, cpu, cuda, vulkan or metal)";
             s_currentEngine_ = nullptr;
             {
                 std::lock_guard<std::mutex> lk(s_backendMutex);
@@ -310,17 +349,22 @@ void LlamaCppEngine::fillMetadata(LlmResult& result) {
     result.gpu_layers_requested = config_.effective_gpu_layers();
     result.gpu_layers_actual    = gpuLayersActual_;
     bool vulkan_used_this_run   = s_vulkanConfirmed_ && (config_.effective_gpu_layers() > 0);
+    bool metal_used_this_run    = s_metalConfirmed_ && (config_.effective_gpu_layers() > 0);
     result.vulkan_confirmed     = vulkan_used_this_run;
-    result.device_name          = s_vulkanDevice_;
-    result.backend              = vulkan_used_this_run ? "Vulkan" : "CPU";
+    result.metal_confirmed      = metal_used_this_run;
+    result.device_name          = vulkan_used_this_run ? s_vulkanDevice_
+                                                       : (metal_used_this_run ? s_metalDevice_ : std::string());
+    result.backend              = vulkan_used_this_run ? "Vulkan"
+                                                       : (metal_used_this_run ? "Metal" : "CPU");
     if (!activeBackend_.empty()) {
-        // Explicit selection (Phase 26): report exactly what was selected, and only
+        // Explicit selection (Phase 26 / Phase 36): report exactly what was selected, and only
         // claim a GPU backend when layers were really offloaded to it.
-        const bool gpuBackend = (activeBackend_ == "CUDA" || activeBackend_ == "Vulkan");
+        const bool gpuBackend = (activeBackend_ == "CUDA" || activeBackend_ == "Vulkan" || activeBackend_ == "Metal");
         if (gpuBackend && gpuLayersActual_ > 0) {
             result.backend = activeBackend_;
             result.vulkan_confirmed = (activeBackend_ == "Vulkan");
             result.cuda_confirmed   = (activeBackend_ == "CUDA");
+            result.metal_confirmed  = (activeBackend_ == "Metal");
             result.device_name      = activeDevice_;
             result.device_total_bytes = devTotal_;
             result.device_free_bytes  = devFree_;
@@ -329,6 +373,7 @@ void LlamaCppEngine::fillMetadata(LlmResult& result) {
             result.gpu_layers_actual = 0;
             result.vulkan_confirmed = false;
             result.cuda_confirmed   = false;
+            result.metal_confirmed  = false;
             result.device_name.clear();
         }
     }
@@ -604,6 +649,36 @@ void LlamaCppEngine::shutdown() {
     initialized_     = false;
     gpuLayersActual_ = 0;
     lastError_.clear();
+}
+
+std::vector<LlamaCppEngine::GgmlDeviceEntry> LlamaCppEngine::listGgmlDevices() {
+    std::vector<GgmlDeviceEntry> out;
+    {
+        std::lock_guard<std::mutex> lk(s_backendMutex);
+        if (s_backendRefCount == 0) {
+            llama_backend_init();
+        }
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (!d) continue;
+            GgmlDeviceEntry e;
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(d);
+            const char* rname = reg ? ggml_backend_reg_name(reg) : nullptr;
+            const char* dname = ggml_backend_dev_name(d);
+            const char* desc  = ggml_backend_dev_description(d);
+            auto t = ggml_backend_dev_type(d);
+            e.kind = (rname && std::strcmp(rname, "MTL") == 0) ? "Metal" : (rname ? rname : "");
+            e.name = dname ? dname : "";
+            e.description = desc ? desc : "";
+            e.is_gpu = (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU);
+            ggml_backend_dev_memory(d, &e.free_bytes, &e.total_bytes);
+            out.push_back(std::move(e));
+        }
+        if (s_backendRefCount == 0) {
+            llama_backend_free();
+        }
+    }
+    return out;
 }
 
 } // namespace agr

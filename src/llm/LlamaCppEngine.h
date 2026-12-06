@@ -79,13 +79,25 @@ public:
     std::string lastError()            const { return lastError_; }
     std::string detectedVulkanDevice() const { return s_vulkanDevice_; }
     bool        vulkanConfirmed()      const { return s_vulkanConfirmed_; }
+    std::string detectedMetalDevice()  const { return s_metalDevice_; }
+    bool        metalConfirmed()       const { return s_metalConfirmed_; }
     int         gpuLayersActual()      const { return gpuLayersActual_; }
     double      modelLoadMs()          const { return modelLoadMs_; }
-    /// Backend actually in use after initialize(): "CUDA" | "Vulkan" | "CPU".
+    /// Backend actually in use after initialize(): "CUDA" | "Metal" | "Vulkan" | "CPU".
     std::string activeBackend()        const { return activeBackend_; }
     std::string activeDeviceName()     const { return activeDevice_; }
     size_t      deviceTotalBytes()     const { return devTotal_; }
     size_t      deviceFreeBytes()      const { return devFree_; }
+
+    struct GgmlDeviceEntry {
+        std::string kind;        // "CUDA", "Metal", "Vulkan", "CPU", ...
+        std::string name;
+        std::string description;
+        size_t      free_bytes = 0;
+        size_t      total_bytes = 0;
+        bool        is_gpu = false;
+    };
+    static std::vector<GgmlDeviceEntry> listGgmlDevices();
 
 private:
     void fillMetadata(LlmResult& result);
@@ -120,9 +132,11 @@ private:
     // Global state for the log-capture window (set/cleared in initialize)
     static LlamaCppEngine* s_currentEngine_;
     
-    // Global state for Vulkan discovery (llama.cpp only logs this once per process)
+    // Global state for Vulkan/Metal discovery (llama.cpp only logs this once per process)
     static bool        s_vulkanConfirmed_;
     static std::string s_vulkanDevice_;
+    static bool        s_metalConfirmed_;
+    static std::string s_metalDevice_;
 };
 
 } // namespace agr

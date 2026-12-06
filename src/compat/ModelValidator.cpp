@@ -186,6 +186,30 @@ void finalizeVerdicts(ValidationReport& r, const ArchEntry* arch, bool probe_ok,
     }
     r.engines.push_back(vk);
 
+    // hydroxl_metal
+    EngineVerdict mtl;
+    mtl.engine = "hydroxl_metal";
+    if (!cpu.usable) {
+        mtl.usable = false;
+        mtl.level = cpu.level;
+        mtl.reason = cpu.reason;
+    } else {
+        mtl.level = arch ? arch->hydroxl_metal.level : SupportLevel::RECOGNIZED;
+        mtl.usable = true;
+        for (uint32_t id : weight_types) {
+            const QuantEntry* q = reg.findQuant(id);
+            if (!q || q->hydroxl_metal.level < SupportLevel::RECOGNIZED) {
+                mtl.usable = false;
+                mtl.reason = std::string("tensor type ") + typeName(id) +
+                             " is not in the hydroxl_metal gate; the orchestrator routes it to hydroxl_cpu or metal (llama.cpp)";
+                break;
+            }
+        }
+        if (mtl.usable) mtl.reason = "quant types pass the hydroxl_metal gate (an Apple Metal GPU is still required at run time)";
+        if (!mtl.usable) mtl.level = SupportLevel::UNSUPPORTED;
+    }
+    r.engines.push_back(mtl);
+
     // llamacpp
     EngineVerdict lc;
     lc.engine = "llamacpp";

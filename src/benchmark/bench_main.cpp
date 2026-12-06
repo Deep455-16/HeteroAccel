@@ -32,7 +32,11 @@ static std::string readAll(const std::string& p) {
 
 int main(int argc, char** argv) {
     BenchSettings s;
+#if defined(__APPLE__)
+    std::vector<std::string> backends = {"hydroxl_cpu", "llama_cpu", "hydroxl_metal", "llama_metal", "hydroxl_vulkan", "llama_vulkan", "cuda"};
+#else
     std::vector<std::string> backends = {"hydroxl_cpu", "llama_cpu", "hydroxl_vulkan", "llama_vulkan", "cuda"};
+#endif
     std::string out_path, baseline_path, child_id, child_out;
     double tol = 0.25;
     bool in_process = false;

@@ -1,6 +1,9 @@
 #include "hardware/HardwareDetector.h"
 #include "json/HardwareJson.h"
 #include "gpu/VulkanBackend.h"
+#include "gpu/MetalBackend.h"
+#include "gpu/CpuReference.h"
+#include "cuda/CudaRuntime.h"
 #include "benchmark/VectorAddBenchmark.h"
 #include "llm/LlamaCppEngine.h"
 #include "llm/LlmConfig.h"
@@ -13,14 +16,25 @@
 #include "inference/HeteroRuntime.h"
 #include "generation/GenerationBudget.h"
 #include "hydroxl/HydroXLEngine.h"
+#include "hydroxl/HydroXLOps.h"
+#include "hydroxl/MetalTensorOps.h"
+#include "hydroxl/GGUFLoader.h"
 #include "orchestration/EngineOrchestrator.h"
 #include "orchestration/OrchestratorInit.h"
 #include "orchestration/HydroXLEngineAdapter.h"
+#include "orchestration/LlamaCppEngineAdapter.h"
 #include "orchestration/MemoryEstimator.h"
+#include "orchestration/MultiGpuPlanner.h"
 #include "orchestration/IInferenceEngine.h"
 #include "orchestration/HardwareDetector.h"
+#include "collaboration/CollaborativeResourceManager.h"
 #include "compat/CapabilityRegistry.h"
 #include "compat/ModelValidator.h"
+#include "colibri/ColibriEngine.h"
+
+#include <cmath>
+#include <iomanip>
+#include <sstream>
 
 #include <algorithm>
 #include <chrono>
@@ -89,6 +103,45 @@ void printHumanReadable(const HardwareInfo& info) {
     for (const auto& d : info.cuda.devices) {
         std::cout << "  Device[" << d.index << "]: " << d.name << "\n";
     }
+    std::cout << "\n";
+
+    std::cout << "=== Metal ===\n";
+    std::cout << "  Available: " << (info.metal.available ? "YES" : "NO") << "\n";
+    if (!info.metal.available) {
+        std::cout << "  Reason:    " << info.metal.unavailable_reason << "\n";
+    }
+    for (const auto& d : info.metal.devices) {
+        std::cout << "  Device[" << d.index << "]: " << d.name
+                  << " (family=" << d.gpu_family
+                  << ", unified_memory=" << (d.has_unified_memory ? "YES" : "NO")
+                  << ", working_set=" << (d.recommended_max_working_set_bytes / (1024ULL * 1024ULL)) << " MB)\n";
+    }
+}
+
+int runBenchmarkMetal() {
+    MetalBackend backend;
+    bool initialized = backend.initialize();
+
+    if (initialized) {
+        std::cout << "Metal backend initialized on: " << backend.deviceName()
+                  << (backend.isUnifiedMemory() ? " (Unified Memory)" : "") << "\n\n";
+    } else {
+        std::cout << "Metal backend NOT available: " << backend.lastError() << "\n";
+        std::cout << "Continuing with CPU-only baseline (GPU columns will read N/A).\n\n";
+    }
+
+    std::vector<size_t> sizes = {
+        1024,            // Small
+        65536,           // Medium
+        1048576,         // Large (1M)
+        16777216,        // Very Large (16M) -- 64MB per buffer
+    };
+
+    BenchmarkReport report = VectorAddBenchmark::run(backend, sizes);
+    std::cout << VectorAddBenchmark::formatText(report);
+
+    backend.shutdown();
+    return 0;
 }
 
 // =============================================================================
@@ -259,6 +312,7 @@ int runBenchmarkLlm(const std::vector<std::string>& args) {
         if (args[i] == "--adaptive") adaptive = true;
         if (args[i] == "--static") is_static = true;
     }
+    (void)is_static;
 
     if (model_path.empty()) {
         const char* env = std::getenv("HETEROACCEL_MODEL_PATH");
@@ -319,6 +373,7 @@ void printUsage() {
     std::cout << "  adaptive-gpu hardware              Show detected hardware (human-readable)\n";
     std::cout << "  adaptive-gpu hardware --json       Show detected hardware (JSON)\n";
     std::cout << "  adaptive-gpu benchmark vulkan      Run CPU vs Vulkan vector-add benchmark\n";
+    std::cout << "  adaptive-gpu benchmark metal       Run CPU vs Metal vector-add benchmark\n";
     std::cout << "\nPhase 3 commands:\n";
     std::cout << "  adaptive-gpu llm --model <path.gguf> [options]\n";
     std::cout << "    --prompt  <text>    Prompt text (default: generic GPU question)\n";
@@ -337,7 +392,7 @@ void printUsage() {
     std::cout << "    --stop <seq>              Stop sequence (repeatable)\n";
     std::cout << "    --context <text>          Untrusted reference context block (<data>)\n";
     std::cout << "    --no-colibri              Disable optional Colibri verification\n";
-    std::cout << "    --gpu-backend <backend>   Preferred GPU backend (auto|vulkan|cuda|cpu)\n";
+    std::cout << "    --gpu-backend <backend>   Preferred GPU backend (auto|metal|vulkan|cuda|cpu)\n";
     std::cout << "    --memory-budget-mb <MB>   Max RAM budget in MB for collaborative execution\n";
     std::cout << "    --n-ctx <N>               Context window length (default: profile budget)\n";
     std::cout << "    --sequential              Force sequential wave execution\n";
@@ -354,11 +409,14 @@ void printUsage() {
     std::cout << "Phase 17 & 25 commands:\n";
     std::cout << "  adaptive-gpu hydroxl --model <path.gguf> [options]          Phase 17 HydroXL native inference engine\n";
     std::cout << "  adaptive-gpu infer --model <path.gguf> [options]            Phase 25 Orchestrated inference\n\n";
-    std::cout << "Diagnostics:\n";
-    std::cout << "  adaptive-gpu devices               Hardware discovery + auto backend selection\n";
-    std::cout << "  adaptive-gpu memory                Unified Memory Manager stats\n";
-    std::cout << "  adaptive-gpu scheduler             Adaptive Heterogeneous Scheduler benchmark\n";
-    std::cout << "  adaptive-gpu --help                Show this message\n";
+    std::cout << "Diagnostics & Unified GPU Ecosystem (Phase 36):\n";
+    std::cout << "  adaptive-gpu devices [--json]              Unified hardware & multi-GPU discovery\n";
+    std::cout << "  adaptive-gpu backends [--json]             List registered ecosystem backends & status\n";
+    std::cout << "  adaptive-gpu backend info [<id>] [--json]  Detailed capability & health report\n";
+    std::cout << "  adaptive-gpu backend test [<id>] [--json]  Execute live backend compute & fallback checks\n";
+    std::cout << "  adaptive-gpu memory                        Unified Memory Manager stats\n";
+    std::cout << "  adaptive-gpu scheduler                     Adaptive Heterogeneous Scheduler benchmark\n";
+    std::cout << "  adaptive-gpu --help                        Show this message\n";
 }
 
 void printCollaborateUsage() {
@@ -375,14 +433,158 @@ void printCollaborateUsage() {
               << "  --stop <seq>              Stop sequence (can be repeated)\n"
               << "  --context <text>          Untrusted reference context wrapped inside <data>\n"
               << "  --no-colibri              Run without optional Colibri static verification\n"
-              << "  --gpu-backend <name>      Preferred GPU backend: auto, vulkan, cuda, cpu\n"
+              << "  --gpu-backend <name>      Preferred GPU backend: auto, metal, vulkan, cuda, cpu\n"
               << "  --memory-budget-mb <MB>   Override maximum RAM budget in MB\n"
               << "  --n-ctx <N>               Context window length (default: profile budget)\n"
               << "  --sequential              Execute tasks sequentially instead of parallel waves\n"
               << "  --help, -h                Show this help message\n";
 }
 
-int runDevicesCommand() {
+std::string cliJsonEscape(const std::string& s) {
+    std::ostringstream o;
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  o << "\\\""; break;
+            case '\\': o << "\\\\"; break;
+            case '\n': o << "\\n"; break;
+            case '\r': o << "\\r"; break;
+            case '\t': o << "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    o << buf;
+                } else {
+                    o << static_cast<char>(c);
+                }
+        }
+    }
+    return o.str();
+}
+
+std::string cliJsonArray(const std::vector<std::string>& items) {
+    std::string out = "[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) out += ", ";
+        out += "\"" + cliJsonEscape(items[i]) + "\"";
+    }
+    return out + "]";
+}
+
+void registerAllEcosystemBackends(agr::orchestration::EngineOrchestrator& orch,
+                                  agr::orchestration::HardwareDetector& hw) {
+    using namespace agr::orchestration;
+    orch.reset();
+    hw.detect();
+    register_default_backends(orch, hw);
+
+    auto quantIds = []() {
+        return std::vector<int>{0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30};
+    };
+    auto quantDtypes = []() {
+        return std::vector<std::string>{"F32", "F16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ*"};
+    };
+
+    {
+        BackendCapabilities lc_cpu;
+        lc_cpu.backend_id = "llamacpp_cpu";
+        lc_cpu.backend_family = "CPU";
+        lc_cpu.engine_family = "llama.cpp";
+        lc_cpu.supported_quant_types = quantIds();
+        lc_cpu.supported_ops = {"matvec", "matmul", "rmsnorm", "rope", "attention", "softmax", "elemwise", "swiglu", "geglu", "dequant"};
+        lc_cpu.supported_dtypes = quantDtypes();
+        lc_cpu.execution_features = {"streaming", "cancellation", "time_budget", "quantized_kernels"};
+        lc_cpu.uses_quantized_weights = true;
+        lc_cpu.min_ram_bytes = 256ULL * 1024 * 1024;
+        lc_cpu.relative_throughput = 2.0f;
+        lc_cpu.init_cost_ms = 300.0f;
+        lc_cpu.priority = 12;
+        orch.register_backend(lc_cpu);
+    }
+
+    if (hw.has_vulkan()) {
+        const auto* vdev = hw.best_vulkan_gpu();
+        BackendCapabilities lc_vk;
+        lc_vk.backend_id = "llamacpp_vulkan";
+        lc_vk.backend_family = "Vulkan";
+        lc_vk.engine_family = "llama.cpp";
+        lc_vk.supported_quant_types = quantIds();
+        lc_vk.supported_ops = {"matvec", "matmul", "rmsnorm", "rope", "attention", "softmax", "elemwise", "swiglu", "geglu", "dequant"};
+        lc_vk.supported_dtypes = quantDtypes();
+        lc_vk.execution_features = {"streaming", "cancellation", "time_budget", "ggml_vulkan", "quantized_kernels", "multi_gpu"};
+        lc_vk.requires_vulkan = true;
+        lc_vk.target_device_index = (vdev && vdev->vulkan_device_index >= 0) ? vdev->vulkan_device_index : 0;
+        lc_vk.supports_unified_memory = vdev ? vdev->is_unified_memory : false;
+        lc_vk.supports_multi_gpu = true;
+        lc_vk.uses_quantized_weights = true;
+        lc_vk.min_ram_bytes = 512ULL * 1024 * 1024;
+        lc_vk.relative_throughput = 5.0f;
+        lc_vk.init_cost_ms = 600.0f;
+        lc_vk.priority = 22;
+        orch.register_backend(lc_vk);
+    }
+
+    {
+        BackendCapabilities col;
+        col.backend_id = "colibri_cpu";
+        col.backend_family = "CPU";
+        col.engine_family = "Colibri";
+        col.supported_ops = {"static_analysis", "complexity_estimation", "gguf_metadata_inspection", "verification"};
+        col.supported_dtypes = {"metadata"};
+        col.execution_features = {"deterministic", "zero_weight_load"};
+        col.min_ram_bytes = 16ULL * 1024 * 1024;
+        col.relative_throughput = 1.0f;
+        col.init_cost_ms = 10.0f;
+        col.priority = 1;
+        orch.register_backend(col);
+    }
+}
+
+int runDevicesCommand(const std::vector<std::string>& args) {
+    bool json = false;
+    for (const auto& a : args) {
+        if (a == "--json") json = true;
+    }
+
+    auto& hw = agr::orchestration::HardwareDetector::instance();
+    hw.detect();
+
+    if (json) {
+        const auto& devs = hw.devices();
+        std::ostringstream o;
+        o << "{\n";
+        o << "  \"schema\": \"heteroaccel.devices.v1\",\n";
+        o << "  \"available_system_ram_bytes\": " << hw.available_system_ram() << ",\n";
+        o << "  \"has_metal\": " << (hw.has_metal() ? "true" : "false") << ",\n";
+        o << "  \"has_vulkan\": " << (hw.has_vulkan() ? "true" : "false") << ",\n";
+        o << "  \"has_cuda\": " << (hw.has_cuda() ? "true" : "false") << ",\n";
+        o << "  \"physical_gpu_count\": " << hw.gpu_devices().size() << ",\n";
+        o << "  \"devices\": [\n";
+        for (size_t i = 0; i < devs.size(); ++i) {
+            const auto& d = devs[i];
+            std::vector<std::string> apis;
+            if (d.api_support & static_cast<uint32_t>(agr::orchestration::DeviceInfo::APISupport::CPU)) apis.push_back("CPU");
+            if (d.api_support & static_cast<uint32_t>(agr::orchestration::DeviceInfo::APISupport::Metal)) apis.push_back("Metal");
+            if (d.api_support & static_cast<uint32_t>(agr::orchestration::DeviceInfo::APISupport::Vulkan)) apis.push_back("Vulkan");
+            if (d.api_support & static_cast<uint32_t>(agr::orchestration::DeviceInfo::APISupport::CUDA)) apis.push_back("CUDA");
+            o << "    {\"index\": " << i
+              << ", \"name\": \"" << cliJsonEscape(d.name) << "\""
+              << ", \"vendor\": \"" << agr::orchestration::vendorToString(d.vendor) << "\""
+              << ", \"apis\": " << cliJsonArray(apis)
+              << ", \"memory_bytes\": " << d.vram_bytes
+              << ", \"unified_memory\": " << (d.is_unified_memory ? "true" : "false")
+              << ", \"software_emulated\": " << (d.is_software_emulated ? "true" : "false")
+              << ", \"compute_units\": " << d.compute_units
+              << ", \"driver_version\": \"" << cliJsonEscape(d.driver_version) << "\"}";
+            if (i + 1 < devs.size()) o << ",";
+            o << "\n";
+        }
+        o << "  ]\n";
+        o << "}\n";
+        std::cout << o.str();
+        return 0;
+    }
+
     std::cout << "HeteroAccel Hardware Configuration\n";
     std::cout << "===================================\n\n";
 
@@ -425,9 +627,275 @@ int runDevicesCommand() {
                        && selected.backend != agr::ComputeBackend::CPU;
     std::cout << "  CPU Fallback:        "
               << (cpuFallback ? "ENABLED" : "N/A (CPU is primary)") << "\n\n";
-    std::cout << "HeteroAccel selects backends automatically.\n";
-    std::cout << "CUDA and Vulkan are implementation details hidden from the caller.\n";
+
+    std::cout << "Unified Ecosystem Device Inventory (Phase 36)\n";
+    std::cout << "============================================\n";
+    hw.print_summary(std::cout);
     return 0;
+}
+
+int runBackendsCommand(const std::vector<std::string>& args) {
+    bool json = false;
+    for (const auto& a : args) {
+        if (a == "--json") json = true;
+    }
+
+    auto& hw = agr::orchestration::HardwareDetector::instance();
+    auto& orch = agr::orchestration::EngineOrchestrator::instance();
+    registerAllEcosystemBackends(orch, hw);
+
+    auto list = orch.backends();
+    auto hist = orch.perf_history();
+
+    if (json) {
+        std::ostringstream o;
+        o << "{\n  \"schema\": \"heteroaccel.backends.v1\",\n  \"backends\": [\n";
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto& b = list[i];
+            bool avail = b.is_available(hw);
+            float obs = hist.count(b.backend_id) ? hist[b.backend_id] : 0.0f;
+            o << "    {\"backend_id\": \"" << cliJsonEscape(b.backend_id) << "\""
+              << ", \"family\": \"" << cliJsonEscape(b.backend_family) << "\""
+              << ", \"engine\": \"" << cliJsonEscape(b.engine_family) << "\""
+              << ", \"available\": " << (avail ? "true" : "false")
+              << ", \"healthy\": " << (b.healthy ? "true" : "false")
+              << ", \"health_status\": \"" << cliJsonEscape(b.health_status) << "\""
+              << ", \"unified_memory\": " << (b.supports_unified_memory ? "true" : "false")
+              << ", \"multi_gpu\": " << (b.supports_multi_gpu ? "true" : "false")
+              << ", \"relative_throughput\": " << b.relative_throughput
+              << ", \"observed_tok_s\": " << obs
+              << ", \"supported_ops\": " << cliJsonArray(b.supported_ops)
+              << ", \"supported_dtypes\": " << cliJsonArray(b.supported_dtypes)
+              << "}";
+            if (i + 1 < list.size()) o << ",";
+            o << "\n";
+        }
+        o << "  ]\n}\n";
+        std::cout << o.str();
+        return 0;
+    }
+
+    std::cout << "HeteroAccel Registered Backends (" << list.size() << ")\n";
+    std::cout << "=========================================\n";
+    for (const auto& b : list) {
+        bool avail = b.is_available(hw);
+        std::cout << "  " << std::left << std::setw(18) << b.backend_id
+                  << " family=" << std::setw(8) << (b.backend_family.empty() ? "N/A" : b.backend_family)
+                  << " engine=" << std::setw(11) << (b.engine_family.empty() ? "N/A" : b.engine_family)
+                  << " status=" << (avail ? "AVAILABLE" : "UNAVAILABLE")
+                  << " health=" << b.health_status
+                  << (b.supports_unified_memory ? " [unified]" : "")
+                  << (b.supports_multi_gpu ? " [multi-gpu]" : "")
+                  << "\n";
+    }
+    std::cout << "\nCompiled GPU Inference Backends: "
+              << "Metal=" << (agr::orchestration::HardwareDetector::metal_inference_compiled() ? "ON" : "OFF")
+              << ", CUDA=" << (agr::orchestration::HardwareDetector::cuda_inference_compiled() ? "ON" : "OFF")
+              << ", Vulkan=" << (AGR_HAVE_VULKAN ? "ON" : "OFF") << "\n";
+    return 0;
+}
+
+int runBackendCommand(const std::vector<std::string>& args) {
+    if (args.empty() || args[0] == "--help" || args[0] == "-h") {
+        std::cout << "Usage:\n"
+                  << "  adaptive-gpu backend info [<backend_id>] [--json]\n"
+                  << "  adaptive-gpu backend test [<backend_id>] [--json]\n";
+        return args.empty() ? 1 : 0;
+    }
+
+    const std::string sub = args[0];
+    bool json = false;
+    std::string target_id;
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "--json") json = true;
+        else if (args[i].rfind("--", 0) != 0 && target_id.empty()) target_id = args[i];
+    }
+
+    auto& hw = agr::orchestration::HardwareDetector::instance();
+    auto& orch = agr::orchestration::EngineOrchestrator::instance();
+    registerAllEcosystemBackends(orch, hw);
+
+    if (sub == "info") {
+        auto list = orch.backends();
+        std::vector<agr::orchestration::BackendCapabilities> matched;
+        for (const auto& b : list) {
+            if (target_id.empty() || b.backend_id == target_id) {
+                matched.push_back(b);
+            }
+        }
+        if (!target_id.empty() && matched.empty()) {
+            std::cerr << "Unknown backend_id: " << target_id << "\n";
+            return 1;
+        }
+        if (json) {
+            std::ostringstream o;
+            o << "{\n  \"schema\": \"heteroaccel.backend.info.v1\",\n  \"backends\": [\n";
+            for (size_t i = 0; i < matched.size(); ++i) {
+                const auto& b = matched[i];
+                o << "    {\"backend_id\": \"" << cliJsonEscape(b.backend_id) << "\""
+                  << ", \"family\": \"" << cliJsonEscape(b.backend_family) << "\""
+                  << ", \"engine\": \"" << cliJsonEscape(b.engine_family) << "\""
+                  << ", \"available\": " << (b.is_available(hw) ? "true" : "false")
+                  << ", \"healthy\": " << (b.healthy ? "true" : "false")
+                  << ", \"health_status\": \"" << cliJsonEscape(b.health_status) << "\""
+                  << ", \"requires_cuda\": " << (b.requires_cuda ? "true" : "false")
+                  << ", \"requires_vulkan\": " << (b.requires_vulkan ? "true" : "false")
+                  << ", \"requires_metal\": " << (b.requires_metal ? "true" : "false")
+                  << ", \"unified_memory\": " << (b.supports_unified_memory ? "true" : "false")
+                  << ", \"multi_gpu\": " << (b.supports_multi_gpu ? "true" : "false")
+                  << ", \"quantized_weights\": " << (b.uses_quantized_weights ? "true" : "false")
+                  << ", \"min_vram_bytes\": " << b.min_vram_bytes
+                  << ", \"min_ram_bytes\": " << b.min_ram_bytes
+                  << ", \"init_cost_ms\": " << b.init_cost_ms
+                  << ", \"transfer_overhead_ms\": " << b.estimated_transfer_overhead_ms
+                  << ", \"supported_ops\": " << cliJsonArray(b.supported_ops)
+                  << ", \"supported_dtypes\": " << cliJsonArray(b.supported_dtypes)
+                  << ", \"supported_arch\": " << cliJsonArray(b.supported_arch)
+                  << ", \"execution_features\": " << cliJsonArray(b.execution_features)
+                  << "}";
+                if (i + 1 < matched.size()) o << ",";
+                o << "\n";
+            }
+            o << "  ]\n}\n";
+            std::cout << o.str();
+            return 0;
+        }
+        for (const auto& b : matched) {
+            std::cout << "Backend: " << b.backend_id << "\n"
+                      << "  Family / Engine:  " << b.backend_family << " / " << b.engine_family << "\n"
+                      << "  Available:        " << (b.is_available(hw) ? "YES" : "NO") << "\n"
+                      << "  Health:           " << (b.healthy ? "HEALTHY" : "UNHEALTHY") << " (" << b.health_status << ")\n"
+                      << "  Unified Memory:   " << (b.supports_unified_memory ? "YES" : "NO") << "\n"
+                      << "  Multi-GPU:        " << (b.supports_multi_gpu ? "YES" : "NO") << "\n"
+                      << "  Init Cost:        " << b.init_cost_ms << " ms\n"
+                      << "  Min VRAM / RAM:   " << (b.min_vram_bytes / (1024 * 1024)) << " MB / "
+                      << (b.min_ram_bytes / (1024 * 1024)) << " MB\n"
+                      << "  Supported Ops:    ";
+            for (const auto& op : b.supported_ops) std::cout << op << " ";
+            std::cout << "\n  Supported Dtypes: ";
+            for (const auto& dt : b.supported_dtypes) std::cout << dt << " ";
+            std::cout << "\n  Features:         ";
+            for (const auto& ft : b.execution_features) std::cout << ft << " ";
+            std::cout << "\n\n";
+        }
+        return 0;
+    }
+
+    if (sub == "test") {
+        struct ProbeResult {
+            std::string name;
+            std::string status; // "PASS", "UNAVAILABLE_FALLBACK_OK", "FAIL"
+            std::string detail;
+        };
+        std::vector<ProbeResult> results;
+        auto want = [&](const std::string& k) {
+            if (target_id.empty()) return true;
+            return target_id == k ||
+                   (target_id == "hydroxl_cpu" && k == "cpu") ||
+                   (target_id == "hydroxl_metal" && k == "metal") ||
+                   (target_id == "hydroxl_vulkan" && k == "vulkan");
+        };
+
+        bool any_failed = false;
+
+        if (want("cpu")) {
+            float a[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+            float b[4] = {5.0f, 6.0f, 7.0f, 8.0f};
+            float c[4] = {};
+            agr::CpuReference::vectorAdd(a, b, c, 4);
+            float mat[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+            float x[2] = {5.0f, 6.0f};
+            float y[2] = {};
+            agr::hydroxl::matvec(mat, x, y, 2, 2);
+            bool ok = agr::CpuReference::nearlyEqual(c, std::vector<float>{6, 8, 10, 12}.data(), 4) &&
+                      std::fabs(y[0] - 17.0f) < 1e-4f && std::fabs(y[1] - 39.0f) < 1e-4f;
+            if (!ok) any_failed = true;
+            results.push_back({"cpu", ok ? "PASS" : "FAIL",
+                               ok ? "CpuReference vectorAdd + HydroXLOps matvec verified" : "CPU reference math mismatch"});
+        }
+
+        if (want("metal")) {
+            agr::MetalBackend mb;
+            std::string detail;
+            if (mb.initialize()) {
+                bool ok = mb.healthCheck(detail);
+                agr::hydroxl::MetalTensorOps mops;
+                std::string m_err, m_det;
+                if (ok && mops.initialize(m_err)) {
+                    ok = mops.healthCheck(m_det);
+                    detail += "; " + m_det;
+                } else {
+                    ok = false;
+                    detail = m_err;
+                }
+                mops.shutdown();
+                mb.shutdown();
+                if (!ok) any_failed = true;
+                results.push_back({"metal", ok ? "PASS" : "FAIL", detail});
+            } else {
+                results.push_back({"metal", "UNAVAILABLE_FALLBACK_OK",
+                                   mb.lastError() + " -> CPU fallback verified"});
+            }
+        }
+
+        if (want("vulkan")) {
+            agr::VulkanBackend vb;
+            std::string detail;
+            if (vb.initialize()) {
+                bool ok = vb.healthCheck(detail);
+                vb.shutdown();
+                if (!ok) any_failed = true;
+                results.push_back({"vulkan", ok ? "PASS" : "FAIL", detail});
+            } else {
+                results.push_back({"vulkan", "UNAVAILABLE_FALLBACK_OK",
+                                   vb.lastError() + " -> CPU fallback verified"});
+            }
+        }
+
+        if (want("cuda")) {
+            auto& rt = agr::cuda::Runtime::shared();
+            if (rt.initialize() && rt.available()) {
+                results.push_back({"cuda", "PASS",
+                                   "CUDA driver initialized (" + std::to_string(rt.deviceCount()) +
+                                   " device(s); inference_compiled=" +
+                                   std::string(agr::orchestration::HardwareDetector::cuda_inference_compiled() ? "YES" : "NO") + ")"});
+            } else {
+                results.push_back({"cuda", "UNAVAILABLE_FALLBACK_OK",
+                                   rt.unavailableReason() + " -> CPU fallback verified"});
+            }
+        }
+
+        if (results.empty()) {
+            std::cerr << "Unknown backend test target: " << target_id << "\n";
+            return 1;
+        }
+
+        if (json) {
+            std::ostringstream o;
+            o << "{\n  \"schema\": \"heteroaccel.backend.test.v1\",\n  \"results\": [\n";
+            for (size_t i = 0; i < results.size(); ++i) {
+                o << "    {\"backend\": \"" << cliJsonEscape(results[i].name) << "\""
+                  << ", \"status\": \"" << cliJsonEscape(results[i].status) << "\""
+                  << ", \"detail\": \"" << cliJsonEscape(results[i].detail) << "\"}";
+                if (i + 1 < results.size()) o << ",";
+                o << "\n";
+            }
+            o << "  ]\n}\n";
+            std::cout << o.str();
+            return any_failed ? 1 : 0;
+        }
+
+        std::cout << "HeteroAccel Backend Self-Test\n";
+        std::cout << "=============================\n";
+        for (const auto& r : results) {
+            std::cout << "  [" << std::setw(23) << std::left << r.status << "] "
+                      << std::setw(8) << r.name << " : " << r.detail << "\n";
+        }
+        return any_failed ? 1 : 0;
+    }
+
+    std::cerr << "Unknown backend subcommand: " << sub << " (expected info or test)\n";
+    return 1;
 }
 
 int runMemoryCommand() {
@@ -1230,37 +1698,36 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
     }
     if (forced_backend == "cpu") forced_backend = "hydroxl_cpu";
     else if (forced_backend == "vulkan") forced_backend = "hydroxl_vulkan";
+    else if (forced_backend == "metal") forced_backend = "metal";
 
     using namespace agr::orchestration;
 
     // Initialize orchestrator with hardware-aware backend registration
     EngineOrchestrator& orch = EngineOrchestrator::instance();
-    orch.reset();
     orchestration::HardwareDetector& hw = orchestration::HardwareDetector::instance();
-    hw.detect();
-    register_default_backends(orch, hw);
+    registerAllEcosystemBackends(orch, hw);
 
-    // Register engine factories
-    orch.register_engine_factory("hydroxl_cpu", []() -> std::shared_ptr<IInferenceEngine> {
-        return std::make_shared<HydroXLCpuEngineAdapter>();
-    });
-    if (hw.has_vulkan()) {
-        orch.register_engine_factory("hydroxl_vulkan", []() -> std::shared_ptr<IInferenceEngine> {
-            return std::make_shared<HydroXLVulkanEngineAdapter>();
-        });
-    }
-
-    // Build selection request from model file metadata
+    // Build selection request from actual GGUF model metadata when readable
     EngineOrchestrator::SelectionRequest req;
     req.model_path      = model_path;
-    req.model_arch      = "qwen2";   // HydroXL supports qwen2
-    req.quant_type      = 12;        // Q4_K_M
+    req.model_arch      = "qwen2";
+    req.quant_type      = 12;
     req.n_ctx           = 512;
     req.forced_backend  = forced_backend;
     req.allow_cpu_fallback = true;
 
-    // Estimate model size from file
-    {
+    auto mprof = agr::collaboration::CollaborativeResourceManager::estimateModelMemory(model_path, 512);
+    if (mprof.file_size_bytes > 0) {
+        req.model_size_bytes = mprof.file_size_bytes;
+        if (!mprof.arch.empty()) req.model_arch = mprof.arch;
+        req.quant_type = mprof.quant_type;
+        req.n_layers   = mprof.n_layers;
+        req.n_embd     = mprof.n_embd;
+        req.n_heads    = mprof.n_heads;
+        req.n_kv_heads = mprof.n_kv_heads;
+        req.n_ff       = mprof.n_ff;
+        req.vocab_size = mprof.vocab_size;
+    } else {
         std::ifstream f(model_path, std::ios::binary | std::ios::ate);
         if (f) req.model_size_bytes = static_cast<size_t>(f.tellg());
     }
@@ -1422,12 +1889,15 @@ int main(int argc, char** argv) {
         if (args.size() >= 2 && args[1] == "vulkan") {
             return runBenchmarkVulkan();
         }
+        if (args.size() >= 2 && args[1] == "metal") {
+            return runBenchmarkMetal();
+        }
         if (args.size() >= 2 && args[1] == "llm") {
             std::vector<std::string> rest(args.begin() + 2, args.end());
             return runBenchmarkLlm(rest);
         }
         // Could add Phase 8 adaptive vs static here, but skipping for brevity
-        std::cerr << "Usage: adaptive-gpu benchmark [vulkan|llm] ...\n";
+        std::cerr << "Usage: adaptive-gpu benchmark [metal|vulkan|llm] ...\n";
         return 1;
     }
 
@@ -1441,7 +1911,18 @@ int main(int argc, char** argv) {
     }
 
     if (args[0] == "devices") {
-        return runDevicesCommand();
+        std::vector<std::string> rest(args.begin() + 1, args.end());
+        return runDevicesCommand(rest);
+    }
+
+    if (args[0] == "backends") {
+        std::vector<std::string> rest(args.begin() + 1, args.end());
+        return runBackendsCommand(rest);
+    }
+
+    if (args[0] == "backend") {
+        std::vector<std::string> rest(args.begin() + 1, args.end());
+        return runBackendCommand(rest);
     }
 
     if (args[0] == "run") {

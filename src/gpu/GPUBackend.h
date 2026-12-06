@@ -31,6 +31,9 @@ public:
     virtual bool isAvailable() const = 0;
     virtual std::string deviceName() const = 0;
     virtual std::string lastError() const = 0;
+    virtual std::string backendName() const { return "Unknown"; }
+    virtual bool isUnifiedMemory() const { return false; }
+    virtual size_t deviceMemoryBytes() const { return 0; }
 
     // Allocates a GPU-visible buffer of sizeBytes. Returns an invalid
     // Buffer (id == 0) on failure.
@@ -50,6 +53,45 @@ public:
     // phases can be reported separately and honestly.
     virtual bool executeVectorAdd(const Buffer& a, const Buffer& b, Buffer& c,
                                    uint32_t elementCount, double* outExecuteMs = nullptr) = 0;
+
+    // Lightweight runtime health & correctness check (16-element vector add).
+    virtual bool healthCheck(std::string& detail_out) {
+        if (!isAvailable()) {
+            detail_out = lastError().empty() ? (backendName() + " backend is not available") : lastError();
+            return false;
+        }
+        constexpr uint32_t kN = 16;
+        float a[kN], b[kN], c[kN];
+        for (uint32_t i = 0; i < kN; ++i) {
+            a[i] = static_cast<float>(i + 1);
+            b[i] = static_cast<float>(2 * i);
+            c[i] = 0.0f;
+        }
+        Buffer ba = createBuffer(sizeof(a));
+        Buffer bb = createBuffer(sizeof(b));
+        Buffer bc = createBuffer(sizeof(c));
+        bool ok = (ba.id != 0 && bb.id != 0 && bc.id != 0) &&
+                  upload(ba, a, kN) && upload(bb, b, kN) &&
+                  executeVectorAdd(ba, bb, bc, kN) &&
+                  download(bc, c, kN);
+        destroyBuffer(ba);
+        destroyBuffer(bb);
+        destroyBuffer(bc);
+        if (!ok) {
+            detail_out = lastError().empty() ? "Health check dispatch failed" : lastError();
+            return false;
+        }
+        for (uint32_t i = 0; i < kN; ++i) {
+            float exp_val = a[i] + b[i];
+            float diff = c[i] - exp_val;
+            if (diff < -1e-4f || diff > 1e-4f) {
+                detail_out = "Health check numerical mismatch at index " + std::to_string(i);
+                return false;
+            }
+        }
+        detail_out = backendName() + " (" + deviceName() + ") healthy";
+        return true;
+    }
 
     virtual void shutdown() = 0;
 };

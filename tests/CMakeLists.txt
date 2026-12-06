@@ -400,3 +400,11 @@ target_link_libraries(test_p35_runtime_audit PRIVATE agr_sdk agr_compat)
 target_compile_definitions(test_p35_runtime_audit PRIVATE AGR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 set_tests_properties(test_p35_runtime_audit PROPERTIES TIMEOUT 600)
 
+agr_add_test(test_p36_universal_gpu_ecosystem    test_p36_universal_gpu_ecosystem.cpp)
+target_link_libraries(test_p36_universal_gpu_ecosystem PRIVATE agr_sdk agr_compat)
+set_tests_properties(test_p36_universal_gpu_ecosystem PROPERTIES TIMEOUT 120)
+
+agr_add_test(test_p36_metal_backend              test_p36_metal_backend.cpp)
+target_link_libraries(test_p36_metal_backend PRIVATE agr_sdk agr_compat)
+set_tests_properties(test_p36_metal_backend PROPERTIES TIMEOUT 180)
+

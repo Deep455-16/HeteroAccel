@@ -43,7 +43,8 @@ inline const char* engineIdToString(EngineId id) noexcept {
 enum class HardwareBackend {
     CPU,
     VULKAN,
-    CUDA
+    CUDA,
+    METAL
 };
 
 inline const char* hardwareBackendToString(HardwareBackend b) noexcept {
@@ -51,6 +52,7 @@ inline const char* hardwareBackendToString(HardwareBackend b) noexcept {
         case HardwareBackend::CPU:    return "CPU";
         case HardwareBackend::VULKAN: return "Vulkan";
         case HardwareBackend::CUDA:   return "CUDA";
+        case HardwareBackend::METAL:  return "Metal";
     }
     return "CPU";
 }

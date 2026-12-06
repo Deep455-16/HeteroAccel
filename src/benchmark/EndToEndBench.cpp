@@ -6,6 +6,7 @@
 #include "hardware/MemoryDetector.h"
 #include "hardware/VulkanDetector.h"
 #include "hardware/CUDADetector.h"
+#include "hardware/MetalDetector.h"
 #include "orchestration/HardwareDetector.h"
 #include "orchestration/HydroXLEngineAdapter.h"
 #include "orchestration/LlamaCppEngineAdapter.h"
@@ -168,6 +169,22 @@ std::unique_ptr<IInferenceEngine> makeEngine(const std::string& id, const BenchS
         if (id == "hydroxl_vulkan") return std::make_unique<orchestration::HydroXLVulkanEngineAdapter>();
         return std::make_unique<orchestration::LlamaCppEngineAdapter>("llama_vulkan", "vulkan");
     }
+    if (id == "hydroxl_metal" || id == "llama_metal") {
+        if (!orchestration::HardwareDetector::metal_inference_compiled()) {
+            st = "skipped";
+            why = "binary built without HETEROACCEL_ENABLE_METAL";
+            return nullptr;
+        }
+        if (!hw.has_metal()) {
+            st = "pending_hardware";
+            why = "no usable Apple Metal device: " + hw.metal_unavailable_reason();
+            return nullptr;
+        }
+        int dev = 0;
+        if (const auto* g = hw.best_metal_gpu()) if (g->metal_device_index >= 0) dev = g->metal_device_index;
+        if (id == "hydroxl_metal") return std::make_unique<orchestration::HydroXLMetalEngineAdapter>(dev);
+        return std::make_unique<orchestration::LlamaCppEngineAdapter>("llama_metal", "metal", dev);
+    }
     if (id == "cuda") {
         if (!orchestration::HardwareDetector::cuda_inference_compiled()) {
             st = "pending_hardware";
@@ -310,6 +327,9 @@ BackendBench benchBackend(const std::string& id, const BenchSettings& s) {
     b.peak_rss_mb = processPeakRssMb();
     b.device = id;
     if (auto* la = dynamic_cast<orchestration::LlamaCppEngineAdapter*>(eng.get())) b.device = la->device_name();
+    else if (id == "hydroxl_metal") {
+        if (const auto* g = orchestration::HardwareDetector::instance().best_metal_gpu()) b.device = g->name;
+    }
     else if (id == "hydroxl_cpu") b.device = "host CPU";
     b.status = "ok";
     eng->shutdown();
@@ -405,6 +425,7 @@ std::string metadataJson(const BenchSettings& s) {
     MemoryInfo mem = MemoryDetector::detect();
     VulkanInfo vk = VulkanDetector::detect();
     CUDAInfo cu = CUDADetector::detect(true);
+    MetalInfo mtl = MetalDetector::detect();
 
     const char* os =
 #if defined(_WIN32)
@@ -439,6 +460,7 @@ std::string metadataJson(const BenchSettings& s) {
     o << "    \"compiler\": \"" << jsonEscape(compiler) << "\",\n";
     o << "    \"os\": \"" << os << "\",\n";
     o << "    \"cuda_inference_compiled\": " << (orchestration::HardwareDetector::cuda_inference_compiled() ? "true" : "false") << ",\n";
+    o << "    \"metal_inference_compiled\": " << (orchestration::HardwareDetector::metal_inference_compiled() ? "true" : "false") << ",\n";
     o << "    \"cpu\": {\"model\": \"" << jsonEscape(cpu.model_name) << "\", \"vendor\": \"" << jsonEscape(cpu.vendor)
       << "\", \"arch\": \"" << cpu.architecture << "\", \"physical_cores\": " << cpu.physical_cores
       << ", \"logical_processors\": " << cpu.logical_processors << "},\n";
@@ -458,6 +480,15 @@ std::string metadataJson(const BenchSettings& s) {
         const auto& d = cu.devices[i];
         o << (i ? ", " : "") << "{\"name\": \"" << jsonEscape(d.name) << "\", \"compute\": \"" << d.compute_major << "."
           << d.compute_minor << "\", \"total_mb\": " << d.total_memory_bytes / (1024 * 1024) << "}";
+    }
+    o << "]},\n";
+    o << "    \"metal\": {\"available\": " << (mtl.available ? "true" : "false")
+      << ", \"reason\": \"" << jsonEscape(mtl.unavailable_reason) << "\", \"devices\": [";
+    for (size_t i = 0; i < mtl.devices.size(); ++i) {
+        const auto& d = mtl.devices[i];
+        o << (i ? ", " : "") << "{\"name\": \"" << jsonEscape(d.name) << "\", \"family\": \"" << jsonEscape(d.gpu_family)
+          << "\", \"unified_memory\": " << (d.has_unified_memory ? "true" : "false")
+          << ", \"working_set_mb\": " << d.recommended_max_working_set_bytes / (1024 * 1024) << "}";
     }
     o << "]},\n";
     o << "    \"model\": {\"file\": \"" << jsonEscape(base) << "\", \"bytes\": " << model_bytes << "},\n";
@@ -491,6 +522,7 @@ std::map<std::string, double> summaryMetrics(const std::vector<BackendBench>& al
     };
     ratio("hydroxl_cpu", "llama_cpu", "ratio.hydroxl_cpu_vs_llama_cpu.decode_tps");
     ratio("hydroxl_vulkan", "llama_vulkan", "ratio.hydroxl_vulkan_vs_llama_vulkan.decode_tps");
+    ratio("hydroxl_metal", "llama_metal", "ratio.hydroxl_metal_vs_llama_metal.decode_tps");
     return m;
 }
 
@@ -508,7 +540,8 @@ std::string buildReport(const BenchSettings& s, const std::vector<BackendBench>&
     };
     o << "  \"token_agreement\": {";
     bool first = true;
-    for (auto pr : {std::make_pair("hydroxl_cpu", "llama_cpu"), std::make_pair("hydroxl_vulkan", "llama_vulkan")}) {
+    for (auto pr : {std::make_pair("hydroxl_cpu", "llama_cpu"), std::make_pair("hydroxl_vulkan", "llama_vulkan"),
+                    std::make_pair("hydroxl_metal", "llama_metal")}) {
         const auto *a = find(pr.first), *c = find(pr.second);
         if (!a || !c) continue;
         size_t n = std::min(a->output_tokens.size(), c->output_tokens.size()), same = 0;

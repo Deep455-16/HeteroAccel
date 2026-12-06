@@ -1,8 +1,8 @@
-# Supported Model Architectures & Quantization Matrix (Phase 27 & Phase 34)
+# Supported Model Architectures & Quantization Matrix (Phases 27, 34 & 36)
 
-This document defines the model architectures, tokenizers, chat templates, and GGML quantization formats supported by the native **HydroXL** inference engine and the **HeteroAccel** orchestration layer, together with the formal four-level support classification enforced by [`src/compat/CapabilityRegistry.cpp`](../src/compat/CapabilityRegistry.cpp) and [`src/compat/ModelValidator.cpp`](../src/compat/ModelValidator.cpp).
+This document defines the model architectures, tokenizers, chat templates, and GGML quantization formats supported by the native **HydroXL** inference engine (`hydroxl_cpu`, `hydroxl_vulkan`, `hydroxl_metal`) and the **HeteroAccel** orchestration layer (`metal`, `llamacpp_vulkan`, `cuda`, `llamacpp_cpu`), together with the formal four-level support classification enforced by [`src/compat/CapabilityRegistry.cpp`](../src/compat/CapabilityRegistry.cpp) and [`src/compat/ModelValidator.cpp`](../src/compat/ModelValidator.cpp).
 
-For the auto-generated, drift-checked per-engine and `(architecture × quantization)` pair table, see [`docs/COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md) (generated via `adaptive-gpu model matrix --markdown --output docs/COMPATIBILITY_MATRIX.md` and enforced by `test_p34_model_compat`).
+For the auto-generated, drift-checked per-engine (`hydroxl_cpu`, `hydroxl_vulkan`, `hydroxl_metal`, `llama.cpp`) and `(architecture × quantization)` pair table, see [`docs/COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md) (generated via `adaptive-gpu model matrix --markdown --output docs/COMPATIBILITY_MATRIX.md` and enforced by `test_p34_model_compat`). See also [`docs/PHASE_36_REPORT.md`](PHASE_36_REPORT.md) for Apple Metal hardware validation results.
 
 ---
 
@@ -40,6 +40,9 @@ Every architecture, quantization type, and `(architecture × quantization)` pair
 ## 2. GGML Quantization Types (HydroXL Dequantization Engine)
 
 Thirteen GGML tensor types are decoded by [`src/hydroxl/HydroXLDequant.cpp`](../src/hydroxl/HydroXLDequant.cpp) with block-size divisibility validation, disk byte-bounds checking, overflow protection, and reference equivalence against upstream `ggml-quants.c`. `Q8_1` (`id = 9`) is **recognized** by `GGUFLoader` for byte-offset calculation, but has **no HydroXL weight decoder** and is rejected with `QUANT_UNSUPPORTED` if used on a required model tensor.
+
+> **GPU Quantization Gates (`hydroxl_vulkan` vs. `hydroxl_metal` vs. `llama.cpp`):**  
+> `hydroxl_vulkan` and `hydroxl_metal` natively handle `F32` (`0`), `F16` (`1`), `Q5_1` (`7`), and `Q8_0` (`8`) (expanding dequantized F32 weights to device buffers, with `hydroxl_metal` hardware-validated for `F32`, `F16`, and `Q8_0` on Apple M5 Pro in `test_p36_metal_backend`). K-quants (`Q2_K`–`Q8_K`) and `Q4_0`/`Q4_1`/`Q5_0` route natively to `metal` (`GGML_METAL`), `llamacpp_vulkan`, `cuda`, or `hydroxl_cpu`.
 
 | GGML Type Name | GGML Type ID | Elements / Block | Bytes / Block | Formula / Unpacking Summary | `hydroxl_cpu` Level | `hydroxl_vulkan` Gate | Reference & Smoke Evidence |
 | :--- | :---: | :---: | :---: | :--- | :--- | :--- | :--- |

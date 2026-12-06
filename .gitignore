@@ -82,3 +82,4 @@ __pycache__/
 
 # Misc dev artifacts at root
 filter.sh
+.DS_Store

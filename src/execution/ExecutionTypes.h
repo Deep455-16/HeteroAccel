@@ -41,6 +41,7 @@ enum class ExecutionResource {
     CPU,
     VULKAN,
     CUDA,
+    METAL,
     NPU,
     RAM,
     SSD,
@@ -52,6 +53,7 @@ inline const char* toString(ExecutionResource res) {
         case ExecutionResource::CPU:    return "CPU";
         case ExecutionResource::VULKAN: return "VULKAN";
         case ExecutionResource::CUDA:   return "CUDA";
+        case ExecutionResource::METAL:  return "METAL";
         case ExecutionResource::NPU:    return "NPU";
         case ExecutionResource::RAM:    return "RAM";
         case ExecutionResource::SSD:    return "SSD";

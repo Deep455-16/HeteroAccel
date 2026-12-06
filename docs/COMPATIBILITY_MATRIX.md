@@ -13,36 +13,36 @@ Support levels (each level is a separate, evidenced claim):
 
 ## Architectures
 
-| Family | `general.architecture` | Chat template | RoPE | FFN | hydroxl_cpu | hydroxl_vulkan | llama.cpp |
-|---|---|---|---|---|---|---|---|
-| Llama / Llama 2 / Llama 3 | `llama` | plain | NORM (interleaved) | SwiGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
-| Mistral / Ministral | `mistral`, `mistral3` | plain | NORM (interleaved) | SwiGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
-| Qwen2 / Qwen2.5 | `qwen2`, `qwen2_vl` | chatml | NEOX (half-split) | SwiGLU | performance-validated (test_p27_architectures, docs/benchmarks/p29_after_i5-1235U_IrisXe.json) | generates-correctly (test_p22_vulkan_engine) | performance-validated (test_p27_architectures, docs/benchmarks/p29_after_i5-1235U_IrisXe.json) |
-| Phi-3 | `phi3`, `phi2` | plain | NEOX (half-split) | SwiGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
-| Gemma | `gemma` | plain | NEOX (half-split) | GeGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
-| Gemma 2 | `gemma2` | plain | NEOX (half-split) | GeGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
+| Family | `general.architecture` | Chat template | RoPE | FFN | hydroxl_cpu | hydroxl_vulkan | hydroxl_metal | llama.cpp |
+|---|---|---|---|---|---|---|---|---|
+| Llama / Llama 2 / Llama 3 | `llama` | plain | NORM (interleaved) | SwiGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | generates-correctly (test_p36_metal_backend) | generates-correctly (test_p27_architectures) |
+| Mistral / Ministral | `mistral`, `mistral3` | plain | NORM (interleaved) | SwiGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
+| Qwen2 / Qwen2.5 | `qwen2`, `qwen2_vl` | chatml | NEOX (half-split) | SwiGLU | performance-validated (test_p27_architectures, docs/benchmarks/p29_after_i5-1235U_IrisXe.json) | generates-correctly (test_p22_vulkan_engine) | generates-correctly (test_p36_metal_backend) | performance-validated (test_p27_architectures, docs/benchmarks/p29_after_i5-1235U_IrisXe.json) |
+| Phi-3 | `phi3`, `phi2` | plain | NEOX (half-split) | SwiGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
+| Gemma | `gemma` | plain | NEOX (half-split) | GeGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
+| Gemma 2 | `gemma2` | plain | NEOX (half-split) | GeGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
 
 Only `qwen2` has a native chat template (ChatML). Every other family uses the plain `System/User/Assistant` fallback; no Llama-3, Gemma or Phi chat template is implemented.
 Supported tokenizer models (`tokenizer.ggml.model`): `gpt2`, `llama`.
 
 ## Quantization types
 
-| GGML type | Id | Block (elems / bytes) | hydroxl_cpu | hydroxl_vulkan | llama.cpp |
-|---|---:|---|---|---|---|
-| `F32` | 0 | 1 / 4 | generates-correctly (test_p27_quant_decoders, test_p34_model_compat) | recognized (test_p32_release_validation) | recognized |
-| `F16` | 1 | 1 / 2 | generates-correctly (test_p27_quant_decoders, test_p19_dequant_ref, test_p34_model_compat) | recognized (test_p32_release_validation) | recognized |
-| `Q4_0` | 2 | 32 / 18 | generates-correctly (test_p27_quant_decoders, test_p34_model_compat) | unsupported | recognized |
-| `Q4_1` | 3 | 32 / 20 | loadable (test_p27_quant_decoders, test_p19_dequant_ref) | unsupported | recognized |
-| `Q5_0` | 6 | 32 / 22 | loadable (test_p27_quant_decoders, test_p19_dequant_ref) | unsupported | recognized |
-| `Q5_1` | 7 | 32 / 24 | loadable (test_p27_quant_decoders, test_p19_dequant_ref) | recognized (test_p32_release_validation) | recognized |
-| `Q8_0` | 8 | 32 / 34 | generates-correctly (test_p27_quant_decoders, test_p19_dequant_ref, test_p34_model_compat) | recognized (test_p32_release_validation) | recognized |
-| `Q8_1` | 9 | 32 / 36 | recognized | unsupported | unsupported |
-| `Q2_K` | 10 | 256 / 84 | loadable (test_p27_quant_decoders) | unsupported | recognized |
-| `Q3_K` | 11 | 256 / 110 | loadable (test_p27_quant_decoders, test_p19_dequant_ref) | unsupported | recognized |
-| `Q4_K` | 12 | 256 / 144 | performance-validated (test_p27_quant_decoders, test_p19_dequant_ref, test_p29_real_model_equiv, docs/benchmarks/p29_after_i5-1235U_IrisXe.json) | unsupported | performance-validated (docs/benchmarks/p29_after_i5-1235U_IrisXe.json) |
-| `Q5_K` | 13 | 256 / 176 | loadable (test_p27_quant_decoders) | unsupported | recognized |
-| `Q6_K` | 14 | 256 / 210 | generates-correctly (test_p27_quant_decoders, test_p19_dequant_ref, test_p29_real_model_equiv) | unsupported | performance-validated (docs/benchmarks/p29_after_i5-1235U_IrisXe.json) |
-| `Q8_K` | 15 | 256 / 292 | loadable (test_p27_quant_decoders) | unsupported | recognized |
+| GGML type | Id | Block (elems / bytes) | hydroxl_cpu | hydroxl_vulkan | hydroxl_metal | llama.cpp |
+|---|---:|---|---|---|---|---|
+| `F32` | 0 | 1 / 4 | generates-correctly (test_p27_quant_decoders, test_p34_model_compat) | recognized (test_p32_release_validation) | generates-correctly (test_p36_metal_backend) | recognized |
+| `F16` | 1 | 1 / 2 | generates-correctly (test_p27_quant_decoders, test_p19_dequant_ref, test_p34_model_compat) | recognized (test_p32_release_validation) | generates-correctly (test_p36_metal_backend) | recognized |
+| `Q4_0` | 2 | 32 / 18 | generates-correctly (test_p27_quant_decoders, test_p34_model_compat) | unsupported | unsupported | recognized |
+| `Q4_1` | 3 | 32 / 20 | loadable (test_p27_quant_decoders, test_p19_dequant_ref) | unsupported | unsupported | recognized |
+| `Q5_0` | 6 | 32 / 22 | loadable (test_p27_quant_decoders, test_p19_dequant_ref) | unsupported | unsupported | recognized |
+| `Q5_1` | 7 | 32 / 24 | loadable (test_p27_quant_decoders, test_p19_dequant_ref) | recognized (test_p32_release_validation) | recognized (test_p32_release_validation) | recognized |
+| `Q8_0` | 8 | 32 / 34 | generates-correctly (test_p27_quant_decoders, test_p19_dequant_ref, test_p34_model_compat) | recognized (test_p32_release_validation) | generates-correctly (test_p36_metal_backend) | recognized |
+| `Q8_1` | 9 | 32 / 36 | recognized | unsupported | unsupported | unsupported |
+| `Q2_K` | 10 | 256 / 84 | loadable (test_p27_quant_decoders) | unsupported | unsupported | recognized |
+| `Q3_K` | 11 | 256 / 110 | loadable (test_p27_quant_decoders, test_p19_dequant_ref) | unsupported | unsupported | recognized |
+| `Q4_K` | 12 | 256 / 144 | performance-validated (test_p27_quant_decoders, test_p19_dequant_ref, test_p29_real_model_equiv, docs/benchmarks/p29_after_i5-1235U_IrisXe.json) | unsupported | unsupported | performance-validated (docs/benchmarks/p29_after_i5-1235U_IrisXe.json) |
+| `Q5_K` | 13 | 256 / 176 | loadable (test_p27_quant_decoders) | unsupported | unsupported | recognized |
+| `Q6_K` | 14 | 256 / 210 | generates-correctly (test_p27_quant_decoders, test_p19_dequant_ref, test_p29_real_model_equiv) | unsupported | unsupported | performance-validated (docs/benchmarks/p29_after_i5-1235U_IrisXe.json) |
+| `Q8_K` | 15 | 256 / 292 | loadable (test_p27_quant_decoders) | unsupported | unsupported | recognized |
 
 GGUF presets such as `Q4_K_M` mix several tensor types; each tensor is classified by its own type.
 
@@ -67,3 +67,4 @@ GGUF presets such as `Q4_K_M` mix several tensor types; each tensor is classifie
 - `test_p29_real_model_equiv`
 - `test_p32_release_validation`
 - `test_p34_model_compat`
+- `test_p36_metal_backend`

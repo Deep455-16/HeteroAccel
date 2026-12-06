@@ -71,7 +71,7 @@ int main() {
     orch.reset();
     register_default_backends(orch, hw);
 
-    // 1. Test selection with CPU-only constraints (quant 12 = Q4_K only on CPU)
+    // 1. Test selection for Q4_K (CUDA/Metal GPU when compiled & available, else native HydroXL CPU)
     {
         EngineOrchestrator::SelectionRequest req;
         req.model_arch = "qwen2";
@@ -80,9 +80,15 @@ int main() {
         req.allow_cpu_fallback = true;
 
         auto res = orch.select_backend(req);
-        std::cout << "[INFO] CPU-only quant selection: " << res.selected_backend
+        std::cout << "[INFO] Q4_K selection: " << res.selected_backend
                   << " (reason: " << res.reason << ")\n";
-        AGR_CHECK(res.selected_backend == "hydroxl_cpu");
+        if (HardwareDetector::cuda_inference_compiled() && hw.has_cuda()) {
+            AGR_CHECK(res.selected_backend == "cuda");
+        } else if (HardwareDetector::metal_inference_compiled() && hw.has_metal()) {
+            AGR_CHECK(res.selected_backend == "metal");
+        } else {
+            AGR_CHECK(res.selected_backend == "hydroxl_cpu");
+        }
         AGR_CHECK(!res.is_fallback);
     }
 

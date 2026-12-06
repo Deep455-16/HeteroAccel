@@ -205,17 +205,32 @@ HardwareBackend WorkloadPartitioner::selectHardwareBackendForEngine(
     bool force_cpu = (pref == "cpu");
     bool prefer_vulkan = (pref == "vulkan");
     bool prefer_cuda = (pref == "cuda");
+    bool prefer_metal = (pref == "metal");
 
-    // 1. Colibri is strictly CPU-only (never claims Vulkan or CUDA)
+    // 1. Colibri is strictly CPU-only (never claims GPU)
     if (engine == EngineId::COLIBRI) {
         orchestrator_backend_id_out = "colibri_cpu";
         reason_out = "Colibri specialized analyzer executes deterministically on CPU";
         return HardwareBackend::CPU;
     }
 
-    // 2. HydroXL supports CPU and Vulkan (for quants {0, 1, 7, 8}); never CUDA
+    // 2. HydroXL supports CPU, Metal (on Apple Silicon), and Vulkan (for quants {0, 1, 7, 8}); never CUDA
     if (engine == EngineId::HYDROXL) {
-        if (!force_cpu && !prefer_cuda && hw.has_vulkan() &&
+        if (!force_cpu && !prefer_cuda && !prefer_vulkan &&
+            orchestration::HardwareDetector::metal_inference_compiled() &&
+            hw.has_metal() &&
+            hydroxlSupportsVulkanQuant(model_profile.quant_type) &&
+            !gpu_already_claimed_in_wave) {
+            const auto* mgpu = hw.best_metal_gpu();
+            size_t vram = mgpu ? mgpu->vram_bytes : 0;
+            if (vram == 0 || vram >= model_profile.hydroxl_estimated_bytes) {
+                orchestrator_backend_id_out = "hydroxl_metal";
+                reason_out = "HydroXL assigned to Apple Metal compute backend (supported quant " +
+                             std::to_string(model_profile.quant_type) + ")";
+                return HardwareBackend::METAL;
+            }
+        }
+        if (!force_cpu && !prefer_cuda && !prefer_metal && hw.has_vulkan() &&
             hydroxlSupportsVulkanQuant(model_profile.quant_type) &&
             !gpu_already_claimed_in_wave) {
             const auto* gpu = hw.best_gpu();
@@ -230,7 +245,7 @@ HardwareBackend WorkloadPartitioner::selectHardwareBackendForEngine(
         orchestrator_backend_id_out = "hydroxl_cpu";
         if (prefer_cuda) {
             reason_out = "HydroXL does not implement CUDA kernels; using HydroXL native CPU backend";
-        } else if (hw.has_vulkan() && !hydroxlSupportsVulkanQuant(model_profile.quant_type)) {
+        } else if ((hw.has_vulkan() || hw.has_metal()) && !hydroxlSupportsVulkanQuant(model_profile.quant_type)) {
             reason_out = "HydroXL assigned to CPU (quant type " + std::to_string(model_profile.quant_type) +
                          " routes to native CPU dequant kernels)";
         } else {
@@ -239,9 +254,9 @@ HardwareBackend WorkloadPartitioner::selectHardwareBackendForEngine(
         return HardwareBackend::CPU;
     }
 
-    // 3. llama.cpp supports CUDA (when compiled + available), Vulkan (when available), and CPU
+    // 3. llama.cpp supports CUDA (when compiled + available), Metal (when compiled + available), Vulkan, and CPU
     if (engine == EngineId::LLAMA_CPP) {
-        if (!force_cpu && !prefer_vulkan &&
+        if (!force_cpu && !prefer_vulkan && !prefer_metal &&
             orchestration::HardwareDetector::cuda_inference_compiled() &&
             hw.has_cuda()) {
             const auto* cgpu = hw.best_cuda_gpu();
@@ -253,7 +268,19 @@ HardwareBackend WorkloadPartitioner::selectHardwareBackendForEngine(
             }
         }
 
-        if (!force_cpu && !prefer_cuda && hw.has_vulkan() && !gpu_already_claimed_in_wave) {
+        if (!force_cpu && !prefer_vulkan && !prefer_cuda &&
+            orchestration::HardwareDetector::metal_inference_compiled() &&
+            hw.has_metal() && !gpu_already_claimed_in_wave) {
+            const auto* mgpu = hw.best_metal_gpu();
+            size_t vram = mgpu ? mgpu->vram_bytes : 0;
+            if (vram == 0 || vram >= model_profile.llamacpp_estimated_bytes) {
+                orchestrator_backend_id_out = "llamacpp_metal";
+                reason_out = "llama.cpp assigned to Apple Metal backend";
+                return HardwareBackend::METAL;
+            }
+        }
+
+        if (!force_cpu && !prefer_cuda && !prefer_metal && hw.has_vulkan() && !gpu_already_claimed_in_wave) {
             const auto* vgpu = hw.best_gpu();
             size_t vram = vgpu ? vgpu->vram_bytes : 0;
             if (vram == 0 || vram >= model_profile.llamacpp_estimated_bytes) {
@@ -544,6 +571,7 @@ PartitionPlan WorkloadPartitioner::createPlan(
             case HardwareBackend::CPU:    res = ExecutionResource::CPU; break;
             case HardwareBackend::VULKAN: res = ExecutionResource::VULKAN; break;
             case HardwareBackend::CUDA:   res = ExecutionResource::CUDA; break;
+            case HardwareBackend::METAL:  res = ExecutionResource::METAL; break;
         }
         dag.addNode(std::make_unique<CollaborativeGraphNode>(nid, task.description, res));
     }
