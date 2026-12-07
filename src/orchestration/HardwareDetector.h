@@ -92,6 +92,7 @@ public:
     void print_summary(std::ostream& out) const;
 
     // Test support / simulation helpers
+    bool is_mocked() const { return is_mocked_; }
     void reset();
     void set_mock_environment(const std::vector<DeviceInfo>& mock_devices,
                               size_t mock_avail_ram,

@@ -264,7 +264,9 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
         res.estimated_memory_bytes = f32_memory_needed;
     }
 
-    size_t avail_ram = MemoryEstimator::available_ram_bytes();
+    size_t avail_ram = hw.is_mocked()
+        ? hw.available_system_ram()
+        : MemoryEstimator::available_ram_bytes();
     if (avail_ram == 0) {
         avail_ram = hw.available_system_ram();
     }

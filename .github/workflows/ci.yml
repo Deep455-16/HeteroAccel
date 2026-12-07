@@ -49,9 +49,10 @@ jobs:
           cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4 2>&1 | Tee-Object -FilePath build.log
           $rc = $LASTEXITCODE
           if ($rc -ne 0) {
-            $errs = Select-String -Path build.log -Pattern 'error C\d+|error LNK\d+|fatal error|: error:|LINK : fatal error' | Select-Object -First 30
-            if (-not $errs) { $errs = Get-Content build.log | Select-Object -Last 25 }
-            foreach ($e in $errs) { Write-Host "::error::$($e.ToString())" }
+            $errs = Select-String -Path build.log -Pattern 'error C\d+|error LNK\d+|fatal error|: error:|LINK : fatal error' |
+              ForEach-Object { $_.Line.Trim() } | Select-Object -Unique | Select-Object -First 10
+            if (-not $errs) { $errs = Get-Content build.log | Select-Object -Last 10 }
+            foreach ($e in $errs) { Write-Host "::error::$e" }
             exit $rc
           }
       - name: Test (Linux)
@@ -62,7 +63,7 @@ jobs:
           rc=0
           ctest --test-dir build -C ${{ env.BUILD_TYPE }} --output-on-failure --parallel 2 2>&1 | tee ctest.log || rc=$?
           if [ "$rc" -ne 0 ]; then
-            grep -E "\*\*\*Failed|The following tests FAILED|\[FAIL\]|^[0-9]+: " ctest.log | tail -n 40 | while IFS= read -r line; do
+            grep -E "FAIL|\*\*\*Failed|The following tests FAILED|^[[:space:]]*[0-9]+: " ctest.log | head -n 10 | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit "$rc"
@@ -75,9 +76,9 @@ jobs:
           ctest --test-dir build -C ${{ env.BUILD_TYPE }} --output-on-failure --parallel 2 2>&1 | Tee-Object -FilePath ctest.log
           $rc = $LASTEXITCODE
           if ($rc -ne 0) {
-            $errs = Select-String -Path ctest.log -Pattern '\*\*\*Failed|The following tests FAILED|\[FAIL\]|^\d+: ' | Select-Object -Last 40
-            if (-not $errs) { $errs = Get-Content ctest.log | Select-Object -Last 25 }
-            foreach ($e in $errs) { Write-Host "::error::$($e.ToString())" }
+            $errs = Select-String -Path ctest.log -Pattern 'FAIL|\*\*\*Failed|The following tests FAILED|^\s*\d+: ' | Select-Object -First 10
+            if (-not $errs) { $errs = Get-Content ctest.log | Select-Object -Last 10 }
+            foreach ($e in $errs) { Write-Host "::error::$($e.Line)" }
             exit $rc
           }
 
@@ -110,7 +111,7 @@ jobs:
           rc=0
           ctest --test-dir build -C ${{ env.BUILD_TYPE }} --output-on-failure --parallel 2 2>&1 | tee ctest.log || rc=$?
           if [ "$rc" -ne 0 ]; then
-            grep -E "\*\*\*Failed|The following tests FAILED|\[FAIL\]|^[0-9]+: " ctest.log | tail -n 40 | while IFS= read -r line; do
+            grep -E "FAIL|\*\*\*Failed|The following tests FAILED|^[[:space:]]*[0-9]+: " ctest.log | head -n 10 | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit "$rc"
@@ -155,7 +156,7 @@ jobs:
           rc=0
           ctest --test-dir build --output-on-failure --parallel 2 2>&1 | tee ctest.log || rc=$?
           if [ "$rc" -ne 0 ]; then
-            grep -E "\*\*\*Failed|The following tests FAILED|\[FAIL\]|^[0-9]+: " ctest.log | tail -n 40 | while IFS= read -r line; do
+            grep -E "FAIL|\*\*\*Failed|The following tests FAILED|^[[:space:]]*[0-9]+: " ctest.log | head -n 10 | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit "$rc"
@@ -182,9 +183,10 @@ jobs:
           cmake --build build --config ${{ env.BUILD_TYPE }} --parallel 4 2>&1 | Tee-Object -FilePath build.log
           $rc = $LASTEXITCODE
           if ($rc -ne 0) {
-            $errs = Select-String -Path build.log -Pattern 'error C\d+|error LNK\d+|fatal error|: error:|LINK : fatal error' | Select-Object -First 30
-            if (-not $errs) { $errs = Get-Content build.log | Select-Object -Last 25 }
-            foreach ($e in $errs) { Write-Host "::error::$($e.ToString())" }
+            $errs = Select-String -Path build.log -Pattern 'error C\d+|error LNK\d+|fatal error|: error:|LINK : fatal error' |
+              ForEach-Object { $_.Line.Trim() } | Select-Object -Unique | Select-Object -First 10
+            if (-not $errs) { $errs = Get-Content build.log | Select-Object -Last 10 }
+            foreach ($e in $errs) { Write-Host "::error::$e" }
             exit $rc
           }
       - name: Test
@@ -194,9 +196,9 @@ jobs:
           ctest --test-dir build -C ${{ env.BUILD_TYPE }} --output-on-failure --parallel 2 2>&1 | Tee-Object -FilePath ctest.log
           $rc = $LASTEXITCODE
           if ($rc -ne 0) {
-            $errs = Select-String -Path ctest.log -Pattern '\*\*\*Failed|The following tests FAILED|\[FAIL\]|^\d+: ' | Select-Object -Last 40
-            if (-not $errs) { $errs = Get-Content ctest.log | Select-Object -Last 25 }
-            foreach ($e in $errs) { Write-Host "::error::$($e.ToString())" }
+            $errs = Select-String -Path ctest.log -Pattern 'FAIL|\*\*\*Failed|The following tests FAILED|^\s*\d+: ' | Select-Object -First 10
+            if (-not $errs) { $errs = Get-Content ctest.log | Select-Object -Last 10 }
+            foreach ($e in $errs) { Write-Host "::error::$($e.Line)" }
             exit $rc
           }
 
@@ -243,7 +245,7 @@ jobs:
           rc=0
           ctest --test-dir build --output-on-failure --parallel 2 2>&1 | tee ctest.log || rc=$?
           if [ "$rc" -ne 0 ]; then
-            grep -E "\*\*\*Failed|The following tests FAILED|\[FAIL\]|^[0-9]+: " ctest.log | tail -n 40 | while IFS= read -r line; do
+            grep -E "FAIL|\*\*\*Failed|The following tests FAILED|^[[:space:]]*[0-9]+: " ctest.log | head -n 10 | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit "$rc"

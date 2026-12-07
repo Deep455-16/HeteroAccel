@@ -7,6 +7,9 @@
     #include <sys/sysctl.h>
     #include <sys/types.h>
 #else
+    #include <fstream>
+    #include <sstream>
+    #include <string>
     #include <sys/sysinfo.h>
 #endif
 
@@ -40,11 +43,38 @@ MemoryInfo MemoryDetector::detect() {
         info.available_physical_mb = (avail_pages * page) / (1024ULL * 1024ULL);
     }
 #else
-    struct sysinfo si;
-    if (sysinfo(&si) == 0) {
-        uint64_t unit = static_cast<uint64_t>(si.mem_unit > 0 ? si.mem_unit : 1);
-        info.total_physical_mb = (static_cast<uint64_t>(si.totalram) * unit) / (1024ULL * 1024ULL);
-        info.available_physical_mb = (static_cast<uint64_t>(si.freeram) * unit) / (1024ULL * 1024ULL);
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string line;
+        uint64_t total_kb = 0;
+        uint64_t avail_kb = 0;
+        while (std::getline(meminfo, line)) {
+            if (line.rfind("MemTotal:", 0) == 0) {
+                std::istringstream iss(line.substr(9));
+                iss >> total_kb;
+            } else if (line.rfind("MemAvailable:", 0) == 0) {
+                std::istringstream iss(line.substr(13));
+                iss >> avail_kb;
+            }
+        }
+        if (total_kb > 0) {
+            info.total_physical_mb = total_kb / 1024ULL;
+        }
+        if (avail_kb > 0) {
+            info.available_physical_mb = avail_kb / 1024ULL;
+        }
+    }
+    if (info.total_physical_mb == 0 || info.available_physical_mb == 0) {
+        struct sysinfo si;
+        if (sysinfo(&si) == 0) {
+            uint64_t unit = static_cast<uint64_t>(si.mem_unit > 0 ? si.mem_unit : 1);
+            if (info.total_physical_mb == 0) {
+                info.total_physical_mb = (static_cast<uint64_t>(si.totalram) * unit) / (1024ULL * 1024ULL);
+            }
+            if (info.available_physical_mb == 0) {
+                info.available_physical_mb = (static_cast<uint64_t>(si.freeram) * unit) / (1024ULL * 1024ULL);
+            }
+        }
     }
 #endif
 
