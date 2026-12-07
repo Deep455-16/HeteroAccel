@@ -245,7 +245,7 @@ void testConcurrentRequestIsolation() {
         return r;
     });
 
-    constexpr int kThreads = 4;
+    static constexpr int kThreads = 4;
     std::vector<std::thread> threads;
     std::atomic<int> failures{0};
     for (int tid = 0; tid < kThreads; ++tid) {
