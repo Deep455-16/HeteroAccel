@@ -481,6 +481,328 @@ public:
         return h;
     }
 
+    // Phase 38 additive C++17 developer APIs
+    struct BackendCapabilities {
+        std::string id;
+        std::string name;
+        std::string architecture;
+        bool        available = false;
+        bool        is_gpu = false;
+        bool        unified_memory = false;
+        bool        supports_fp16 = false;
+        bool        supports_int4 = false;
+        bool        supports_quantized_mmap = false;
+        bool        supports_op_trace = false;
+        uint64_t    total_memory_bytes = 0;
+        uint64_t    recommended_max_working_set_bytes = 0;
+        int         compute_units = 0;
+    };
+
+    struct SystemMemoryInfo {
+        uint64_t total_physical_bytes = 0;
+        uint64_t available_reclaimable_bytes = 0;
+        uint64_t free_bytes = 0;
+        uint64_t swap_total_bytes = 0;
+        uint64_t swap_used_bytes = 0;
+        uint64_t process_rss_bytes = 0;
+        uint64_t process_peak_rss_bytes = 0;
+        uint64_t process_phys_footprint_bytes = 0;
+        int      pressure_level = 0;
+    };
+
+    struct ValidationInfo {
+        bool        valid = false;
+        bool        hydroxl_supported = false;
+        bool        llamacpp_supported = false;
+        std::string architecture;
+        std::string quantization;
+        std::string chat_family;
+        uint64_t    file_size_bytes = 0;
+        uint64_t    estimated_hydroxl_bytes = 0;
+        uint64_t    estimated_llamacpp_bytes = 0;
+        std::string error_summary;
+    };
+
+    struct MemoryAssessment {
+        uint64_t    file_size_bytes = 0;
+        uint64_t    quantized_mmap_virtual_bytes = 0;
+        uint64_t    kv_cache_bytes = 0;
+        uint64_t    scratch_bytes = 0;
+        uint64_t    active_weights_per_token_bytes = 0;
+        uint64_t    minimum_execution_bytes = 0;
+        uint64_t    full_residency_working_set_bytes = 0;
+        uint64_t    host_available_bytes = 0;
+        uint64_t    gpu_recommended_working_set_bytes = 0;
+        bool        loadable = false;
+        bool        execution_feasible = false;
+        bool        full_residency_feasible = false;
+        bool        performance_feasible = false;
+        uint32_t    recommended_prefill_batch = 32;
+        int         pressure_level = 0;
+        std::string summary;
+    };
+
+    struct SessionOptions {
+        uint32_t    n_ctx = 2048;
+        std::string backend_override;
+        bool        allow_cpu_fallback = true;
+    };
+
+    struct InferParamsEx {
+        std::string prompt;
+        int         max_tokens = 64;
+        float       temperature = 0.0f;
+        float       top_p = 0.95f;
+        int         top_k = 40;
+        float       repeat_penalty = 1.0f;
+        uint32_t    seed = 42;
+        bool        use_chat_template = true;
+        bool        no_think = true;
+        std::string system_prompt;
+        bool        collect_op_trace = false;
+    };
+
+    struct ExecutionTelemetry {
+        std::string pipeline_mode;
+        std::string actual_backend;
+        bool        prefill_batched = false;
+        uint32_t    prefill_batch_size_used = 1;
+        bool        zero_copy_mmap = false;
+        bool        residency_set_pinned = false;
+        uint64_t    command_buffers_submitted = 0;
+        uint64_t    gpu_kernel_dispatches = 0;
+        uint64_t    gpu_op_calls = 0;
+        uint64_t    cpu_op_calls = 0;
+        uint64_t    fallback_count = 0;
+        double      gpu_hardware_ms = 0.0;
+        double      prefill_gpu_hardware_ms = 0.0;
+        double      decode_gpu_hardware_ms = 0.0;
+        double      host_sync_overhead_ms = 0.0;
+        double      cpu_tokenize_ms = 0.0;
+        double      cpu_sampling_detok_ms = 0.0;
+        uint64_t    mapped_model_virtual_bytes = 0;
+        uint64_t    mapped_model_resident_bytes = 0;
+        uint64_t    kv_cache_allocated_bytes = 0;
+        uint64_t    scratch_allocated_bytes = 0;
+        uint64_t    metal_driver_allocated_bytes = 0;
+        uint64_t    process_rss_bytes = 0;
+        uint64_t    process_phys_footprint_bytes = 0;
+        uint64_t    swap_delta_bytes = 0;
+        int         pressure_after = 0;
+        std::string json;
+    };
+
+    class ExtendedSession {
+    public:
+        ExtendedSession(HaModel m, HaSession s) noexcept : model_(m), session_(s) {}
+        ~ExtendedSession() { reset(); }
+        ExtendedSession(const ExtendedSession&) = delete;
+        ExtendedSession& operator=(const ExtendedSession&) = delete;
+        ExtendedSession(ExtendedSession&& o) noexcept : model_(o.model_), session_(o.session_) {
+            o.model_ = nullptr; o.session_ = nullptr;
+        }
+        ExtendedSession& operator=(ExtendedSession&& o) noexcept {
+            if (this != &o) { reset(); model_ = o.model_; session_ = o.session_; o.model_ = nullptr; o.session_ = nullptr; }
+            return *this;
+        }
+
+        Result infer(const InferParamsEx& p) {
+            return infer_stream(p, nullptr);
+        }
+
+        Result infer_stream(const InferParamsEx& p, std::function<bool(const std::string&, int)> cb) {
+            HaInferParamsEx c{};
+            c.prompt = p.prompt.c_str();
+            c.max_tokens = p.max_tokens;
+            c.temperature = p.temperature;
+            c.top_p = p.top_p;
+            c.top_k = p.top_k;
+            c.repeat_penalty = p.repeat_penalty;
+            c.seed = p.seed;
+            c.use_chat_template = p.use_chat_template ? 1 : 0;
+            c.no_think = p.no_think ? 1 : 0;
+            c.system_prompt = p.system_prompt.empty() ? nullptr : p.system_prompt.c_str();
+            c.collect_op_trace = p.collect_op_trace ? 1 : 0;
+
+            struct Ctx { std::function<bool(const std::string&, int)> fn; } ctx{std::move(cb)};
+            auto trampoline = [](const char* piece, int tid, void* ud) -> int {
+                auto* cptr = static_cast<Ctx*>(ud);
+                if (!cptr || !cptr->fn) return 0;
+                return cptr->fn(piece ? std::string(piece) : std::string(), tid) ? 0 : 1;
+            };
+
+            HaResult hr{};
+            HaError err = ha_infer_stream_ex(session_, &c, ctx.fn ? trampoline : nullptr, ctx.fn ? &ctx : nullptr, &hr);
+            if (err != HA_OK && hr.error == HA_OK) hr.error = err;
+            if (hr.error != HA_OK) {
+                throw Exception(hr.error, hr.error_message ? hr.error_message : ha_error_string(hr.error));
+            }
+            Result out;
+            out.output_text = hr.output_text ? hr.output_text : "";
+            if (hr.output_token_ids && hr.n_output_tokens > 0) {
+                out.output_token_ids.assign(hr.output_token_ids, hr.output_token_ids + hr.n_output_tokens);
+            }
+            out.n_prompt_tokens = hr.n_prompt_tokens;
+            out.n_output_tokens = hr.n_output_tokens;
+            out.tokens_per_second = hr.tokens_per_second;
+            out.gpu_used = hr.gpu_used != 0;
+            out.backend_used = hr.backend_used ? hr.backend_used : "";
+            out.error = hr.error;
+            return out;
+        }
+
+        ExecutionTelemetry last_telemetry(bool include_json = false) const {
+            HaExecutionTelemetry ct{};
+            std::vector<char> jbuf(include_json ? 65536u : 1u, '\0');
+            HaError err = ha_session_last_telemetry(session_, &ct, include_json ? jbuf.data() : nullptr,
+                                                    include_json ? jbuf.size() : 0);
+            if (err != HA_OK) {
+                throw Exception(err, ha_error_string(err));
+            }
+            ExecutionTelemetry t;
+            t.pipeline_mode = ct.pipeline_mode;
+            t.actual_backend = ct.actual_backend;
+            t.prefill_batched = ct.prefill_batched != 0;
+            t.prefill_batch_size_used = ct.prefill_batch_size_used;
+            t.zero_copy_mmap = ct.zero_copy_mmap != 0;
+            t.residency_set_pinned = ct.residency_set_pinned != 0;
+            t.command_buffers_submitted = ct.command_buffers_submitted;
+            t.gpu_kernel_dispatches = ct.gpu_kernel_dispatches;
+            t.gpu_op_calls = ct.gpu_op_calls;
+            t.cpu_op_calls = ct.cpu_op_calls;
+            t.fallback_count = ct.fallback_count;
+            t.gpu_hardware_ms = ct.gpu_hardware_ms;
+            t.prefill_gpu_hardware_ms = ct.prefill_gpu_hardware_ms;
+            t.decode_gpu_hardware_ms = ct.decode_gpu_hardware_ms;
+            t.host_sync_overhead_ms = ct.host_sync_overhead_ms;
+            t.cpu_tokenize_ms = ct.cpu_tokenize_ms;
+            t.cpu_sampling_detok_ms = ct.cpu_sampling_detok_ms;
+            t.mapped_model_virtual_bytes = ct.mapped_model_virtual_bytes;
+            t.mapped_model_resident_bytes = ct.mapped_model_resident_bytes;
+            t.kv_cache_allocated_bytes = ct.kv_cache_allocated_bytes;
+            t.scratch_allocated_bytes = ct.scratch_allocated_bytes;
+            t.metal_driver_allocated_bytes = ct.metal_driver_allocated_bytes;
+            t.process_rss_bytes = ct.process_rss_bytes;
+            t.process_phys_footprint_bytes = ct.process_phys_footprint_bytes;
+            t.swap_delta_bytes = ct.swap_delta_bytes;
+            t.pressure_after = ct.pressure_after;
+            if (include_json) t.json = jbuf.data();
+            return t;
+        }
+
+        HaSession handle() const noexcept { return session_; }
+
+    private:
+        void reset() noexcept {
+            if (session_) { ha_session_destroy(session_); session_ = nullptr; }
+            if (model_)   { ha_model_unload(model_);    model_ = nullptr;   }
+        }
+        HaModel   model_ = nullptr;
+        HaSession session_ = nullptr;
+    };
+
+    BackendCapabilities backend_capabilities(int index) const {
+        HaBackendCapabilities c{};
+        HaError err = ha_backend_get_capabilities(handle_, index, &c);
+        if (err != HA_OK) throw Exception(err, ha_error_string(err));
+        BackendCapabilities b;
+        b.id = c.id;
+        b.name = c.name;
+        b.architecture = c.architecture;
+        b.available = c.available != 0;
+        b.is_gpu = c.is_gpu != 0;
+        b.unified_memory = c.unified_memory != 0;
+        b.supports_fp16 = c.supports_fp16 != 0;
+        b.supports_int4 = c.supports_int4 != 0;
+        b.supports_quantized_mmap = c.supports_quantized_mmap != 0;
+        b.supports_op_trace = c.supports_op_trace != 0;
+        b.total_memory_bytes = c.total_memory_bytes;
+        b.recommended_max_working_set_bytes = c.recommended_max_working_set_bytes;
+        b.compute_units = c.compute_units;
+        return b;
+    }
+
+    SystemMemoryInfo system_memory() const {
+        HaSystemMemoryInfo c{};
+        HaError err = ha_system_memory_query(&c);
+        if (err != HA_OK) throw Exception(err, ha_error_string(err));
+        SystemMemoryInfo m;
+        m.total_physical_bytes = c.total_physical_bytes;
+        m.available_reclaimable_bytes = c.available_reclaimable_bytes;
+        m.free_bytes = c.free_bytes;
+        m.swap_total_bytes = c.swap_total_bytes;
+        m.swap_used_bytes = c.swap_used_bytes;
+        m.process_rss_bytes = c.process_rss_bytes;
+        m.process_peak_rss_bytes = c.process_peak_rss_bytes;
+        m.process_phys_footprint_bytes = c.process_phys_footprint_bytes;
+        m.pressure_level = c.pressure_level;
+        return m;
+    }
+
+    ValidationInfo validate_model(const std::string& path, bool use_hydroxl = true) const {
+        HaValidationInfo c{};
+        HaError err = ha_model_validate_path(path.c_str(), use_hydroxl ? 1 : 0, &c);
+        if (err != HA_OK) throw Exception(err, ha_error_string(err));
+        ValidationInfo v;
+        v.valid = c.valid != 0;
+        v.hydroxl_supported = c.hydroxl_supported != 0;
+        v.llamacpp_supported = c.llamacpp_supported != 0;
+        v.architecture = c.architecture;
+        v.quantization = c.quantization;
+        v.chat_family = c.chat_family;
+        v.file_size_bytes = c.file_size_bytes;
+        v.estimated_hydroxl_bytes = c.estimated_hydroxl_bytes;
+        v.estimated_llamacpp_bytes = c.estimated_llamacpp_bytes;
+        v.error_summary = c.error_summary;
+        return v;
+    }
+
+    MemoryAssessment assess_memory(const std::string& path, uint32_t n_ctx = 2048) const {
+        HaMemoryAssessment c{};
+        HaError err = ha_model_assess_memory(handle_, path.c_str(), n_ctx, &c);
+        if (err != HA_OK) throw Exception(err, ha_error_string(err));
+        MemoryAssessment a;
+        a.file_size_bytes = c.file_size_bytes;
+        a.quantized_mmap_virtual_bytes = c.quantized_mmap_virtual_bytes;
+        a.kv_cache_bytes = c.kv_cache_bytes;
+        a.scratch_bytes = c.scratch_bytes;
+        a.active_weights_per_token_bytes = c.active_weights_per_token_bytes;
+        a.minimum_execution_bytes = c.minimum_execution_bytes;
+        a.full_residency_working_set_bytes = c.full_residency_working_set_bytes;
+        a.host_available_bytes = c.host_available_bytes;
+        a.gpu_recommended_working_set_bytes = c.gpu_recommended_working_set_bytes;
+        a.loadable = c.loadable != 0;
+        a.execution_feasible = c.execution_feasible != 0;
+        a.full_residency_feasible = c.full_residency_feasible != 0;
+        a.performance_feasible = c.performance_feasible != 0;
+        a.recommended_prefill_batch = c.recommended_prefill_batch;
+        a.pressure_level = c.pressure_level;
+        a.summary = c.summary;
+        return a;
+    }
+
+    ExtendedSession open_session(const std::string& model_path) {
+        return open_session(model_path, SessionOptions{});
+    }
+
+    ExtendedSession open_session(const std::string& model_path, const SessionOptions& opts) {
+        HaError err = HA_OK;
+        HaModel m = ha_model_load(handle_, model_path.c_str(), &err);
+        if (!m || err != HA_OK) {
+            throw Exception(err, std::string("Failed to load model: ") + ha_error_string(err));
+        }
+        HaSessionOptions co{};
+        co.n_ctx = opts.n_ctx;
+        co.backend_override = opts.backend_override.empty() ? nullptr : opts.backend_override.c_str();
+        co.allow_cpu_fallback = opts.allow_cpu_fallback ? 1 : 0;
+        HaSession s = ha_session_create_ex(m, &co, &err);
+        if (!s || err != HA_OK) {
+            ha_model_unload(m);
+            throw Exception(err, std::string("Failed to create session: ") + ha_error_string(err));
+        }
+        return ExtendedSession(m, s);
+    }
+
 private:
     HaRuntime handle_ = nullptr;
 };

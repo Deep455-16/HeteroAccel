@@ -1,0 +1,112 @@
+// src/hardware/MemoryTelemetry.h
+// Phase 38: Cross-platform unified memory, process residency, mincore() mmap
+// page tracking, and model execution feasibility telemetry.
+// Keep this header strictly platform-independent C++17 (no OS/Metal headers).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace agr {
+
+enum class SystemMemoryPressure {
+    NORMAL = 0,
+    WARNING = 1,
+    CRITICAL = 2
+};
+
+inline const char* memoryPressureToString(SystemMemoryPressure p) noexcept {
+    switch (p) {
+        case SystemMemoryPressure::NORMAL:   return "NORMAL";
+        case SystemMemoryPressure::WARNING:  return "WARNING";
+        case SystemMemoryPressure::CRITICAL: return "CRITICAL";
+    }
+    return "UNKNOWN";
+}
+
+struct SystemMemorySnapshot {
+    uint64_t total_physical_bytes = 0;
+    uint64_t available_reclaimable_bytes = 0;
+    uint64_t free_bytes = 0;
+    uint64_t wired_bytes = 0;
+    uint64_t compressed_bytes = 0;
+    uint64_t system_anonymous_bytes = 0;
+    uint64_t system_file_backed_bytes = 0;
+    uint64_t swap_total_bytes = 0;
+    uint64_t swap_used_bytes = 0;
+    SystemMemoryPressure pressure = SystemMemoryPressure::NORMAL;
+    bool os_pressure_queried = false;
+    bool simulated_override = false;
+};
+
+struct ProcessMemorySnapshot {
+    uint64_t virtual_bytes = 0;
+    uint64_t resident_rss_bytes = 0;
+    uint64_t peak_resident_rss_bytes = 0;
+    uint64_t phys_footprint_bytes = 0;
+    uint64_t peak_phys_footprint_bytes = 0;
+    uint64_t anonymous_resident_bytes = 0;
+    uint64_t file_backed_resident_bytes = 0;
+    uint64_t compressed_bytes = 0;
+};
+
+struct MappedRegionResidency {
+    uint64_t virtual_mapped_bytes = 0;
+    uint64_t resident_incore_bytes = 0;
+    uint64_t total_pages = 0;
+    uint64_t resident_pages = 0;
+    uint32_t page_size_bytes = 0;
+    bool measured = false;
+};
+
+struct ModelMemoryInputs {
+    uint64_t file_size_bytes = 0;
+    uint64_t quantized_mmap_virtual_bytes = 0;
+    uint64_t uploaded_f32_bytes = 0;
+    uint64_t kv_cache_bytes = 0;
+    uint64_t scratch_bytes = 0;
+    uint64_t active_weights_per_token_bytes = 0; // dense = all quant weights; MoE = attn + (k_used/n_experts)*moe + lm_head
+    uint64_t already_incore_bytes = 0;
+    uint64_t gpu_recommended_working_set_bytes = 0;
+    bool unified_memory = false;
+};
+
+struct ModelExecutionFeasibility {
+    uint64_t file_size_bytes = 0;
+    uint64_t quantized_mmap_virtual_bytes = 0;
+    uint64_t uploaded_f32_bytes = 0;
+    uint64_t kv_cache_bytes = 0;
+    uint64_t scratch_bytes = 0;
+    uint64_t active_weights_per_token_bytes = 0;
+    uint64_t minimum_execution_bytes = 0;
+    uint64_t full_residency_working_set_bytes = 0;
+    uint64_t host_available_bytes = 0;
+    uint64_t gpu_recommended_working_set_bytes = 0;
+    bool unified_memory = false;
+    bool loadable = false;
+    bool execution_feasible = false;
+    bool full_residency_feasible = false;
+    bool performance_feasible = false;
+    uint32_t recommended_prefill_batch = 32;
+    SystemMemoryPressure pressure = SystemMemoryPressure::NORMAL;
+    std::string warning_message;
+    std::string summary;
+};
+
+class MemoryTelemetry {
+public:
+    static SystemMemorySnapshot captureSystem();
+    static ProcessMemorySnapshot captureProcess();
+    static MappedRegionResidency inspectMappedRegion(const void* addr, size_t len);
+
+    static ModelExecutionFeasibility assessFeasibility(const ModelMemoryInputs& in);
+
+    // Deterministic testing hook for simulating constrained RAM and memory pressure.
+    // Pass 0 to restore real OS queries.
+    static void setSimulatedAvailableBytesForTesting(uint64_t bytes,
+                                                     SystemMemoryPressure pressure_override = SystemMemoryPressure::NORMAL);
+    static void clearSimulatedAvailableBytesForTesting();
+};
+
+} // namespace agr

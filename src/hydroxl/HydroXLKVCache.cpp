@@ -38,6 +38,21 @@ bool HydroXLKVCache::allocate(uint32_t n_layers, uint32_t n_kv_heads,
     return true;
 }
 
+bool HydroXLKVCache::allocateExternal(uint32_t n_layers, uint32_t n_kv_heads,
+                                      uint32_t max_seq_len, uint32_t head_dim) {
+    if (n_layers == 0 || n_kv_heads == 0 || max_seq_len == 0 || head_dim == 0)
+        return false;
+    k_data_.clear();
+    v_data_.clear();
+    n_layers_    = n_layers;
+    n_kv_heads_  = n_kv_heads;
+    max_seq_len_ = max_seq_len;
+    head_dim_    = head_dim;
+    seq_len_     = 0;
+    allocated_   = true;
+    return true;
+}
+
 size_t HydroXLKVCache::memoryBytes() const {
     if (!allocated_) return 0;
     size_t per_layer = static_cast<size_t>(n_kv_heads_) * max_seq_len_ * head_dim_;

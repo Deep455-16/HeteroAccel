@@ -366,6 +366,14 @@ bool GGUFLoader::parseTensors() {
             // 256 elements per block, 292 bytes per block
             desc.n_bytes = ((n_elems + 255) / 256) * 292;
             break;
+        case GGMLType::IQ4_NL:
+            // 32 elements per block, 18 bytes per block
+            desc.n_bytes = ((n_elems + IQ4NL_BLOCK_SIZE - 1) / IQ4NL_BLOCK_SIZE) * IQ4NL_RAW_BLOCK_BYTES;
+            break;
+        case GGMLType::IQ4_XS:
+            // 256 elements per block, 136 bytes per block
+            desc.n_bytes = ((n_elems + IQ4XS_BLOCK_SIZE - 1) / IQ4XS_BLOCK_SIZE) * IQ4XS_RAW_BLOCK_BYTES;
+            break;
         default:
             // Unknown — store 0; loader will skip/reject
             desc.n_bytes = 0;

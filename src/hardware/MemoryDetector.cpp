@@ -3,6 +3,7 @@
 #if defined(_WIN32)
     #include <windows.h>
 #elif defined(__APPLE__)
+    #include <algorithm>
     #include <mach/mach.h>
     #include <sys/sysctl.h>
     #include <sys/types.h>
@@ -39,8 +40,19 @@ MemoryInfo MemoryDetector::detect() {
                           reinterpret_cast<host_info64_t>(&vm), &count) == KERN_SUCCESS) {
         vm_size_t page = 0;
         host_page_size(mach_host_self(), &page);
-        uint64_t avail_pages = static_cast<uint64_t>(vm.free_count) + vm.inactive_count;
-        info.available_physical_mb = (avail_pages * page) / (1024ULL * 1024ULL);
+        uint64_t non_purge_internal = (vm.internal_page_count > vm.purgeable_count)
+                                          ? static_cast<uint64_t>(vm.internal_page_count - vm.purgeable_count)
+                                          : 0ULL;
+        uint64_t non_reclaim_pages = static_cast<uint64_t>(vm.wire_count) +
+                                     static_cast<uint64_t>(vm.compressor_page_count) +
+                                     non_purge_internal;
+        uint64_t used_bytes = non_reclaim_pages * static_cast<uint64_t>(page);
+        uint64_t reclaimable_bytes = (memsize > used_bytes) ? (memsize - used_bytes) : 0ULL;
+        uint64_t free_inactive_bytes = (static_cast<uint64_t>(vm.free_count) +
+                                        static_cast<uint64_t>(vm.inactive_count) +
+                                        static_cast<uint64_t>(vm.speculative_count)) * static_cast<uint64_t>(page);
+        uint64_t best_avail = std::min<uint64_t>(memsize, std::max<uint64_t>(reclaimable_bytes, free_inactive_bytes));
+        info.available_physical_mb = best_avail / (1024ULL * 1024ULL);
     }
 #else
     {

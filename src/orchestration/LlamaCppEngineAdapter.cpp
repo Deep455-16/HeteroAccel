@@ -2,6 +2,7 @@
 #include "orchestration/LlamaCppEngineAdapter.h"
 #include "compat/ModelValidator.h"
 #include "generation/GenerationBudget.h"
+#include "hardware/MemoryTelemetry.h"
 
 #include <algorithm>
 
@@ -85,9 +86,12 @@ bool LlamaCppEngineAdapter::run_stream(const InferenceRequest& req,
         engine_->setStreamCallback(nullptr);
     }
 
+    const SystemMemorySnapshot sys_before = MemoryTelemetry::captureSystem();
     LlmResult r = !req.prompt_token_ids.empty()
                       ? engine_->inferTokens(req.prompt_token_ids, req.cancel_flag)
                       : engine_->infer(req.prompt.empty() ? "The capital of France is" : req.prompt, req.cancel_flag);
+    const SystemMemorySnapshot sys_after = MemoryTelemetry::captureSystem();
+    const ProcessMemorySnapshot proc_after = MemoryTelemetry::captureProcess();
     last_logits_ = r.first_token_logits;
 
     result_out.success           = r.success;
@@ -109,6 +113,47 @@ bool LlamaCppEngineAdapter::run_stream(const InferenceRequest& req,
         // Device-resident bytes in use after load (weights + KV + compute buffers).
         result_out.peak_memory_bytes = r.device_total_bytes > r.device_free_bytes
                                            ? r.device_total_bytes - r.device_free_bytes : 0;
+    }
+
+    {
+        auto& tr = result_out.transparency;
+        tr.pipeline_mode = "llama.cpp_ggml_" + r.backend;
+        tr.op_timing_mode = "llama_synchronize_wall";
+        tr.prefill_batched = true;
+        tr.prefill_batch_size_used = static_cast<uint32_t>(std::max(1, engine_->contextSize()));
+        tr.sys_mem_before = sys_before;
+        tr.sys_mem_after = sys_after;
+        tr.proc_mem_after = proc_after;
+        tr.gpu_op_calls = result_out.gpu_used ? static_cast<uint64_t>(std::max(0, r.gpu_layers_actual)) : 0ULL;
+        tr.cpu_op_calls = result_out.gpu_used ? 1ULL : static_cast<uint64_t>(result_out.prompt_tokens + result_out.output_tokens);
+        tr.metal_memory.mapped_model_resident_bytes = proc_after.file_backed_resident_bytes;
+        tr.metal_memory.metal_recommended_max_working_set_bytes = r.device_total_bytes;
+
+        hydroxl::OpExecutionRecord pre;
+        pre.op_name = "llama_decode_prompt_prefill";
+        pre.stage = "prefill";
+        pre.selected_backend = backend_id_;
+        pre.actual_backend = result_out.gpu_used ? (r.backend + "_ggml") : "cpu";
+        pre.input_shape = "[B=" + std::to_string(result_out.prompt_tokens) + "]";
+        pre.output_shape = "[logits]";
+        pre.dtype = "gguf_mixed";
+        pre.call_count = 1;
+        pre.execution_ms = r.prompt_eval_ms;
+        pre.executed_on_gpu = result_out.gpu_used;
+        tr.op_records.push_back(std::move(pre));
+
+        hydroxl::OpExecutionRecord dec;
+        dec.op_name = "llama_decode_autoregressive";
+        dec.stage = "decode";
+        dec.selected_backend = backend_id_;
+        dec.actual_backend = result_out.gpu_used ? (r.backend + "_ggml") : "cpu";
+        dec.input_shape = "[B=1]";
+        dec.output_shape = "[steps=" + std::to_string(result_out.output_tokens) + "]";
+        dec.dtype = "gguf_mixed";
+        dec.call_count = static_cast<uint64_t>(std::max(0, result_out.output_tokens));
+        dec.execution_ms = r.generation_ms;
+        dec.executed_on_gpu = result_out.gpu_used;
+        tr.op_records.push_back(std::move(dec));
     }
     return result_out.success;
 }

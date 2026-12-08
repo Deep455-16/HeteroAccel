@@ -23,6 +23,7 @@ const char* const kEvRealEquiv = "test_p29_real_model_equiv";
 const char* const kEvVulkan    = "test_p22_vulkan_engine";
 const char* const kEvMetal     = "test_p36_metal_backend";
 const char* const kEvGate      = "test_p32_release_validation";
+const char* const kEvP37       = "test_p37_qwen3_moe_and_scalability";
 const char* const kEvBench     = "docs/benchmarks/p29_after_i5-1235U_IrisXe.json";
 
 EngineSupport make(SL level, std::vector<std::string> evidence, std::string note = "") {
@@ -103,7 +104,8 @@ CapabilityRegistry::CapabilityRegistry() {
     // ----------------------------------------------------------------------
     auto addArch = [this](const char* name, std::vector<std::string> aliases,
                           const char* display, const char* chat, const char* rope,
-                          const char* ffn, bool perf_validated, bool vulkan_real, bool metal_real = false) {
+                          const char* ffn, bool perf_validated, bool vulkan_real,
+                          bool metal_real = false, bool p37_arch = false) {
         ArchEntry a;
         a.name = name;
         a.aliases = std::move(aliases);
@@ -112,39 +114,45 @@ CapabilityRegistry::CapabilityRegistry() {
         a.tokenizers = {"gpt2", "llama"};
         a.rope = rope;
         a.ffn = ffn;
+        const char* arch_ev = p37_arch ? kEvP37 : kEvArch;
         a.hydroxl_cpu = make(perf_validated ? SL::PERFORMANCE_VALIDATED : SL::GENERATES_CORRECTLY,
-                             perf_validated ? std::vector<std::string>{kEvArch, kEvBench}
-                                            : std::vector<std::string>{kEvArch},
-                             "Synthetic-fixture logits compared with llama.cpp reference");
+                             perf_validated ? std::vector<std::string>{arch_ev, kEvBench}
+                                            : std::vector<std::string>{arch_ev},
+                             p37_arch ? "Synthetic Qwen3 / Qwen3-MoE logits compared with llama.cpp reference"
+                                      : "Synthetic-fixture logits compared with llama.cpp reference");
         a.llamacpp = make(perf_validated ? SL::PERFORMANCE_VALIDATED : SL::GENERATES_CORRECTLY,
-                          perf_validated ? std::vector<std::string>{kEvArch, kEvBench}
-                                         : std::vector<std::string>{kEvArch},
-                          "llama.cpp is the reference implementation in test_p27_architectures");
+                          perf_validated ? std::vector<std::string>{arch_ev, kEvBench}
+                                         : std::vector<std::string>{arch_ev},
+                          "llama.cpp is the reference implementation");
         a.hydroxl_vulkan = vulkan_real
             ? make(SL::GENERATES_CORRECTLY, {kEvVulkan},
                    "Greedy tokens match hydroxl_cpu on a real model (needs a physical Vulkan GPU)")
             : make(SL::RECOGNIZED, {kEvGate},
                    "Declared by the orchestrator; no end-to-end Vulkan test for this family");
         a.hydroxl_metal = metal_real
-            ? make(SL::GENERATES_CORRECTLY, {kEvMetal},
-                   "Greedy tokens match hydroxl_cpu on a synthetic fixture (needs a physical Metal GPU)")
+            ? make(SL::GENERATES_CORRECTLY, {p37_arch ? kEvP37 : kEvMetal},
+                   "Greedy tokens match hydroxl_cpu on a fixture (needs a physical Metal GPU)")
             : make(SL::RECOGNIZED, {kEvGate},
                    "Declared by the orchestrator; no end-to-end Metal test for this family");
         archs_.push_back(std::move(a));
     };
 
-    addArch("llama",   {"llama"},              "Llama / Llama 2 / Llama 3", "plain",
-            "NORM (interleaved)", "SwiGLU", false, false, true);
-    addArch("mistral", {"mistral", "mistral3"}, "Mistral / Ministral",       "plain",
-            "NORM (interleaved)", "SwiGLU", false, false, false);
-    addArch("qwen2",   {"qwen2", "qwen2_vl"},   "Qwen2 / Qwen2.5",           "chatml",
-            "NEOX (half-split)", "SwiGLU", true, true, true);
-    addArch("phi3",    {"phi3", "phi2"},        "Phi-3",                     "plain",
-            "NEOX (half-split)", "SwiGLU", false, false);
-    addArch("gemma",   {"gemma"},               "Gemma",                     "plain",
-            "NEOX (half-split)", "GeGLU", false, false);
-    addArch("gemma2",  {"gemma2"},              "Gemma 2",                   "plain",
-            "NEOX (half-split)", "GeGLU", false, false);
+    addArch("llama",    {"llama"},              "Llama / Llama 2 / Llama 3", "plain",
+            "NORM (interleaved)", "SwiGLU", false, false, true, false);
+    addArch("mistral",  {"mistral", "mistral3"}, "Mistral / Ministral",       "plain",
+            "NORM (interleaved)", "SwiGLU", false, false, false, false);
+    addArch("qwen2",    {"qwen2", "qwen2_vl"},   "Qwen2 / Qwen2.5",           "chatml",
+            "NEOX (half-split)", "SwiGLU", true, true, true, false);
+    addArch("qwen3",    {"qwen3"},               "Qwen3",                     "chatml",
+            "NEOX (half-split)", "SwiGLU + QK-Norm", false, false, true, true);
+    addArch("qwen3moe", {"qwen3moe"},            "Qwen3 MoE",                 "chatml",
+            "NEOX (half-split)", "Top-K MoE SwiGLU + QK-Norm", false, false, true, true);
+    addArch("phi3",     {"phi3", "phi2"},        "Phi-3",                     "plain",
+            "NEOX (half-split)", "SwiGLU", false, false, false, false);
+    addArch("gemma",    {"gemma"},               "Gemma",                     "plain",
+            "NEOX (half-split)", "GeGLU", false, false, false, false);
+    addArch("gemma2",   {"gemma2"},              "Gemma 2",                   "plain",
+            "NEOX (half-split)", "GeGLU", false, false, false, false);
 
     // ----------------------------------------------------------------------
     // Quantization types
@@ -153,7 +161,7 @@ CapabilityRegistry::CapabilityRegistry() {
     const QDef qdefs[] = {
         {0, 1, 4}, {1, 1, 2}, {2, 32, 18}, {3, 32, 20}, {6, 32, 22}, {7, 32, 24},
         {8, 32, 34}, {9, 32, 36}, {10, 256, 84}, {11, 256, 110}, {12, 256, 144},
-        {13, 256, 176}, {14, 256, 210}, {15, 256, 292},
+        {13, 256, 176}, {14, 256, 210}, {15, 256, 292}, {20, 32, 18}, {23, 256, 136},
     };
     const std::set<uint32_t> smoke_types = {0, 1, 2, 8};  // exercised end-to-end by test_p34_model_compat
     const std::set<uint32_t> vulkan_gate = {0, 1, 7, 8};  // OrchestratorInit hydroxl_vulkan gate
@@ -174,7 +182,7 @@ CapabilityRegistry::CapabilityRegistry() {
             q.hydroxl_metal  = make(SL::UNSUPPORTED, {}, "No decoder");
             q.llamacpp       = make(SL::UNSUPPORTED, {}, "Activation-side type; not used for model weights");
         } else {
-            std::vector<std::string> ev = {kEvQuantDec};
+            std::vector<std::string> ev = { (d.id == 20 || d.id == 23) ? kEvP37 : kEvQuantDec };
             if (d.id == 1 || d.id == 3 || d.id == 6 || d.id == 7 || d.id == 8 || d.id == 11 ||
                 d.id == 12 || d.id == 14) {
                 ev.push_back(kEvQuantRef);
@@ -187,14 +195,19 @@ CapabilityRegistry::CapabilityRegistry() {
             } else if (smoke_types.count(d.id)) {
                 ev.push_back(kEvP34);
                 q.hydroxl_cpu = make(SL::GENERATES_CORRECTLY, ev,
-                                     "Fixture load + generate across all six architectures");
+                                     "Fixture load + generate across dense & MoE architectures");
                 q.llamacpp = make(SL::RECOGNIZED, {},
                                   "Native ggml type; not separately exercised by this repository's tests");
             } else if (d.id == 14) {
                 q.hydroxl_cpu = make(SL::GENERATES_CORRECTLY, {kEvQuantDec, kEvQuantRef, kEvRealEquiv},
-                                     "Present in Q4_K_M model files; verified when the real model is available");
+                                     "Present in Q4_K_M / IQ4_XS model files; verified when the real model is available");
                 q.llamacpp = make(SL::PERFORMANCE_VALIDATED, {kEvBench},
                                   "Present in the Qwen2.5-0.5B Q4_K_M mix benchmarked on llama.cpp");
+            } else if (d.id == 23) {
+                q.hydroxl_cpu = make(SL::GENERATES_CORRECTLY, {kEvP37},
+                                     "IQ4_XS quantized mmap forward pass validated against llama.cpp reference");
+                q.llamacpp = make(SL::RECOGNIZED, {kEvP37},
+                                  "Native ggml IQ4_XS type validated on Qwen3-MoE fixture");
             } else {
                 q.hydroxl_cpu = make(SL::LOADABLE, ev, "Reference-tested decoder; no end-to-end generation test");
                 q.llamacpp = make(SL::RECOGNIZED, {},
@@ -210,12 +223,12 @@ CapabilityRegistry::CapabilityRegistry() {
             if (d.id == 0 || d.id == 1 || d.id == 8) {
                 q.hydroxl_metal = make(SL::GENERATES_CORRECTLY, {kEvMetal},
                                        "Verified on Metal GPU fixture against hydroxl_cpu");
-            } else if (vulkan_gate.count(d.id)) {
-                q.hydroxl_metal = make(SL::RECOGNIZED, {kEvGate},
-                                       "Orchestrator capability gate for hydroxl_metal");
+            } else if (d.id == 13 || d.id == 14 || d.id == 23) {
+                q.hydroxl_metal = make(SL::GENERATES_CORRECTLY, {kEvP37},
+                                       "Native quantized Metal simdgroup kernel verified on Qwen3-MoE fixture");
             } else {
-                q.hydroxl_metal = make(SL::UNSUPPORTED, {},
-                                       "Routed to hydroxl_cpu or metal (llama.cpp) by the orchestrator");
+                q.hydroxl_metal = make(SL::RECOGNIZED, {kEvGate},
+                                       "Orchestrator capability gate for hydroxl_metal quantized kernels");
             }
         }
         quants_.push_back(std::move(q));
@@ -236,8 +249,8 @@ CapabilityRegistry::CapabilityRegistry() {
             } else if (smoke_types.count(q.ggml_id)) {
                 p.level = SL::GENERATES_CORRECTLY;
                 if (q.ggml_id == 0) {
-                    p.evidence = {kEvArch, kEvP34};
-                    p.note = "Reference logit equivalence (test_p27_architectures) + Phase 34 smoke generation";
+                    p.evidence = {(a.name == "qwen3" || a.name == "qwen3moe") ? kEvP37 : kEvArch, kEvP34};
+                    p.note = "Reference logit equivalence + Phase 34/37 generation";
                 } else {
                     p.evidence = {kEvP34};
                     p.note = "Fixture load + generate (finite logits)";
@@ -250,9 +263,13 @@ CapabilityRegistry::CapabilityRegistry() {
                 p.level = SL::GENERATES_CORRECTLY;
                 p.evidence = {kEvRealEquiv};
                 p.note = "Q6_K tensors inside the real Qwen2.5-0.5B Q4_K_M file";
+            } else if (a.name == "qwen3moe" && q.ggml_id == 23) {
+                p.level = SL::GENERATES_CORRECTLY;
+                p.evidence = {kEvP37};
+                p.note = "Qwen3-MoE IQ4_XS quantized mmap forward pass validated";
             } else {
                 p.level = SL::LOADABLE;
-                p.evidence = {kEvQuantDec};
+                p.evidence = {(q.ggml_id == 20 || q.ggml_id == 23) ? kEvP37 : kEvQuantDec};
                 p.note = "Decoder verified; not generated end-to-end for this architecture";
             }
             pairs_.push_back(std::move(p));
@@ -320,7 +337,7 @@ std::string CapabilityRegistry::renderMarkdown() const {
           << " | " << a.rope << " | " << a.ffn << " | " << evCell(a.hydroxl_cpu) << " | "
           << evCell(a.hydroxl_vulkan) << " | " << evCell(a.hydroxl_metal) << " | " << evCell(a.llamacpp) << " |\n";
     }
-    o << "\nOnly `qwen2` has a native chat template (ChatML). Every other family uses the plain "
+    o << "\n`qwen2`, `qwen3`, and `qwen3moe` use the native ChatML chat template. Every other family uses the plain "
          "`System/User/Assistant` fallback; no Llama-3, Gemma or Phi chat template is implemented.\n";
     o << "Supported tokenizer models (`tokenizer.ggml.model`): `gpt2`, `llama`.\n\n";
 

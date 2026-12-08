@@ -407,6 +407,7 @@ void LlamaCppEngine::runDecode(std::vector<int32_t>& tokens, LlmResult& result,
                 return;
             }
         }
+        llama_synchronize(ctx_);
     }
     result.prompt_eval_ms = nowMs() - t_prompt_start;
 
@@ -528,6 +529,7 @@ void LlamaCppEngine::runDecode(std::vector<int32_t>& tokens, LlmResult& result,
         }
     }
     // A token limit may cut a multibyte character in half; utf8_pending is dropped.
+    llama_synchronize(ctx_);
     result.finish_reason = finish_reason;
 
     result.generation_ms = nowMs() - t_gen_start;

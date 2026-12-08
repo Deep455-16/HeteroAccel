@@ -577,6 +577,385 @@ bool dequant_q8_k(const void* raw_data, float* dst, uint64_t n_elements) noexcep
 }
 
 // ---------------------------------------------------------------------------
+// IQ4_NL / IQ4_XS lookup table (ggml-common.h: kvalues_iq4nl)
+// ---------------------------------------------------------------------------
+static constexpr int8_t kValuesIQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+// ---------------------------------------------------------------------------
+// IQ4_NL block dequantization — reference: dequantize_row_iq4_nl (ggml-quants.c)
+//
+// Block layout (18 bytes per 32-element block):
+//   [0..1]   d  (FP16) scale
+//   [2..17]  qs 16 bytes: low nibble -> element j, high nibble -> element j+16
+// ---------------------------------------------------------------------------
+void dequant_iq4_nl_block(const uint8_t* raw, float* dst) noexcept {
+    uint16_t d_raw;
+    std::memcpy(&d_raw, raw, 2);
+    const float d = fp16_to_float(d_raw);
+    const uint8_t* qs = raw + 2;
+
+    for (int j = 0; j < IQ4NL_BLOCK_SIZE / 2; ++j) {
+        dst[j + 0]  = d * static_cast<float>(kValuesIQ4NL[qs[j] & 0x0F]);
+        dst[j + 16] = d * static_cast<float>(kValuesIQ4NL[qs[j] >> 4]);
+    }
+}
+
+bool dequant_iq4_nl(const void* raw_data, float* dst, uint64_t n_elements) noexcept {
+    return parallel_dequant(raw_data, dst, n_elements,
+                            IQ4NL_BLOCK_SIZE, IQ4NL_RAW_BLOCK_BYTES,
+                            dequant_iq4_nl_block);
+}
+
+// ---------------------------------------------------------------------------
+// IQ4_XS block dequantization — reference: dequantize_row_iq4_xs (ggml-quants.c)
+//
+// Block layout (136 bytes per 256-element block):
+//   [0..1]    d        (FP16) super-scale
+//   [2..3]    scales_h (uint16 LE): 2 high bits per sub-block (8 x 2 = 16 bits)
+//   [4..7]    scales_l (uint8[4]):  4 low bits per sub-block (8 nibbles)
+//   [8..135]  qs       (uint8[128]): 8 sub-blocks x 16 bytes -> 256 4-bit indices
+// ---------------------------------------------------------------------------
+void dequant_iq4_xs_block(const uint8_t* raw, float* dst) noexcept {
+    uint16_t d_raw, scales_h;
+    std::memcpy(&d_raw,    raw + 0, 2);
+    std::memcpy(&scales_h, raw + 2, 2);
+    const float    d        = fp16_to_float(d_raw);
+    const uint8_t* scales_l = raw + 4;
+    const uint8_t* qs       = raw + 8;
+
+    for (int ib = 0; ib < IQ4XS_BLOCK_SIZE / 32; ++ib) {
+        const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F)
+                     | (((scales_h >> (2 * ib)) & 0x03) << 4);
+        const float dl = d * static_cast<float>(ls - 32);
+        for (int j = 0; j < 16; ++j) {
+            dst[j + 0]  = dl * static_cast<float>(kValuesIQ4NL[qs[j] & 0x0F]);
+            dst[j + 16] = dl * static_cast<float>(kValuesIQ4NL[qs[j] >> 4]);
+        }
+        dst += 32;
+        qs  += 16;
+    }
+}
+
+bool dequant_iq4_xs(const void* raw_data, float* dst, uint64_t n_elements) noexcept {
+    return parallel_dequant(raw_data, dst, n_elements,
+                            IQ4XS_BLOCK_SIZE, IQ4XS_RAW_BLOCK_BYTES,
+                            dequant_iq4_xs_block);
+}
+
+// ---------------------------------------------------------------------------
+// Direct row dequantizer (single token / row, no thread-pool spawn overhead)
+// ---------------------------------------------------------------------------
+bool dequant_row(GGMLType type, const void* raw_row,
+                 float* dst, uint32_t n_cols) noexcept {
+    if (!raw_row || !dst || n_cols == 0) return false;
+    const uint32_t bs = ggml_type_block_size(type);
+    const uint32_t bb = ggml_type_block_bytes(type);
+    if (bs == 0 || (n_cols % bs) != 0) return false;
+
+    const uint8_t* src = static_cast<const uint8_t*>(raw_row);
+    const uint32_t nb  = n_cols / bs;
+
+    switch (type) {
+        case GGMLType::F32:
+            std::memcpy(dst, src, static_cast<size_t>(n_cols) * sizeof(float));
+            return true;
+        case GGMLType::F16: {
+            const uint16_t* s16 = static_cast<const uint16_t*>(raw_row);
+            for (uint32_t i = 0; i < n_cols; ++i) dst[i] = fp16_to_float(s16[i]);
+            return true;
+        }
+        case GGMLType::Q4_0:
+            for (uint32_t b = 0; b < nb; ++b) dequant_q4_0_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::Q4_1:
+            for (uint32_t b = 0; b < nb; ++b) dequant_q4_1_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::Q5_0:
+            for (uint32_t b = 0; b < nb; ++b) dequant_q5_0_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::Q5_1:
+            for (uint32_t b = 0; b < nb; ++b) dequant_q5_1_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::Q8_0:
+            for (uint32_t b = 0; b < nb; ++b) dequant_q8_0_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::Q2_K:
+            for (uint32_t b = 0; b < nb; ++b) dequant_q2_k_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::Q3_K:
+            for (uint32_t b = 0; b < nb; ++b) dequant_q3k_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::Q4_K:
+            for (uint32_t b = 0; b < nb; ++b) dequant_q4k_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::Q5_K:
+            for (uint32_t b = 0; b < nb; ++b) dequant_q5_k_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::Q6_K:
+            for (uint32_t b = 0; b < nb; ++b) dequant_q6_k_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::Q8_K:
+            for (uint32_t b = 0; b < nb; ++b) dequant_q8_k_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::IQ4_NL:
+            for (uint32_t b = 0; b < nb; ++b) dequant_iq4_nl_block(src + b * bb, dst + b * bs);
+            return true;
+        case GGMLType::IQ4_XS:
+            for (uint32_t b = 0; b < nb; ++b) dequant_iq4_xs_block(src + b * bb, dst + b * bs);
+            return true;
+        default:
+            return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct quantized row dot product: dot(dequant(raw_row), x)
+// Avoids intermediate heap buffers by operating directly on quantized blocks.
+// ---------------------------------------------------------------------------
+float dot_quant_row(GGMLType type, const void* raw_row,
+                    const float* x, uint32_t n_cols) noexcept {
+    if (!raw_row || !x || n_cols == 0) return 0.0f;
+    const uint8_t* src = static_cast<const uint8_t*>(raw_row);
+
+    switch (type) {
+        case GGMLType::F32: {
+            const float* w = static_cast<const float*>(raw_row);
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            uint32_t k = 0;
+            for (; k + 4 <= n_cols; k += 4) {
+                s0 += w[k + 0] * x[k + 0];
+                s1 += w[k + 1] * x[k + 1];
+                s2 += w[k + 2] * x[k + 2];
+                s3 += w[k + 3] * x[k + 3];
+            }
+            float acc = (s0 + s1) + (s2 + s3);
+            for (; k < n_cols; ++k) acc += w[k] * x[k];
+            return acc;
+        }
+        case GGMLType::F16: {
+            const uint16_t* w = static_cast<const uint16_t*>(raw_row);
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < n_cols; ++k) {
+                acc += fp16_to_float(w[k]) * x[k];
+            }
+            return acc;
+        }
+        case GGMLType::Q4_0: {
+            const uint32_t nb = n_cols / Q4_0_BLOCK_SIZE;
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * Q4_0_BLOCK_BYTES;
+                uint16_t d_raw; std::memcpy(&d_raw, blk, 2);
+                const float d = fp16_to_float(d_raw);
+                const uint8_t* qs = blk + 2;
+                const float* xb = x + b * Q4_0_BLOCK_SIZE;
+                float bsum = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    const int v0 = (qs[j] & 0x0F) - 8;
+                    const int v1 = (qs[j] >> 4)   - 8;
+                    bsum += static_cast<float>(v0) * xb[j] + static_cast<float>(v1) * xb[j + 16];
+                }
+                sum += d * bsum;
+            }
+            return sum;
+        }
+        case GGMLType::Q8_0: {
+            const uint32_t nb = n_cols / Q8_0_BLOCK_SIZE;
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * Q8_0_BLOCK_BYTES;
+                uint16_t d_raw; std::memcpy(&d_raw, blk, 2);
+                const float d = fp16_to_float(d_raw);
+                const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                const float* xb = x + b * Q8_0_BLOCK_SIZE;
+                float bsum = 0.0f;
+                for (int j = 0; j < 32; ++j) {
+                    bsum += static_cast<float>(qs[j]) * xb[j];
+                }
+                sum += d * bsum;
+            }
+            return sum;
+        }
+        case GGMLType::IQ4_NL: {
+            const uint32_t nb = n_cols / IQ4NL_BLOCK_SIZE;
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * IQ4NL_RAW_BLOCK_BYTES;
+                uint16_t d_raw; std::memcpy(&d_raw, blk, 2);
+                const float d = fp16_to_float(d_raw);
+                const uint8_t* qs = blk + 2;
+                const float* xb = x + b * IQ4NL_BLOCK_SIZE;
+                float bsum = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    bsum += static_cast<float>(kValuesIQ4NL[qs[j] & 0x0F]) * xb[j]
+                          + static_cast<float>(kValuesIQ4NL[qs[j] >> 4])   * xb[j + 16];
+                }
+                sum += d * bsum;
+            }
+            return sum;
+        }
+        case GGMLType::IQ4_XS: {
+            const uint32_t nb = n_cols / IQ4XS_BLOCK_SIZE;
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * IQ4XS_RAW_BLOCK_BYTES;
+                uint16_t d_raw, scales_h;
+                std::memcpy(&d_raw,    blk + 0, 2);
+                std::memcpy(&scales_h, blk + 2, 2);
+                const float d = fp16_to_float(d_raw);
+                const uint8_t* scales_l = blk + 4;
+                const uint8_t* qs       = blk + 8;
+                const float*   xb       = x + b * IQ4XS_BLOCK_SIZE;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F)
+                                 | (((scales_h >> (2 * ib)) & 0x03) << 4);
+                    const float dl = d * static_cast<float>(ls - 32);
+                    float ssum = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        ssum += static_cast<float>(kValuesIQ4NL[qs[j] & 0x0F]) * xb[j]
+                              + static_cast<float>(kValuesIQ4NL[qs[j] >> 4])   * xb[j + 16];
+                    }
+                    sum += dl * ssum;
+                    qs += 16;
+                    xb += 32;
+                }
+            }
+            return sum;
+        }
+        case GGMLType::Q4_K: {
+            const uint32_t nb = n_cols / Q4K_BLOCK_SIZE;
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * Q4K_RAW_BLOCK_BYTES;
+                uint16_t d_raw, dmin_raw;
+                std::memcpy(&d_raw,    blk + 0, 2);
+                std::memcpy(&dmin_raw, blk + 2, 2);
+                const float d   = fp16_to_float(d_raw);
+                const float min = fp16_to_float(dmin_raw);
+                const uint8_t* scales = blk + 4;
+                const uint8_t* q      = blk + 16;
+                const float*   xb     = x + b * Q4K_BLOCK_SIZE;
+                int is = 0;
+                uint8_t sc, m;
+                for (int j = 0; j < Q4K_BLOCK_SIZE; j += 64) {
+                    get_scale_min_k4(is + 0, scales, sc, m);
+                    const float d1 = d * sc;
+                    const float m1 = min * m;
+                    get_scale_min_k4(is + 1, scales, sc, m);
+                    const float d2 = d * sc;
+                    const float m2 = min * m;
+                    float s1 = 0.0f, s1x = 0.0f, s2 = 0.0f, s2x = 0.0f;
+                    for (int l = 0; l < 32; ++l) {
+                        s1  += static_cast<float>(q[l] & 0xF) * xb[l];
+                        s1x += xb[l];
+                        s2  += static_cast<float>(q[l] >> 4)  * xb[l + 32];
+                        s2x += xb[l + 32];
+                    }
+                    sum += d1 * s1 - m1 * s1x + d2 * s2 - m2 * s2x;
+                    q  += 32;
+                    xb += 64;
+                    is += 2;
+                }
+            }
+            return sum;
+        }
+        case GGMLType::Q5_K: {
+            const uint32_t nb = n_cols / Q5K_BLOCK_SIZE;
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * Q5K_RAW_BLOCK_BYTES;
+                uint16_t d_raw, dmin_raw;
+                std::memcpy(&d_raw,    blk + 0, 2);
+                std::memcpy(&dmin_raw, blk + 2, 2);
+                const float d   = fp16_to_float(d_raw);
+                const float min = fp16_to_float(dmin_raw);
+                const uint8_t* scales = blk + 4;
+                const uint8_t* qh     = blk + 16;
+                const uint8_t* ql     = blk + 48;
+                const float*   xb     = x + b * Q5K_BLOCK_SIZE;
+                int is = 0;
+                uint8_t sc, m;
+                uint8_t u1 = 1, u2 = 2;
+                for (int j = 0; j < Q5K_BLOCK_SIZE; j += 64) {
+                    get_scale_min_k4(is + 0, scales, sc, m);
+                    const float d1 = d * sc;
+                    const float m1 = min * m;
+                    get_scale_min_k4(is + 1, scales, sc, m);
+                    const float d2 = d * sc;
+                    const float m2 = min * m;
+                    float s1 = 0.0f, s1x = 0.0f, s2 = 0.0f, s2x = 0.0f;
+                    for (int l = 0; l < 32; ++l) {
+                        const uint8_t v1 = (ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0);
+                        const uint8_t v2 = (ql[l] >> 4)  + ((qh[l] & u2) ? 16 : 0);
+                        s1  += static_cast<float>(v1) * xb[l];
+                        s1x += xb[l];
+                        s2  += static_cast<float>(v2) * xb[l + 32];
+                        s2x += xb[l + 32];
+                    }
+                    sum += d1 * s1 - m1 * s1x + d2 * s2 - m2 * s2x;
+                    ql += 32;
+                    xb += 64;
+                    is += 2;
+                    u1 <<= 2;
+                    u2 <<= 2;
+                }
+            }
+            return sum;
+        }
+        case GGMLType::Q6_K: {
+            const uint32_t nb = n_cols / Q6K_BLOCK_SIZE;
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + b * Q6K_RAW_BLOCK_BYTES;
+                const uint8_t* ql  = blk;
+                const uint8_t* qh  = blk + 128;
+                const int8_t*  sc  = reinterpret_cast<const int8_t*>(blk + 192);
+                uint16_t d_raw; std::memcpy(&d_raw, blk + 208, 2);
+                const float d = fp16_to_float(d_raw);
+                const float* xb = x + b * Q6K_BLOCK_SIZE;
+                float bsum = 0.0f;
+                for (int n = 0; n < 256; n += 128) {
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l / 16;
+                        const int8_t q1 = static_cast<int8_t>((ql[l + 0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                        const int8_t q2 = static_cast<int8_t>((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        const int8_t q3 = static_cast<int8_t>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        const int8_t q4 = static_cast<int8_t>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        bsum += static_cast<float>(sc[is + 0] * q1) * xb[l + 0]
+                              + static_cast<float>(sc[is + 2] * q2) * xb[l + 32]
+                              + static_cast<float>(sc[is + 4] * q3) * xb[l + 64]
+                              + static_cast<float>(sc[is + 6] * q4) * xb[l + 96];
+                    }
+                    xb += 128;
+                    ql += 64;
+                    qh += 32;
+                    sc += 8;
+                }
+                sum += d * bsum;
+            }
+            return sum;
+        }
+        default: {
+            const uint32_t bs = ggml_type_block_size(type);
+            const uint32_t bb = ggml_type_block_bytes(type);
+            if (bs == 0 || bs > 256 || (n_cols % bs) != 0) return 0.0f;
+            float tmp[256];
+            const uint32_t nb = n_cols / bs;
+            float sum = 0.0f;
+            for (uint32_t b = 0; b < nb; ++b) {
+                if (!dequant_row(type, src + b * bb, tmp, bs)) return 0.0f;
+                const float* xb = x + b * bs;
+                for (uint32_t j = 0; j < bs; ++j) sum += tmp[j] * xb[j];
+            }
+            return sum;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Unified tensor dequantization dispatcher
 // ---------------------------------------------------------------------------
 bool dequantize_tensor(GGMLType type, const void* raw_data,
@@ -590,17 +969,19 @@ bool dequantize_tensor(GGMLType type, const void* raw_data,
         case GGMLType::F16:
             dequant_f16(raw_data, dst, n_elements);
             return true;
-        case GGMLType::Q4_0: return dequant_q4_0(raw_data, dst, n_elements);
-        case GGMLType::Q4_1: return dequant_q4_1(raw_data, dst, n_elements);
-        case GGMLType::Q5_0: return dequant_q5_0(raw_data, dst, n_elements);
-        case GGMLType::Q5_1: return dequant_q5_1(raw_data, dst, n_elements);
-        case GGMLType::Q8_0: return dequant_q8_0(raw_data, dst, n_elements);
-        case GGMLType::Q2_K: return dequant_q2_k(raw_data, dst, n_elements);
-        case GGMLType::Q3_K: return dequant_q3k(raw_data, dst, n_elements);
-        case GGMLType::Q4_K: return dequant_q4k(raw_data, dst, n_elements);
-        case GGMLType::Q5_K: return dequant_q5_k(raw_data, dst, n_elements);
-        case GGMLType::Q6_K: return dequant_q6_k(raw_data, dst, n_elements);
-        case GGMLType::Q8_K: return dequant_q8_k(raw_data, dst, n_elements);
+        case GGMLType::Q4_0:   return dequant_q4_0(raw_data, dst, n_elements);
+        case GGMLType::Q4_1:   return dequant_q4_1(raw_data, dst, n_elements);
+        case GGMLType::Q5_0:   return dequant_q5_0(raw_data, dst, n_elements);
+        case GGMLType::Q5_1:   return dequant_q5_1(raw_data, dst, n_elements);
+        case GGMLType::Q8_0:   return dequant_q8_0(raw_data, dst, n_elements);
+        case GGMLType::Q2_K:   return dequant_q2_k(raw_data, dst, n_elements);
+        case GGMLType::Q3_K:   return dequant_q3k(raw_data, dst, n_elements);
+        case GGMLType::Q4_K:   return dequant_q4k(raw_data, dst, n_elements);
+        case GGMLType::Q5_K:   return dequant_q5_k(raw_data, dst, n_elements);
+        case GGMLType::Q6_K:   return dequant_q6_k(raw_data, dst, n_elements);
+        case GGMLType::Q8_K:   return dequant_q8_k(raw_data, dst, n_elements);
+        case GGMLType::IQ4_NL: return dequant_iq4_nl(raw_data, dst, n_elements);
+        case GGMLType::IQ4_XS: return dequant_iq4_xs(raw_data, dst, n_elements);
         default:
             return false;
     }

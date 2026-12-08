@@ -51,7 +51,11 @@ ModelMemoryProfile CollaborativeResourceManager::estimateModelMemory(
             prof.n_embd     = loader.kvUInt32(prof.arch + ".embedding_length", 896);
             prof.n_heads    = loader.kvUInt32(prof.arch + ".attention.head_count", 14);
             prof.n_kv_heads = loader.kvUInt32(prof.arch + ".attention.head_count_kv", 2);
-            prof.n_ff       = loader.kvUInt32(prof.arch + ".feed_forward_length", 4864);
+            prof.n_ff       = loader.kvUInt32(prof.arch + ".feed_forward_length", 0);
+            if (prof.n_ff == 0 && prof.arch == "qwen3moe") {
+                prof.n_ff = loader.kvUInt32(prof.arch + ".expert_feed_forward_length", 768);
+            }
+            if (prof.n_ff == 0) prof.n_ff = 4864;
             prof.vocab_size = loader.kvUInt32("llm.vocab_size", 0);
             if (prof.vocab_size == 0) {
                 prof.vocab_size = loader.kvUInt32(prof.arch + ".vocab_size", 151936);
@@ -77,6 +81,8 @@ ModelMemoryProfile CollaborativeResourceManager::estimateModelMemory(
                 case 16:
                 case 17: mapped_ftype = static_cast<int>(hydroxl::GGMLType::Q5_K); break;
                 case 18: mapped_ftype = static_cast<int>(hydroxl::GGMLType::Q6_K); break;
+                case 25: mapped_ftype = static_cast<int>(hydroxl::GGMLType::IQ4_NL); break;
+                case 30: mapped_ftype = static_cast<int>(hydroxl::GGMLType::IQ4_XS); break;
                 default: break;
             }
             if (mapped_ftype >= 0) {
@@ -114,6 +120,14 @@ ModelMemoryProfile CollaborativeResourceManager::estimateModelMemory(
                         }
                     }
                 }
+            }
+            if (prof.arch == "qwen3moe" || prof.file_size_bytes >= (128ULL << 20)) {
+                uint32_t hd = loader.kvUInt32(prof.arch + ".attention.key_length",
+                                              prof.n_heads > 0 ? prof.n_embd / prof.n_heads : 64);
+                size_t kv_b = static_cast<size_t>(2ULL) * prof.n_layers * prof.n_kv_heads * hd * prof.n_ctx * 2ULL;
+                prof.hydroxl_estimated_bytes = static_cast<size_t>(prof.file_size_bytes * 1.05) + kv_b + (64ULL << 20);
+                prof.llamacpp_estimated_bytes = static_cast<size_t>(prof.file_size_bytes * 1.05) + kv_b + (128ULL << 20);
+                return prof;
             }
             bool tied_embeddings = (loader.findTensor("token_embd.weight") != nullptr &&
                                     loader.findTensor("output.weight") == nullptr);

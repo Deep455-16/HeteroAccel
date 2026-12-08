@@ -2,6 +2,7 @@
 // Phase 17 / Phase 27: FLOAT32 transformer operator implementations.
 
 #include "hydroxl/HydroXLOps.h"
+#include "hydroxl/HydroXLDequant.h"
 
 #include <algorithm>
 #include <atomic>
@@ -189,6 +190,53 @@ bool matvec(const float* A, const float* x, float* out,
         }
     }
     matvec_rows(A, x, out, 0, m_rows, k_cols);
+    return true;
+}
+
+bool matvec_quant(GGMLType type, const uint8_t* raw_rows,
+                  const float* x, float* out,
+                  uint32_t m_rows, uint32_t k_cols,
+                  uint64_t row_bytes) noexcept {
+    if (!raw_rows || !x || !out || m_rows == 0 || k_cols == 0) return false;
+    const uint32_t bs = ggml_type_block_size(type);
+    const uint32_t bb = ggml_type_block_bytes(type);
+    if (bs == 0 || bb == 0 || (k_cols % bs) != 0) return false;
+    const uint64_t stride = (row_bytes > 0)
+                                ? row_bytes
+                                : (static_cast<uint64_t>(k_cols) / bs) * bb;
+
+    auto run_rows = [&](uint32_t b, uint32_t e) {
+        for (uint32_t m = b; m < e; ++m) {
+            out[m] = dot_quant_row(type, raw_rows + static_cast<size_t>(m) * stride, x, k_cols);
+        }
+    };
+
+    constexpr size_t kParallelThresholdElems = 1u << 16;
+    const size_t elems = static_cast<size_t>(m_rows) * k_cols;
+    if (elems >= kParallelThresholdElems) {
+        auto& pool = ParallelPool::instance();
+        if (pool.workers() > 0) {
+            uint32_t chunk = (std::max)(1u, m_rows / ((pool.workers() + 1) * 4));
+            bool ran = false;
+            try {
+                ran = pool.parallel_for(m_rows, chunk, run_rows);
+            } catch (...) {
+                ran = false;
+            }
+            if (ran) return true;
+        }
+    }
+    run_rows(0, m_rows);
+    return true;
+}
+
+bool per_head_rms_norm(float* x, const float* weight,
+                       uint32_t n_heads, uint32_t head_dim, float eps) noexcept {
+    if (!x || !weight || n_heads == 0 || head_dim == 0) return false;
+    for (uint32_t h = 0; h < n_heads; ++h) {
+        float* slice = x + static_cast<size_t>(h) * head_dim;
+        if (!rms_norm(slice, weight, slice, head_dim, eps)) return false;
+    }
     return true;
 }
 

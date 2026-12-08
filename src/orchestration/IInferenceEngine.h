@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "hydroxl/MetalExecutionTelemetry.h"
+
 #include <atomic>
 #include <vector>
 #include <string>
@@ -29,6 +31,9 @@ struct InferenceRequest {
     std::vector<std::string> stop_sequences;   ///< Generation stops before these
     bool parse_special = false;                ///< Treat <|...|> control markers in prompt as tokens
     float repeat_penalty = 1.0f;               ///< 1.0 = disabled (preserves pure greedy equivalence)
+
+    // Phase 38 telemetry & tracing controls
+    bool collect_op_trace = false;             ///< Record per-op hardware GPU timestamps (diagnostic mode)
 };
 
 struct InferenceResult {
@@ -49,6 +54,9 @@ struct InferenceResult {
     /// Why generation ended: "eos", "max_tokens", "stop_sequence",
     /// "time_budget", "cancelled" or "context_limit" (empty if unknown).
     std::string finish_reason;
+
+    // Phase 38 trustworthy execution & memory audit report
+    hydroxl::ExecutionTransparencyReport transparency;
 };
 
 
@@ -66,6 +74,7 @@ public:
         return false;
     }
     virtual bool supports_streaming() const { return false; }
+    virtual void set_context_size(int /*n_ctx*/) {}
     virtual void shutdown() = 0;
     virtual std::string backend_id() const = 0;
     virtual bool is_ready() const = 0;

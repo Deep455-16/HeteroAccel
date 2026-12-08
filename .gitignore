@@ -1,7 +1,10 @@
 # Build output
 build/
+build-metal-on/
+build-metal-off/
 out/
 cmake-build-*/
+models/
 
 # MSVC / Visual Studio
 *.vcxproj.user

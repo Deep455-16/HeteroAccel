@@ -191,6 +191,7 @@ endif()
 add_library(agr_core STATIC
     src/hardware/CPUDetector.cpp
     src/hardware/MemoryDetector.cpp
+    src/hardware/MemoryTelemetry.cpp
     src/hardware/GPUDetector.cpp
     src/hardware/VulkanDetector.cpp
     src/hardware/CUDADetector.cpp

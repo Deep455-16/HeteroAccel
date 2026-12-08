@@ -49,7 +49,7 @@ public:
     int gpu_layers() const;
 
     /// Context window used by initialize(); set before initialize(). Default 2048.
-    void set_context_size(int n_ctx) { n_ctx_ = n_ctx; }
+    void set_context_size(int n_ctx) override { n_ctx_ = n_ctx; }
     /// Optional multi-GPU layer split weights; set before initialize().
     void set_tensor_split(std::vector<float> split) { tensor_split_ = std::move(split); }
     int device_index() const { return device_index_; }

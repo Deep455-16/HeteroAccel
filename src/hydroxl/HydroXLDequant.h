@@ -94,6 +94,27 @@ bool dequant_q6_k(const void* raw_data, float* dst, uint64_t n_elements) noexcep
 void dequant_q8_k_block(const uint8_t* raw, float* dst) noexcept;
 bool dequant_q8_k(const void* raw_data, float* dst, uint64_t n_elements) noexcept;
 
+// IQ4_NL dequantization (GGML_TYPE_IQ4_NL = 20)
+// 32 elements per block, 18 bytes per block
+// Block: [d_fp16 (2)][qs nibbles (16)]
+void dequant_iq4_nl_block(const uint8_t* raw, float* dst) noexcept;
+bool dequant_iq4_nl(const void* raw_data, float* dst, uint64_t n_elements) noexcept;
+
+// IQ4_XS dequantization (GGML_TYPE_IQ4_XS = 23)
+// 256 elements per block, 136 bytes per block
+// Block: [d_fp16 (2)][scales_h uint16 (2)][scales_l (4)][qs nibbles (128)]
+void dequant_iq4_xs_block(const uint8_t* raw, float* dst) noexcept;
+bool dequant_iq4_xs(const void* raw_data, float* dst, uint64_t n_elements) noexcept;
+
+/// Direct quantized row dequantization helper (single row of n_cols elements).
+bool dequant_row(GGMLType type, const void* raw_row,
+                 float* dst, uint32_t n_cols) noexcept;
+
+/// Direct quantized row dot product: dot(dequant(raw_row[0..n_cols)), x[0..n_cols)).
+/// Computes directly against quantized blocks without allocating a float buffer.
+float dot_quant_row(GGMLType type, const void* raw_row,
+                    const float* x, uint32_t n_cols) noexcept;
+
 /// Unified dispatcher for any supported GGMLType.
 /// Validates block-size divisibility and non-null pointers.
 bool dequantize_tensor(GGMLType type, const void* raw_data,

@@ -37,7 +37,7 @@ const char* familyToString(TemplateFamily f) noexcept {
 
 TemplateFamily familyForArchitecture(const std::string& architecture) {
     const std::string a = lowerCopy(architecture);
-    if (a == "qwen2" || a == "qwen2_vl" || a == "qwen3") return TemplateFamily::CHATML;
+    if (a == "qwen2" || a == "qwen2_vl" || a == "qwen3" || a == "qwen3moe") return TemplateFamily::CHATML;
     return TemplateFamily::PLAIN;
 }
 

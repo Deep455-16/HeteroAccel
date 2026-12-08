@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "hydroxl/HydroXLTypes.h"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -32,6 +34,17 @@ bool rms_norm(const float* x, const float* weight, float* out,
 /// A is row-major [m_rows × k_cols], x is [k_cols], out is [m_rows].
 bool matvec(const float* A, const float* x, float* out,
             uint32_t m_rows, uint32_t k_cols) noexcept;
+
+/// Quantized row-major matrix-vector product using mmap/raw GGML blocks directly.
+bool matvec_quant(GGMLType type, const uint8_t* raw_rows,
+                  const float* x, float* out,
+                  uint32_t m_rows, uint32_t k_cols,
+                  uint64_t row_bytes = 0) noexcept;
+
+/// Per-head RMSNorm (Qwen3 / Qwen3-MoE): applies RMSNorm of size head_dim
+/// to each of n_heads contiguous slices in x using shared weight[0..head_dim).
+bool per_head_rms_norm(float* x, const float* weight,
+                       uint32_t n_heads, uint32_t head_dim, float eps) noexcept;
 
 /// Embedding lookup: dst[0..n_embd-1] = table[token_id * n_embd .. (token_id+1)*n_embd - 1]
 bool embed_lookup(const float* table, uint32_t token_id,

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "orchestration/IInferenceEngine.h"
+#include "hardware/MemoryTelemetry.h"
 #include "hydroxl/HydroXLModel.h"
 #include "hydroxl/HydroXLTokenizer.h"
 #include "hydroxl/HydroXLKVCache.h"
@@ -26,6 +27,7 @@ public:
     ~HydroXLCpuEngineAdapter() override;
 
     bool initialize(const std::string& model_path, std::string& error) override;
+    void set_context_size(int n_ctx) override { n_ctx_ = n_ctx; }
     InferenceResult run(const InferenceRequest& req) override;
     bool run_stream(const InferenceRequest& req,
                     StreamCallback cb,
@@ -43,6 +45,7 @@ private:
 
     mutable std::mutex mu_;
     bool is_ready_ = false;
+    int n_ctx_ = 2048;
     std::string model_path_;
 };
 
@@ -52,6 +55,7 @@ public:
     ~HydroXLVulkanEngineAdapter() override;
 
     bool initialize(const std::string& model_path, std::string& error) override;
+    void set_context_size(int n_ctx) override { n_ctx_ = n_ctx; }
     InferenceResult run(const InferenceRequest& req) override;
     bool run_stream(const InferenceRequest& req,
                     StreamCallback cb,
@@ -71,6 +75,7 @@ private:
 
     mutable std::mutex mu_;
     bool is_ready_ = false;
+    int n_ctx_ = 2048;
     std::string model_path_;
 
     std::vector<float> hidden_;
@@ -124,6 +129,7 @@ public:
     ~HydroXLMetalEngineAdapter() override;
 
     bool initialize(const std::string& model_path, std::string& error) override;
+    void set_context_size(int n_ctx) override { n_ctx_ = n_ctx; }
     InferenceResult run(const InferenceRequest& req) override;
     bool run_stream(const InferenceRequest& req,
                     StreamCallback cb,
@@ -136,19 +142,30 @@ public:
     std::string device_name() const { return metal_ops_.deviceName(); }
     int device_index() const { return device_index_; }
     size_t gpu_memory_used_bytes() const { return metal_ops_.memoryUsedBytes(); }
+    const agr::ModelExecutionFeasibility& feasibility() const { return feasibility_; }
 
 private:
     bool forward_token(uint32_t token_id, uint32_t pos, std::vector<float>& logits,
-                       std::string& err, bool compute_logits = true);
+                       std::string& err, bool compute_logits = true,
+                       uint32_t* greedy_token_out = nullptr,
+                       hydroxl::ExecutionTransparencyReport* trace_out = nullptr);
+    bool forward_batch(const uint32_t* token_ids, uint32_t n_tokens, uint32_t start_pos,
+                       std::vector<float>& logits, std::string& err,
+                       bool compute_logits = true, uint32_t* greedy_token_out = nullptr);
 
     int                                          device_index_ = 0;
     std::unique_ptr<hydroxl::HydroXLModel>       model_;
     std::unique_ptr<hydroxl::HydroXLTokenizer>   tokenizer_;
     std::unique_ptr<hydroxl::HydroXLKVCache>     kv_cache_;
     hydroxl::MetalTensorOps                      metal_ops_;
+    agr::ModelExecutionFeasibility               feasibility_;
+    agr::SystemMemorySnapshot                    init_mem_snap_;
 
     mutable std::mutex mu_;
     bool is_ready_ = false;
+    int n_ctx_ = 2048;
+    bool use_quant_gpu_ = false;
+    bool unbatched_ = false;
     std::string model_path_;
 
     HydroXLScratch scratch_;

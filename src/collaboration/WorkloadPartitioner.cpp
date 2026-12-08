@@ -35,7 +35,7 @@ bool hydroxlSupportsArch(const std::string& arch_raw) {
     if (arch_raw.empty()) return true;
     std::string a = toLower(arch_raw);
     static const char* kSupported[] = {
-        "llama", "qwen2", "qwen2_vl", "mistral", "mistral3",
+        "llama", "qwen2", "qwen2_vl", "qwen3", "qwen3moe", "mistral", "mistral3",
         "phi", "phi2", "phi3", "gemma", "gemma2"
     };
     for (const char* s : kSupported) {
@@ -47,6 +47,14 @@ bool hydroxlSupportsArch(const std::string& arch_raw) {
 bool hydroxlSupportsVulkanQuant(int quant_type) {
     // HydroXL Vulkan shaders natively execute F32 (0), F16 (1), Q5_1 (7), Q8_0 (8)
     return quant_type == 0 || quant_type == 1 || quant_type == 7 || quant_type == 8;
+}
+
+bool hydroxlSupportsMetalQuant(int quant_type) {
+    // HydroXL Metal kernels support all 15 GGML types including Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS
+    return quant_type == 0 || quant_type == 1 || quant_type == 2 || quant_type == 3 ||
+           quant_type == 6 || quant_type == 7 || quant_type == 8 ||
+           (quant_type >= 10 && quant_type <= 15) ||
+           quant_type == 20 || quant_type == 23;
 }
 
 generation::TaskProfile resolveProfile(QueryCategory category, const CollaborativeRequest& req) {
@@ -221,7 +229,7 @@ HardwareBackend WorkloadPartitioner::selectHardwareBackendForEngine(
         if (!force_cpu && !prefer_cuda && !prefer_vulkan &&
             orchestration::HardwareDetector::metal_inference_compiled() &&
             hw.has_metal() &&
-            hydroxlSupportsVulkanQuant(model_profile.quant_type) &&
+            hydroxlSupportsMetalQuant(model_profile.quant_type) &&
             !gpu_already_claimed_in_wave) {
             const auto* mgpu = hw.best_metal_gpu();
             size_t vram = mgpu ? mgpu->vram_bytes : 0;

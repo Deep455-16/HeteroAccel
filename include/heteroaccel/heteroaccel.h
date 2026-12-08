@@ -173,6 +173,137 @@ HA_API HaError             ha_collaborate_stream(HaSession session,
                                                  void* user_data,
                                                  HaCollaborateResult* result_out);
 
+// ---------------------------------------------------------------------------
+// Phase 38: Hardware Capabilities, Unified Memory Telemetry, Validation &
+// Transparent Execution APIs (additive; full backwards compatibility preserved)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    char     id[64];
+    char     name[128];
+    char     architecture[64];
+    int      available;
+    int      is_gpu;
+    int      unified_memory;
+    int      supports_fp16;
+    int      supports_int4;
+    int      supports_quantized_mmap;
+    int      supports_op_trace;
+    uint64_t total_memory_bytes;
+    uint64_t recommended_max_working_set_bytes;
+    int      compute_units;
+} HaBackendCapabilities;
+
+typedef struct {
+    uint64_t total_physical_bytes;
+    uint64_t available_reclaimable_bytes;
+    uint64_t free_bytes;
+    uint64_t swap_total_bytes;
+    uint64_t swap_used_bytes;
+    uint64_t process_rss_bytes;
+    uint64_t process_peak_rss_bytes;
+    uint64_t process_phys_footprint_bytes;
+    int      pressure_level; // 0 = NORMAL, 1 = WARNING, 2 = CRITICAL
+} HaSystemMemoryInfo;
+
+typedef struct {
+    int      valid;
+    int      hydroxl_supported;
+    int      llamacpp_supported;
+    char     architecture[64];
+    char     quantization[32];
+    char     chat_family[32];
+    uint64_t file_size_bytes;
+    uint64_t estimated_hydroxl_bytes;
+    uint64_t estimated_llamacpp_bytes;
+    char     error_summary[256];
+} HaValidationInfo;
+
+typedef struct {
+    uint64_t file_size_bytes;
+    uint64_t quantized_mmap_virtual_bytes;
+    uint64_t kv_cache_bytes;
+    uint64_t scratch_bytes;
+    uint64_t active_weights_per_token_bytes;
+    uint64_t minimum_execution_bytes;
+    uint64_t full_residency_working_set_bytes;
+    uint64_t host_available_bytes;
+    uint64_t gpu_recommended_working_set_bytes;
+    int      loadable;
+    int      execution_feasible;
+    int      full_residency_feasible;
+    int      performance_feasible;
+    uint32_t recommended_prefill_batch;
+    int      pressure_level;
+    char     summary[256];
+} HaMemoryAssessment;
+
+typedef struct {
+    uint32_t    n_ctx;              // 0 = auto (default 2048, capped to model n_ctx_max)
+    const char* backend_override;   // NULL or "" = auto, or "hydroxl_metal", "metal", "hydroxl_cpu"
+    int         allow_cpu_fallback; // 1 = allow fallback, 0 = fail if accelerator unavailable
+} HaSessionOptions;
+
+typedef struct {
+    const char* prompt;
+    int         max_tokens;
+    float       temperature;
+    float       top_p;
+    int         top_k;
+    float       repeat_penalty;
+    uint32_t    seed;
+    int         use_chat_template;  // 1 = format prompt using model chat template
+    int         no_think;           // 1 = insert empty <think></think> block for Qwen3
+    const char* system_prompt;      // Optional system message when use_chat_template=1
+    int         collect_op_trace;   // 1 = record per-op execution telemetry
+} HaInferParamsEx;
+
+typedef struct {
+    char     pipeline_mode[64];
+    char     actual_backend[64];
+    int      prefill_batched;
+    uint32_t prefill_batch_size_used;
+    int      zero_copy_mmap;
+    int      residency_set_pinned;
+    uint64_t command_buffers_submitted;
+    uint64_t gpu_kernel_dispatches;
+    uint64_t gpu_op_calls;
+    uint64_t cpu_op_calls;
+    uint64_t fallback_count;
+    double   gpu_hardware_ms;
+    double   prefill_gpu_hardware_ms;
+    double   decode_gpu_hardware_ms;
+    double   host_sync_overhead_ms;
+    double   cpu_tokenize_ms;
+    double   cpu_sampling_detok_ms;
+    uint64_t mapped_model_virtual_bytes;
+    uint64_t mapped_model_resident_bytes;
+    uint64_t kv_cache_allocated_bytes;
+    uint64_t scratch_allocated_bytes;
+    uint64_t metal_driver_allocated_bytes;
+    uint64_t process_rss_bytes;
+    uint64_t process_phys_footprint_bytes;
+    uint64_t swap_delta_bytes;
+    int      pressure_after;
+} HaExecutionTelemetry;
+
+HA_API HaError ha_backend_get_capabilities(HaRuntime rt, int index, HaBackendCapabilities* out);
+HA_API HaError ha_system_memory_query(HaSystemMemoryInfo* out);
+HA_API HaError ha_model_validate_path(const char* path, int use_hydroxl, HaValidationInfo* out);
+HA_API HaError ha_model_assess_memory(HaRuntime rt, const char* path, uint32_t n_ctx, HaMemoryAssessment* out);
+
+HA_API HaSession ha_session_create_ex(HaModel model, const HaSessionOptions* opts, HaError* err_out);
+HA_API HaError   ha_infer_stream_ex(HaSession session,
+                                    const HaInferParamsEx* params,
+                                    HaTokenCallback cb,
+                                    void* user_data,
+                                    HaResult* result_out);
+HA_API HaResult  ha_infer_ex(HaSession session, const HaInferParamsEx* params);
+HA_API HaError   ha_session_last_telemetry(HaSession session,
+                                           HaExecutionTelemetry* out,
+                                           char* json_buf,
+                                           size_t json_buf_size);
+
 #ifdef __cplusplus
 }
 #endif

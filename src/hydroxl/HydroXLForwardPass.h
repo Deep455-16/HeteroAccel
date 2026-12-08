@@ -68,8 +68,10 @@ private:
     std::vector<float> proj_out_;   ///< [n_embd]
     std::vector<float> gate_buf_;   ///< [n_ff]
     std::vector<float> up_buf_;     ///< [n_ff]
-    std::vector<float> ffn_buf_;    ///< [n_ff]
+    std::vector<float> ffn_buf_;    ///< [n_ff or n_ff_exp]
     std::vector<float> ffn_out_;    ///< [n_embd]
+    std::vector<float> exp_out_;    ///< [n_embd] scratch for single MoE expert down projection
+    std::vector<float> router_logits_; ///< [n_experts] MoE router logits
     std::vector<float> attn_scores_;///< [max_seq_len] scratch for causal attention
 };
 

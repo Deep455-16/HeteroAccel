@@ -128,9 +128,9 @@ fixture::TinyArchSpec makeArchSpec(const std::string& arch, uint32_t weight_type
 void testRegistryConsistency() {
     std::cout << "  [1/8] Testing CapabilityRegistry <-> HydroXLTypes & OrchestratorInit consistency...\n";
     const auto& reg = CapabilityRegistry::instance();
-    AGR_CHECK(reg.archs().size() == 6);
-    AGR_CHECK(reg.quants().size() == 14);
-    AGR_CHECK(reg.pairs().size() == 6 * 14);
+    AGR_CHECK(reg.archs().size() == 8);
+    AGR_CHECK(reg.quants().size() == 16);
+    AGR_CHECK(reg.pairs().size() == 8 * 16);
 
     // Every alias in registry must be supported by parse_model_arch
     std::set<std::string> reg_aliases;
@@ -575,6 +575,8 @@ void testTokenizerAndChatTemplates() {
 
     AGR_CHECK(familyForArchitecture("qwen2") == TemplateFamily::CHATML);
     AGR_CHECK(familyForArchitecture("qwen2_vl") == TemplateFamily::CHATML);
+    AGR_CHECK(familyForArchitecture("qwen3") == TemplateFamily::CHATML);
+    AGR_CHECK(familyForArchitecture("qwen3moe") == TemplateFamily::CHATML);
     AGR_CHECK(familyForArchitecture("llama") == TemplateFamily::PLAIN);
     AGR_CHECK(familyForArchitecture("mistral") == TemplateFamily::PLAIN);
     AGR_CHECK(familyForArchitecture("mistral3") == TemplateFamily::PLAIN);
@@ -641,12 +643,15 @@ void testEvidenceLevelDiscipline() {
         } else if (smoke_quants.count(p.ggml_id)) {
             AGR_CHECK(p.level == SupportLevel::GENERATES_CORRECTLY);
             if (p.ggml_id == 0) {
-                // F32 pairs must cite test_p27_architectures (reference logit comparison)
-                AGR_CHECK(std::find(p.evidence.begin(), p.evidence.end(), "test_p27_architectures") != p.evidence.end());
+                const bool has_p27 = std::find(p.evidence.begin(), p.evidence.end(), "test_p27_architectures") != p.evidence.end();
+                const bool has_p37 = std::find(p.evidence.begin(), p.evidence.end(), "test_p37_qwen3_moe_and_scalability") != p.evidence.end();
+                AGR_CHECK(has_p27 || has_p37);
             }
         } else if (p.arch == "qwen2" && p.ggml_id == 12) {
             AGR_CHECK(p.level == SupportLevel::PERFORMANCE_VALIDATED);
         } else if (p.arch == "qwen2" && p.ggml_id == 14) {
+            AGR_CHECK(p.level == SupportLevel::GENERATES_CORRECTLY);
+        } else if (p.arch == "qwen3moe" && p.ggml_id == 23) {
             AGR_CHECK(p.level == SupportLevel::GENERATES_CORRECTLY);
         } else {
             // Every other pair is decoder-verified only and must NOT claim GENERATES_CORRECTLY

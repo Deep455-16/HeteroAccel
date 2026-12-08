@@ -5,6 +5,7 @@
 #include "orchestration/HydroXLEngineAdapter.h"
 #include "orchestration/LlamaCppEngineAdapter.h"
 #include "orchestration/MemoryEstimator.h"
+#include "hardware/MemoryDetector.h"
 #include "colibri/ColibriEngine.h"
 
 #include <algorithm>
@@ -307,13 +308,29 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
         const DeviceInfo* dev = targetDeviceFor(b);
 
         // Per-backend memory estimate: quantized backends keep disk weights quantized + KV cache,
-        // whereas F32 engines (HydroXL) dequantize weights into float32.
+        // whereas F32 engines (small HydroXL dense) dequantize weights into float32.
         size_t backend_mem_needed = f32_memory_needed;
         if (b.uses_quantized_weights && req.model_size_bytes > 0) {
-            backend_mem_needed = static_cast<size_t>(req.model_size_bytes * 1.2) + kv_only_bytes + (64ULL * 1024 * 1024);
+            const bool is_zero_copy_unified = b.supports_unified_memory || (dev && dev->is_unified_memory);
+            const double weight_mult = is_zero_copy_unified ? 1.00 : 1.20;
+            const size_t kv_effective = is_zero_copy_unified ? (kv_only_bytes / 2) : kv_only_bytes;
+            backend_mem_needed = static_cast<size_t>(req.model_size_bytes * weight_mult) + kv_effective + (64ULL * 1024 * 1024);
         }
 
-        bool high_memory_pressure = (avail_ram > 0 && backend_mem_needed > static_cast<size_t>(avail_ram * 0.90));
+        size_t mem_ceiling = avail_ram;
+        if (b.supports_unified_memory || (dev && dev->is_unified_memory)) {
+            if (!hw.is_mocked()) {
+                const size_t total_ram = static_cast<size_t>(MemoryDetector::detect().total_physical_mb) * 1024ULL * 1024ULL;
+                if (total_ram > 0) {
+                    mem_ceiling = (std::max)(avail_ram, static_cast<size_t>(total_ram * 0.90));
+                }
+            } else if (dev && dev->vram_bytes > avail_ram) {
+                // Unified memory pool can reclaim file-backed pages up to 90% of pool
+                mem_ceiling = (std::max)(avail_ram, static_cast<size_t>(dev->vram_bytes * 0.90));
+            }
+        }
+
+        bool high_memory_pressure = (mem_ceiling > 0 && backend_mem_needed > static_cast<size_t>(mem_ceiling * 0.92));
         if (high_memory_pressure && is_gpu) {
             std::string msg = b.backend_id + ": memory footprint exceeds 90% available RAM; CPU prioritized";
             res.rejected_backends.push_back(msg);
@@ -527,13 +544,16 @@ std::shared_ptr<IInferenceEngine> EngineOrchestrator::create_engine(
         for (const char* cpu_id : {"hydroxl_cpu", "llamacpp_cpu"}) {
             auto fallback = create_named(cpu_id);
             std::string& err_ref = (std::string(cpu_id) == "hydroxl_cpu") ? hydroxl_err : lc_err;
-            if (fallback && fallback->initialize(req.model_path, err_ref)) {
-                error_out.clear();
-                report.fell_back = true;
-                report.failure_reason = primary_failure;
-                report.actual_backend = fallback->backend_id();
-                last_report_ = report;
-                return fallback;
+            if (fallback) {
+                if (req.context_size_override > 0) fallback->set_context_size(req.context_size_override);
+                if (fallback->initialize(req.model_path, err_ref)) {
+                    error_out.clear();
+                    report.fell_back = true;
+                    report.failure_reason = primary_failure;
+                    report.actual_backend = fallback->backend_id();
+                    last_report_ = report;
+                    return fallback;
+                }
             }
         }
         std::string combined_err = hydroxl_err;
@@ -563,6 +583,9 @@ std::shared_ptr<IInferenceEngine> EngineOrchestrator::create_engine(
         return nullptr;
     }
 
+    if (req.context_size_override > 0) {
+        engine->set_context_size(req.context_size_override);
+    }
     std::string init_err;
     if (engine->initialize(req.model_path, init_err)) {
         error_out.clear();

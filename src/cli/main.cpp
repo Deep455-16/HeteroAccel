@@ -1,4 +1,5 @@
 #include "hardware/HardwareDetector.h"
+#include "hardware/MemoryDetector.h"
 #include "json/HardwareJson.h"
 #include "gpu/VulkanBackend.h"
 #include "gpu/MetalBackend.h"
@@ -44,6 +45,13 @@
 #include <iostream>
 #include <string>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/resource.h>
+#elif !defined(_WIN32)
+#include <sys/resource.h>
+#endif
 
 using namespace agr;
 
@@ -226,6 +234,35 @@ bool parseIntArg(const std::vector<std::string>& args, size_t& i,
         catch (...) { return false; }
     }
     return false;
+}
+bool parseFloatArg(const std::vector<std::string>& args, size_t& i,
+                   const std::string& flag, float& out) {
+    if (args[i] == flag && i + 1 < args.size()) {
+        try { out = std::stof(args[++i]); return true; }
+        catch (...) { return false; }
+    }
+    return false;
+}
+
+uint64_t queryProcessFootprintBytes() {
+#if defined(__APPLE__)
+    task_vm_info_data_t vm_info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO,
+                  reinterpret_cast<task_info_t>(&vm_info), &count) == KERN_SUCCESS) {
+        return static_cast<uint64_t>(vm_info.phys_footprint);
+    }
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        return static_cast<uint64_t>(ru.ru_maxrss);
+    }
+#elif !defined(_WIN32)
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        return static_cast<uint64_t>(ru.ru_maxrss) * 1024ULL;
+    }
+#endif
+    return 0;
 }
 
 // =============================================================================
@@ -1473,6 +1510,18 @@ int runModelCommand(const std::vector<std::string>& args) {
     auto& hw = orchestration::HardwareDetector::instance();
     hw.detect();
     opt.available_ram_bytes = static_cast<uint64_t>(hw.available_system_ram());
+    {
+        const auto mem_info = MemoryDetector::detect();
+        const uint64_t total_bytes = mem_info.total_physical_mb * 1024ULL * 1024ULL;
+        if (const auto* mdev = hw.best_metal_gpu(); mdev && mdev->is_unified_memory && mdev->vram_bytes > 0) {
+            opt.available_ram_bytes = std::max<uint64_t>(
+                opt.available_ram_bytes,
+                std::max<uint64_t>(mdev->vram_bytes, (total_bytes * 80ULL) / 100ULL));
+        }
+#if defined(__APPLE__)
+        opt.available_ram_bytes = std::max<uint64_t>(opt.available_ram_bytes, (total_bytes * 80ULL) / 100ULL);
+#endif
+    }
 
     const compat::ValidationReport report = compat::validateModelFile(path, opt);
     std::cout << (json ? report.toJson() : report.toText());
@@ -1654,15 +1703,26 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
     std::string prompt = "Tell me about adaptive GPU computing.";
     std::string forced_backend;
     std::string profile_name = "auto";
+    std::string system_prompt;
     std::vector<std::string> stop_sequences;
     int max_tokens = 0;
     int time_budget_ms = 0;
+    int n_ctx = 0;
+    float temperature = 0.8f;
+    float top_p = 0.95f;
+    bool use_chat = false;
+    bool no_think = false;
+    bool greedy = false;
+    bool trace_ops = false;
+    bool dump_telemetry_json = false;
+    std::string telemetry_json_path;
 
     for (size_t i = 0; i < args.size(); ++i) {
         if (parseStringArg(args, i, "--model",   model_path))     continue;
         if (parseStringArg(args, i, "--prompt",  prompt))         continue;
         if (parseStringArg(args, i, "--backend", forced_backend)) continue;
         if (parseStringArg(args, i, "--profile", profile_name))   continue;
+        if (parseStringArg(args, i, "--system",  system_prompt))  continue;
         {
             std::string stop;
             if (parseStringArg(args, i, "--stop", stop)) {
@@ -1672,7 +1732,23 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
         }
         if (parseIntArg(args, i, "--max-tokens", max_tokens))         continue;
         if (parseIntArg(args, i, "--time-budget-ms", time_budget_ms)) continue;
+        if (parseIntArg(args, i, "--n-ctx", n_ctx))                   continue;
+        if (parseFloatArg(args, i, "--temp", temperature))            continue;
+        if (parseFloatArg(args, i, "--temperature", temperature))     continue;
+        if (parseFloatArg(args, i, "--top-p", top_p))                 continue;
+        if (args[i] == "--chat")     { use_chat = true; continue; }
+        if (args[i] == "--no-think") { no_think = true; use_chat = true; continue; }
+        if (args[i] == "--greedy")   { greedy = true; temperature = 0.0f; continue; }
+        if (args[i] == "--trace-ops") { trace_ops = true; continue; }
+        if (args[i] == "--telemetry-json") {
+            dump_telemetry_json = true;
+            if (i + 1 < args.size() && args[i + 1].rfind("--", 0) != 0) {
+                telemetry_json_path = args[++i];
+            }
+            continue;
+        }
     }
+    if (greedy) temperature = 0.0f;
 
     agr::generation::TaskProfile profile = agr::generation::TaskProfile::AUTO;
     if (!agr::generation::profileFromString(profile_name, profile)) {
@@ -1694,7 +1770,8 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
     if (model_path.empty()) {
         std::cerr << "ERROR: No model path provided.\n"
                   << "  Usage: adaptive-gpu infer --model <path.gguf> [--prompt <text>]\n"
-                  << "                            [--backend cpu|vulkan|cuda] [--max-tokens <N>]\n";
+                  << "                            [--backend hydroxl_metal|metal|hydroxl_cpu|vulkan|cuda]\n"
+                  << "                            [--max-tokens <N>] [--n-ctx <N>] [--temp <f>] [--chat] [--no-think]\n";
         return 1;
     }
     if (forced_backend == "cpu") forced_backend = "hydroxl_cpu";
@@ -1713,11 +1790,13 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
     req.model_path      = model_path;
     req.model_arch      = "qwen2";
     req.quant_type      = 12;
-    req.n_ctx           = 512;
+    const int effective_ctx = (n_ctx > 0) ? n_ctx : 2048;
+    req.n_ctx           = static_cast<size_t>(effective_ctx);
+    req.context_size_override = effective_ctx;
     req.forced_backend  = forced_backend;
     req.allow_cpu_fallback = true;
 
-    auto mprof = agr::collaboration::CollaborativeResourceManager::estimateModelMemory(model_path, 512);
+    auto mprof = agr::collaboration::CollaborativeResourceManager::estimateModelMemory(model_path, static_cast<uint32_t>(req.n_ctx));
     if (mprof.file_size_bytes > 0) {
         req.model_size_bytes = mprof.file_size_bytes;
         if (!mprof.arch.empty()) req.model_arch = mprof.arch;
@@ -1735,8 +1814,26 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
 
     EngineOrchestrator::SelectionResult sel = orch.select_backend(req);
 
-    std::cout << "=== HeteroAccel Orchestrated Inference (Phase 25) ===\n";
+    std::string rendered_prompt = prompt;
+    std::vector<std::string> eff_stops = bres.budget.stop_sequences;
+    bool parse_special = false;
+    if (use_chat) {
+        std::ostringstream chat;
+        if (!system_prompt.empty()) {
+            chat << "<|im_start|>system\n" << system_prompt << "<|im_end|>\n";
+        }
+        chat << "<|im_start|>user\n" << prompt << "<|im_end|>\n<|im_start|>assistant\n";
+        if (no_think) {
+            chat << "<think>\n\n</think>\n\n";
+        }
+        rendered_prompt = chat.str();
+        parse_special = true;
+        eff_stops.push_back("<|im_end|>");
+    }
+
+    std::cout << "=== HeteroAccel Orchestrated Inference ===\n";
     std::cout << "Model:   " << model_path << "\n";
+    std::cout << "Arch:    " << req.model_arch << " (n_ctx=" << req.n_ctx << ", quant=" << req.quant_type << ")\n";
     std::cout << "Backend: " << sel.selected_backend << "\n";
     std::cout << "Reason:  " << sel.reason << "\n";
     if (!sel.rejected_backends.empty()) {
@@ -1748,7 +1845,10 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
 
     // Create and initialize the selected engine
     std::string engine_error;
+    auto t_load0 = std::chrono::steady_clock::now();
     auto engine = orch.create_engine(sel, req, engine_error);
+    double load_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_load0).count();
     auto create_rep = orch.last_creation_report();
     if (!engine) {
         std::cerr << "ERROR: Failed to create engine '" << sel.selected_backend << "': " << engine_error << "\n";
@@ -1762,13 +1862,15 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
     std::cout << "---------------------------------------------\n";
 
     orchestration::InferenceRequest ireq;
-    ireq.prompt = prompt;
+    ireq.prompt = rendered_prompt;
     ireq.max_new_tokens = bres.budget.max_output_tokens;
     ireq.time_budget_ms = bres.budget.time_budget_ms;
-    ireq.stop_sequences = bres.budget.stop_sequences;
-    ireq.temperature = 0.8f;
-    ireq.top_p = 0.95f;
+    ireq.stop_sequences = eff_stops;
+    ireq.parse_special = parse_special;
+    ireq.temperature = temperature;
+    ireq.top_p = top_p;
     ireq.stream = true;
+    ireq.collect_op_trace = trace_ops;
 
     auto t0 = std::chrono::steady_clock::now();
 
@@ -1799,15 +1901,85 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
                                 result.peak_memory_bytes);
     }
 
-    std::cout << "\nBackend:    " << sel.selected_backend
-              << (sel.is_fallback ? " (fallback)" : "") << "\n";
-    std::cout << "Tokens:     " << result.output_tokens << "\n";
-    std::cout << "Speed:      ";
+    const uint64_t footprint_bytes = queryProcessFootprintBytes();
+    std::cout << "\nBackend:      " << result.backend_used
+              << (sel.is_fallback ? " (fallback)" : "")
+              << " | gpu_used=" << (result.gpu_used ? "true" : "false") << "\n";
+    std::cout << "Load time:    ";
+    std::printf("%.2f ms\n", load_ms);
+    std::cout << "Prompt:       " << result.prompt_tokens << " tok (";
+    std::printf("%.2f ms, %.2f tok/s)\n", result.prompt_eval_ms, result.prompt_tokens_per_second);
+    std::cout << "TTFT:         ";
+    std::printf("%.2f ms\n", result.ttft_ms);
+    std::cout << "Tokens:       " << result.output_tokens << " tok (finish=" << result.finish_reason << ")\n";
+    std::cout << "Speed:        ";
     if (result.tokens_per_second > 0.0f)
-        std::printf("%.2f tok/s\n", result.tokens_per_second);
+        std::printf("%.2f tok/s (gen=%.2f ms)\n", result.tokens_per_second, result.generation_ms);
     else
         std::cout << "N/A\n";
-    std::cout << "Total time: " << (int)total_ms << " ms\n";
+    if (result.peak_memory_bytes > 0) {
+        std::printf("Engine mem:   %.2f MiB\n", result.peak_memory_bytes / (1024.0 * 1024.0));
+    }
+    if (footprint_bytes > 0) {
+        std::printf("Footprint:    %.2f MiB\n", footprint_bytes / (1024.0 * 1024.0));
+    }
+    const auto& tr = result.transparency;
+    if (!tr.pipeline_mode.empty()) {
+        const auto& mm = tr.metal_memory;
+        const auto& pm = tr.proc_mem_after;
+        const uint64_t swap_delta = (tr.sys_mem_after.swap_used_bytes > tr.sys_mem_before.swap_used_bytes)
+                                        ? (tr.sys_mem_after.swap_used_bytes - tr.sys_mem_before.swap_used_bytes)
+                                        : 0ULL;
+        std::printf("Pipeline:     %s (prefill_batched=%s, batch=%u, residency_pin=%s)\n",
+                    tr.pipeline_mode.c_str(),
+                    tr.prefill_batched ? "true" : "false",
+                    tr.prefill_batch_size_used,
+                    mm.residency_set_pinned ? "true" : "false");
+        std::printf("GPU HW time:  %.2f ms (prefill=%.2f ms, decode=%.2f ms) | Host sync=%.2f ms | CBs=%llu dispatches=%llu\n",
+                    tr.gpu_hardware_ms, tr.prefill_gpu_hardware_ms, tr.decode_gpu_hardware_ms,
+                    tr.host_encode_and_sync_overhead_ms,
+                    static_cast<unsigned long long>(tr.command_buffers_submitted),
+                    static_cast<unsigned long long>(tr.gpu_kernel_dispatches));
+        std::printf("Audit counts: gpu_ops=%llu cpu_ops=%llu fallbacks=%llu | CPU tok=%.2f ms sample_detok=%.2f ms\n",
+                    static_cast<unsigned long long>(tr.gpu_op_calls),
+                    static_cast<unsigned long long>(tr.cpu_op_calls),
+                    static_cast<unsigned long long>(tr.fallback_count),
+                    tr.cpu_tokenize_ms, tr.cpu_sampling_detok_ms);
+        std::printf("Unified mem:  mmap_virt=%.2f MiB mmap_resident=%.2f MiB driver_alloc=%.2f MiB kv=%.2f MiB scratch=%.2f MiB\n",
+                    mm.mapped_model_virtual_bytes / (1024.0 * 1024.0),
+                    mm.mapped_model_resident_bytes / (1024.0 * 1024.0),
+                    mm.metal_driver_allocated_bytes / (1024.0 * 1024.0),
+                    mm.kv_cache_allocated_bytes / (1024.0 * 1024.0),
+                    mm.scratch_allocated_bytes / (1024.0 * 1024.0));
+        std::printf("Process/Sys:  rss=%.2f MiB peak_rss=%.2f MiB phys=%.2f MiB avail=%.2f GiB pressure=%s swap_delta=%.2f MiB\n",
+                    pm.resident_rss_bytes / (1024.0 * 1024.0),
+                    pm.peak_resident_rss_bytes / (1024.0 * 1024.0),
+                    pm.phys_footprint_bytes / (1024.0 * 1024.0),
+                    tr.sys_mem_after.available_reclaimable_bytes / (1024.0 * 1024.0 * 1024.0),
+                    agr::memoryPressureToString(tr.sys_mem_after.pressure),
+                    swap_delta / (1024.0 * 1024.0));
+        if (!tr.feasibility.summary.empty()) {
+            std::cout << "Feasibility:  " << tr.feasibility.summary << "\n";
+        }
+        if (trace_ops) {
+            std::cout << "\n" << tr.toTextReport();
+        }
+        if (dump_telemetry_json) {
+            const std::string j = tr.toJson();
+            if (!telemetry_json_path.empty()) {
+                std::ofstream jf(telemetry_json_path);
+                if (jf) {
+                    jf << j << "\n";
+                    std::cout << "Telemetry JSON written to: " << telemetry_json_path << "\n";
+                } else {
+                    std::cerr << "WARNING: Could not write telemetry JSON to " << telemetry_json_path << "\n";
+                }
+            } else {
+                std::cout << "\n=== Telemetry JSON ===\n" << j << "\n";
+            }
+        }
+    }
+    std::cout << "Total time:   " << (int)total_ms << " ms\n";
 
     return 0;
 }

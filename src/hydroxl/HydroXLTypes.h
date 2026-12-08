@@ -5,12 +5,13 @@
 //   - Llama / Llama 3   ("llama")
 //   - Mistral           ("mistral", "mistral3")
 //   - Qwen2 / Qwen2.5   ("qwen2", "qwen2_vl")
+//   - Qwen3 / Qwen3-MoE ("qwen3", "qwen3moe")
 //   - Phi-3             ("phi3", "phi2")
 //   - Gemma / Gemma 2   ("gemma", "gemma2")
 //
-// Supported quantization (13 GGML tensor types):
+// Supported quantization (15 GGML tensor types):
 //   F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
-//   Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K
+//   Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K, IQ4_NL, IQ4_XS
 //
 // Supported modality: TEXT_GENERATION
 
@@ -63,29 +64,33 @@ enum class GGMLType : uint32_t {
     Q2_K  = 10,
     Q3_K  = 11,   ///< Q3_K_{S,M,L} — same 110-byte block, type id 11
     Q4_K  = 12,   ///< Q4_K_{S,M}   — same 144-byte block, type id 12
-    Q5_K  = 13,
-    Q6_K  = 14,
-    Q8_K  = 15,
+    Q5_K   = 13,
+    Q6_K   = 14,
+    Q8_K   = 15,
+    IQ4_NL = 20,  ///< 4-bit non-linear lookup quant — 18-byte / 32-elem block
+    IQ4_XS = 23,  ///< 4.25 bpw non-linear K-quant — 136-byte / 256-elem block
     UNKNOWN = 0xFFFF,
 };
 
 inline const char* toString(GGMLType t) {
     switch (t) {
-        case GGMLType::F32:   return "F32";
-        case GGMLType::F16:   return "F16";
-        case GGMLType::Q4_0:  return "Q4_0";
-        case GGMLType::Q4_1:  return "Q4_1";
-        case GGMLType::Q5_0:  return "Q5_0";
-        case GGMLType::Q5_1:  return "Q5_1";
-        case GGMLType::Q8_0:  return "Q8_0";
-        case GGMLType::Q8_1:  return "Q8_1";
-        case GGMLType::Q2_K:  return "Q2_K";
-        case GGMLType::Q3_K:  return "Q3_K";
-        case GGMLType::Q4_K:  return "Q4_K";
-        case GGMLType::Q5_K:  return "Q5_K";
-        case GGMLType::Q6_K:  return "Q6_K";
-        case GGMLType::Q8_K:  return "Q8_K";
-        default:              return "Other";
+        case GGMLType::F32:    return "F32";
+        case GGMLType::F16:    return "F16";
+        case GGMLType::Q4_0:   return "Q4_0";
+        case GGMLType::Q4_1:   return "Q4_1";
+        case GGMLType::Q5_0:   return "Q5_0";
+        case GGMLType::Q5_1:   return "Q5_1";
+        case GGMLType::Q8_0:   return "Q8_0";
+        case GGMLType::Q8_1:   return "Q8_1";
+        case GGMLType::Q2_K:   return "Q2_K";
+        case GGMLType::Q3_K:   return "Q3_K";
+        case GGMLType::Q4_K:   return "Q4_K";
+        case GGMLType::Q5_K:   return "Q5_K";
+        case GGMLType::Q6_K:   return "Q6_K";
+        case GGMLType::Q8_K:   return "Q8_K";
+        case GGMLType::IQ4_NL: return "IQ4_NL";
+        case GGMLType::IQ4_XS: return "IQ4_XS";
+        default:               return "Other";
     }
 }
 
@@ -126,43 +131,53 @@ static constexpr int Q6K_RAW_BLOCK_BYTES = 210;
 static constexpr int Q8K_BLOCK_SIZE      = 256;
 static constexpr int Q8K_RAW_BLOCK_BYTES = 292;
 
+static constexpr int IQ4NL_BLOCK_SIZE      = 32;
+static constexpr int IQ4NL_RAW_BLOCK_BYTES = 18;
+
+static constexpr int IQ4XS_BLOCK_SIZE      = 256;
+static constexpr int IQ4XS_RAW_BLOCK_BYTES = 136;
+
 /// Elements per block for a GGML tensor type (1 for scalar F32/F16, 0 if unsupported).
 inline uint32_t ggml_type_block_size(GGMLType t) noexcept {
     switch (t) {
-        case GGMLType::F32:  return 1;
-        case GGMLType::F16:  return 1;
-        case GGMLType::Q4_0: return Q4_0_BLOCK_SIZE;
-        case GGMLType::Q4_1: return Q4_1_BLOCK_SIZE;
-        case GGMLType::Q5_0: return Q5_0_BLOCK_SIZE;
-        case GGMLType::Q5_1: return Q5_1_BLOCK_SIZE;
-        case GGMLType::Q8_0: return Q8_0_BLOCK_SIZE;
-        case GGMLType::Q2_K: return Q2K_BLOCK_SIZE;
-        case GGMLType::Q3_K: return Q3K_BLOCK_SIZE;
-        case GGMLType::Q4_K: return Q4K_BLOCK_SIZE;
-        case GGMLType::Q5_K: return Q5K_BLOCK_SIZE;
-        case GGMLType::Q6_K: return Q6K_BLOCK_SIZE;
-        case GGMLType::Q8_K: return Q8K_BLOCK_SIZE;
-        default:             return 0;
+        case GGMLType::F32:    return 1;
+        case GGMLType::F16:    return 1;
+        case GGMLType::Q4_0:   return Q4_0_BLOCK_SIZE;
+        case GGMLType::Q4_1:   return Q4_1_BLOCK_SIZE;
+        case GGMLType::Q5_0:   return Q5_0_BLOCK_SIZE;
+        case GGMLType::Q5_1:   return Q5_1_BLOCK_SIZE;
+        case GGMLType::Q8_0:   return Q8_0_BLOCK_SIZE;
+        case GGMLType::Q2_K:   return Q2K_BLOCK_SIZE;
+        case GGMLType::Q3_K:   return Q3K_BLOCK_SIZE;
+        case GGMLType::Q4_K:   return Q4K_BLOCK_SIZE;
+        case GGMLType::Q5_K:   return Q5K_BLOCK_SIZE;
+        case GGMLType::Q6_K:   return Q6K_BLOCK_SIZE;
+        case GGMLType::Q8_K:   return Q8K_BLOCK_SIZE;
+        case GGMLType::IQ4_NL: return IQ4NL_BLOCK_SIZE;
+        case GGMLType::IQ4_XS: return IQ4XS_BLOCK_SIZE;
+        default:               return 0;
     }
 }
 
 /// Raw bytes per block for a GGML tensor type (0 if unsupported).
 inline uint32_t ggml_type_block_bytes(GGMLType t) noexcept {
     switch (t) {
-        case GGMLType::F32:  return 4;
-        case GGMLType::F16:  return 2;
-        case GGMLType::Q4_0: return Q4_0_BLOCK_BYTES;
-        case GGMLType::Q4_1: return Q4_1_BLOCK_BYTES;
-        case GGMLType::Q5_0: return Q5_0_BLOCK_BYTES;
-        case GGMLType::Q5_1: return Q5_1_BLOCK_BYTES;
-        case GGMLType::Q8_0: return Q8_0_BLOCK_BYTES;
-        case GGMLType::Q2_K: return Q2K_RAW_BLOCK_BYTES;
-        case GGMLType::Q3_K: return Q3K_RAW_BLOCK_BYTES;
-        case GGMLType::Q4_K: return Q4K_RAW_BLOCK_BYTES;
-        case GGMLType::Q5_K: return Q5K_RAW_BLOCK_BYTES;
-        case GGMLType::Q6_K: return Q6K_RAW_BLOCK_BYTES;
-        case GGMLType::Q8_K: return Q8K_RAW_BLOCK_BYTES;
-        default:             return 0;
+        case GGMLType::F32:    return 4;
+        case GGMLType::F16:    return 2;
+        case GGMLType::Q4_0:   return Q4_0_BLOCK_BYTES;
+        case GGMLType::Q4_1:   return Q4_1_BLOCK_BYTES;
+        case GGMLType::Q5_0:   return Q5_0_BLOCK_BYTES;
+        case GGMLType::Q5_1:   return Q5_1_BLOCK_BYTES;
+        case GGMLType::Q8_0:   return Q8_0_BLOCK_BYTES;
+        case GGMLType::Q2_K:   return Q2K_RAW_BLOCK_BYTES;
+        case GGMLType::Q3_K:   return Q3K_RAW_BLOCK_BYTES;
+        case GGMLType::Q4_K:   return Q4K_RAW_BLOCK_BYTES;
+        case GGMLType::Q5_K:   return Q5K_RAW_BLOCK_BYTES;
+        case GGMLType::Q6_K:   return Q6K_RAW_BLOCK_BYTES;
+        case GGMLType::Q8_K:   return Q8K_RAW_BLOCK_BYTES;
+        case GGMLType::IQ4_NL: return IQ4NL_RAW_BLOCK_BYTES;
+        case GGMLType::IQ4_XS: return IQ4XS_RAW_BLOCK_BYTES;
+        default:               return 0;
     }
 }
 
@@ -175,13 +190,15 @@ inline bool is_quant_type_supported(GGMLType t) noexcept {
 // Architecture enums and traits (Phase 27)
 // ---------------------------------------------------------------------------
 enum class ModelArch : uint32_t {
-    UNKNOWN = 0,
-    LLAMA   = 1,
-    MISTRAL = 2,
-    QWEN2   = 3,
-    PHI3    = 4,
-    GEMMA   = 5,
-    GEMMA2  = 6,
+    UNKNOWN  = 0,
+    LLAMA    = 1,
+    MISTRAL  = 2,
+    QWEN2    = 3,
+    PHI3     = 4,
+    GEMMA    = 5,
+    GEMMA2   = 6,
+    QWEN3    = 7,
+    QWEN3MOE = 8,
 };
 
 enum class RoPEType : uint32_t {
@@ -198,6 +215,8 @@ inline ModelArch parse_model_arch(const std::string& arch) noexcept {
     if (arch == "llama")                           return ModelArch::LLAMA;
     if (arch == "mistral" || arch == "mistral3")   return ModelArch::MISTRAL;
     if (arch == "qwen2"   || arch == "qwen2_vl")   return ModelArch::QWEN2;
+    if (arch == "qwen3")                           return ModelArch::QWEN3;
+    if (arch == "qwen3moe")                        return ModelArch::QWEN3MOE;
     if (arch == "phi3"    || arch == "phi2")       return ModelArch::PHI3;
     if (arch == "gemma")                           return ModelArch::GEMMA;
     if (arch == "gemma2")                          return ModelArch::GEMMA2;
@@ -247,9 +266,20 @@ struct Qwen2HParams {
     float    final_logit_softcap    = 0.0f;///< Gemma 2 final logit softcapping (0 = disabled)
     uint32_t sliding_window         = 0;   ///< Sliding window attention size (0 = full causal)
 
+    // Phase 37: Qwen3 QK-norm & Qwen3-MoE routing fields
+    bool     has_qk_norm            = false;
+    bool     is_moe                 = false;
+    uint32_t n_experts              = 0;
+    uint32_t n_experts_used         = 0;
+    uint32_t n_ff_exp               = 0;
+    bool     norm_expert_weights    = true;
+    float    expert_weights_scale   = 1.0f;
+
     bool isValid() const {
+        bool ffn_ok = (n_ff > 0) || (is_moe && n_ff_exp > 0 && n_experts > 0 &&
+                                     n_experts_used > 0 && n_experts_used <= n_experts);
         return vocab_size > 0 && n_embd > 0 && n_heads > 0 &&
-               n_kv_heads > 0 && n_layers > 0 && n_ff > 0 &&
+               n_kv_heads > 0 && n_layers > 0 && ffn_ok &&
                n_heads % n_kv_heads == 0 &&
                (n_head_dim == 0 || n_head_dim % 2 == 0);
     }

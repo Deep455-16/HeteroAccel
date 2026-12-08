@@ -4,13 +4,35 @@
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLOps.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
+#include <utility>
 
 namespace agr {
 namespace hydroxl {
+
+namespace {
+
+inline bool matvec_auto(const std::vector<float>& f32,
+                        const QuantTensorView& view,
+                        uint32_t slice,
+                        const float* x,
+                        float* out,
+                        uint32_t m_rows,
+                        uint32_t k_cols) noexcept {
+    if (!f32.empty() && slice == 0) {
+        return matvec(f32.data(), x, out, m_rows, k_cols);
+    }
+    const uint8_t* ptr = view.sliceData(slice);
+    if (!ptr) return false;
+    return matvec_quant(view.type, ptr, x, out, m_rows, k_cols, view.row_bytes);
+}
+
+} // namespace
 
 void HydroXLForwardPass::attach(const HydroXLModel* model,
                                  HydroXLKVCache*    kv_cache) {
@@ -40,7 +62,7 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
     uint32_t n_kv       = hp.n_kv_heads;
     uint32_t head_dim   = hp.n_head_dim;
     uint32_t rope_dim   = (hp.n_rope_dim > 0) ? hp.n_rope_dim : head_dim;
-    uint32_t n_ff       = hp.n_ff;
+    uint32_t n_ff       = hp.is_moe ? hp.n_ff_exp : hp.n_ff;
     uint32_t vocab      = hp.vocab_size;
     float    rope_base  = hp.rope_freq_base;
     float    rope_scale = hp.rope_freq_scale;
@@ -58,12 +80,15 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
     up_buf_.resize(n_ff);
     ffn_buf_.resize(n_ff);
     ffn_out_.resize(n_embd);
+    if (hp.is_moe) {
+        exp_out_.resize(n_embd);
+        router_logits_.resize(hp.n_experts);
+    }
     attn_scores_.resize(kv_cache_->maxSeqLen());
     logits.resize(vocab);
 
     // ---- Step 1: Embedding lookup (+ Gemma sqrt(n_embd) scaling) ----
-    if (!embed_lookup(model_->tokenEmbedding().data(), token_id,
-                      vocab, n_embd, hidden_.data())) {
+    if (!model_->embedToken(token_id, hidden_.data())) {
         last_error_ = "Invalid token_id=" + std::to_string(token_id);
         return false;
     }
@@ -85,12 +110,12 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
         }
 
         // --- 2b. QKV projections ---
-        matvec(w.attn_q.data(), normed_.data(), q_buf_.data(),
-               n_heads * head_dim, n_embd);
-        matvec(w.attn_k.data(), normed_.data(), k_buf_.data(),
-               n_kv   * head_dim, n_embd);
-        matvec(w.attn_v.data(), normed_.data(), v_buf_.data(),
-               n_kv   * head_dim, n_embd);
+        matvec_auto(w.attn_q, w.attn_q_view, 0, normed_.data(), q_buf_.data(),
+                    n_heads * head_dim, n_embd);
+        matvec_auto(w.attn_k, w.attn_k_view, 0, normed_.data(), k_buf_.data(),
+                    n_kv   * head_dim, n_embd);
+        matvec_auto(w.attn_v, w.attn_v_view, 0, normed_.data(), v_buf_.data(),
+                    n_kv   * head_dim, n_embd);
 
         // Add biases if present (Qwen2 / Phi-3)
         if (!w.attn_q_bias.empty()) {
@@ -104,6 +129,16 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
         if (!w.attn_v_bias.empty()) {
             for (uint32_t i = 0; i < n_kv * head_dim; ++i)
                 v_buf_[i] += w.attn_v_bias[i];
+        }
+
+        // --- 2b-ii. Per-head QK RMSNorm (Qwen3 / Qwen3-MoE, BEFORE RoPE) ---
+        if (!w.attn_q_norm.empty()) {
+            per_head_rms_norm(q_buf_.data(), w.attn_q_norm.data(),
+                              n_heads, head_dim, hp.rms_norm_eps);
+        }
+        if (!w.attn_k_norm.empty()) {
+            per_head_rms_norm(k_buf_.data(), w.attn_k_norm.data(),
+                              n_kv, head_dim, hp.rms_norm_eps);
         }
 
         // --- 2c. RoPE (NORM or NEOX, partial rope_dim) ---
@@ -136,8 +171,8 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
         }
 
         // --- 2f. Output projection (+ optional Gemma 2 post-attention norm) ---
-        matvec(w.attn_out.data(), attn_out_.data(), proj_out_.data(),
-               n_embd, n_heads * head_dim);
+        matvec_auto(w.attn_out, w.attn_out_view, 0, attn_out_.data(), proj_out_.data(),
+                    n_embd, n_heads * head_dim);
         if (!w.post_attn_norm.empty()) {
             rms_norm(proj_out_.data(), w.post_attn_norm.data(), proj_out_.data(),
                      n_embd, hp.rms_norm_eps);
@@ -153,18 +188,55 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
             return false;
         }
 
-        // --- 2i. SwiGLU / GeGLU FFN (+ optional Gemma 2 post-FFN norm) ---
-        matvec(w.ffn_gate.data(), normed_.data(), gate_buf_.data(), n_ff, n_embd);
-        matvec(w.ffn_up.data(),   normed_.data(), up_buf_.data(),   n_ff, n_embd);
-        if (hp.ffn_activation == FFNActivation::GEGLU) {
-            geglu(gate_buf_.data(), up_buf_.data(), ffn_buf_.data(), n_ff);
+        // --- 2i. MoE or Dense SwiGLU / GeGLU FFN ---
+        if (hp.is_moe) {
+            matvec(w.ffn_gate_inp.data(), normed_.data(), router_logits_.data(),
+                   hp.n_experts, n_embd);
+            softmax_inplace(router_logits_.data(), hp.n_experts);
+
+            std::vector<uint32_t> order(hp.n_experts);
+            std::iota(order.begin(), order.end(), 0u);
+            const uint32_t k_used = std::min(hp.n_experts_used, hp.n_experts);
+            std::partial_sort(order.begin(), order.begin() + k_used, order.end(),
+                              [&](uint32_t a, uint32_t b) {
+                                  if (router_logits_[a] != router_logits_[b]) {
+                                      return router_logits_[a] > router_logits_[b];
+                                  }
+                                  return a < b;
+                              });
+
+            float w_sum = 0.0f;
+            for (uint32_t i = 0; i < k_used; ++i) {
+                w_sum += router_logits_[order[i]];
+            }
+            const float norm_div = hp.norm_expert_weights
+                                       ? std::max(w_sum, 6.103515625e-5f)
+                                       : 1.0f;
+            std::fill(ffn_out_.begin(), ffn_out_.end(), 0.0f);
+            for (uint32_t i = 0; i < k_used; ++i) {
+                const uint32_t eid = order[i];
+                const float ew = (router_logits_[eid] / norm_div) * hp.expert_weights_scale;
+                matvec_auto({}, w.ffn_gate_exps_view, eid, normed_.data(), gate_buf_.data(), n_ff, n_embd);
+                matvec_auto({}, w.ffn_up_exps_view,   eid, normed_.data(), up_buf_.data(),   n_ff, n_embd);
+                swiglu(gate_buf_.data(), up_buf_.data(), ffn_buf_.data(), n_ff);
+                matvec_auto({}, w.ffn_down_exps_view, eid, ffn_buf_.data(), exp_out_.data(), n_embd, n_ff);
+                for (uint32_t j = 0; j < n_embd; ++j) {
+                    ffn_out_[j] += ew * exp_out_[j];
+                }
+            }
         } else {
-            swiglu(gate_buf_.data(), up_buf_.data(), ffn_buf_.data(), n_ff);
-        }
-        matvec(w.ffn_down.data(), ffn_buf_.data(), ffn_out_.data(), n_embd, n_ff);
-        if (!w.post_ffn_norm.empty()) {
-            rms_norm(ffn_out_.data(), w.post_ffn_norm.data(), ffn_out_.data(),
-                     n_embd, hp.rms_norm_eps);
+            matvec_auto(w.ffn_gate, w.ffn_gate_view, 0, normed_.data(), gate_buf_.data(), n_ff, n_embd);
+            matvec_auto(w.ffn_up,   w.ffn_up_view,   0, normed_.data(), up_buf_.data(),   n_ff, n_embd);
+            if (hp.ffn_activation == FFNActivation::GEGLU) {
+                geglu(gate_buf_.data(), up_buf_.data(), ffn_buf_.data(), n_ff);
+            } else {
+                swiglu(gate_buf_.data(), up_buf_.data(), ffn_buf_.data(), n_ff);
+            }
+            matvec_auto(w.ffn_down, w.ffn_down_view, 0, ffn_buf_.data(), ffn_out_.data(), n_embd, n_ff);
+            if (!w.post_ffn_norm.empty()) {
+                rms_norm(ffn_out_.data(), w.post_ffn_norm.data(), ffn_out_.data(),
+                         n_embd, hp.rms_norm_eps);
+            }
         }
 
         // --- 2j. Residual add (FFN) ---
@@ -182,8 +254,9 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
         return false;
     }
 
-    // ---- Step 4: LM head → logits (+ optional Gemma 2 final logit softcapping) ----
-    matvec(model_->lmHead().data(), normed_.data(), logits.data(), vocab, n_embd);
+    // ---- Step 4: LM head -> logits (+ optional Gemma 2 final logit softcapping) ----
+    matvec_auto(model_->lmHead(), model_->lmHeadView(), 0,
+                normed_.data(), logits.data(), vocab, n_embd);
     if (hp.final_logit_softcap > 0.0f) {
         softcap_inplace(logits.data(), vocab, hp.final_logit_softcap);
     }

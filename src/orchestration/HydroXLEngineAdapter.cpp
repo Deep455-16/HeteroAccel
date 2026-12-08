@@ -4,12 +4,14 @@
 #include "orchestration/HydroXLEngineAdapter.h"
 #include "compat/ModelValidator.h"
 #include "generation/GenerationBudget.h"
+#include "hardware/MemoryTelemetry.h"
 #include "hydroxl/GGUFLoader.h"
 #include "hydroxl/HydroXLOps.h"
 
-#include <chrono>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <map>
 
 namespace agr {
 namespace orchestration {
@@ -29,6 +31,97 @@ void collectRecentUniqueTokens(const std::vector<int>& generated,
             recent_out.push_back(tok);
         }
     }
+}
+
+void recordAuditOp(hydroxl::ExecutionTransparencyReport* trace_out,
+                   const std::string& op_name,
+                   const std::string& stage,
+                   const std::string& selected_backend,
+                   const std::string& actual_backend,
+                   const std::string& in_shape,
+                   const std::string& out_shape,
+                   const std::string& dtype,
+                   bool executed_on_gpu,
+                   bool fallback_occurred,
+                   const std::string& fallback_reason,
+                   double exec_ms,
+                   double xfer_ms = 0.0,
+                   uint64_t dispatches = 1) {
+    if (!trace_out) return;
+    for (auto& r : trace_out->op_records) {
+        if (r.op_name == op_name && r.stage == stage &&
+            r.actual_backend == actual_backend && r.dtype == dtype &&
+            r.input_shape == in_shape && r.output_shape == out_shape) {
+            r.call_count += 1;
+            r.dispatch_count += dispatches;
+            r.execution_ms += exec_ms;
+            r.sync_or_transfer_ms += xfer_ms;
+            break;
+        }
+    }
+    bool found = false;
+    for (const auto& r : trace_out->op_records) {
+        if (r.op_name == op_name && r.stage == stage &&
+            r.actual_backend == actual_backend && r.dtype == dtype &&
+            r.input_shape == in_shape && r.output_shape == out_shape) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        hydroxl::OpExecutionRecord rec;
+        rec.op_name = op_name;
+        rec.stage = stage;
+        rec.selected_backend = selected_backend;
+        rec.actual_backend = actual_backend;
+        rec.input_shape = in_shape;
+        rec.output_shape = out_shape;
+        rec.dtype = dtype;
+        rec.call_count = 1;
+        rec.dispatch_count = dispatches;
+        rec.execution_ms = exec_ms;
+        rec.sync_or_transfer_ms = xfer_ms;
+        rec.executed_on_gpu = executed_on_gpu;
+        rec.fallback_occurred = fallback_occurred;
+        rec.fallback_reason = fallback_reason;
+        trace_out->op_records.push_back(std::move(rec));
+    }
+    if (executed_on_gpu) {
+        trace_out->gpu_op_calls += 1;
+        trace_out->gpu_kernel_dispatches += dispatches;
+    } else {
+        trace_out->cpu_op_calls += 1;
+        if (fallback_occurred) {
+            trace_out->fallback_count += 1;
+            if (!fallback_reason.empty() &&
+                std::find(trace_out->fallback_reasons.begin(),
+                          trace_out->fallback_reasons.end(),
+                          fallback_reason) == trace_out->fallback_reasons.end()) {
+                trace_out->fallback_reasons.push_back(fallback_reason);
+            }
+        }
+    }
+}
+
+uint64_t estimateActivePerTokenBytes(const hydroxl::HydroXLModel& model) {
+    const auto& hp = model.hparams();
+    if (!model.isQuantizedMmap() || hp.n_layers == 0) {
+        return static_cast<uint64_t>(model.memoryBytes());
+    }
+    const auto& l0 = model.layer(0);
+    uint64_t per_layer_attn = l0.attn_q_view.n_bytes + l0.attn_k_view.n_bytes +
+                              l0.attn_v_view.n_bytes + l0.attn_out_view.n_bytes;
+    uint64_t per_layer_ffn = 0;
+    if (hp.is_moe && hp.n_experts > 0) {
+        uint64_t exps_slice = l0.ffn_gate_exps_view.slice_bytes +
+                              l0.ffn_up_exps_view.slice_bytes +
+                              l0.ffn_down_exps_view.slice_bytes;
+        per_layer_ffn = exps_slice * hp.n_experts_used;
+    } else {
+        per_layer_ffn = l0.ffn_gate_view.n_bytes + l0.ffn_up_view.n_bytes + l0.ffn_down_view.n_bytes;
+    }
+    uint64_t head = model.lmHeadView().n_bytes + 64ULL * 1024ULL * 1024ULL;
+    return static_cast<uint64_t>(hp.n_layers) * (per_layer_attn + per_layer_ffn) + head;
 }
 
 } // namespace
@@ -74,7 +167,9 @@ bool HydroXLCpuEngineAdapter::initialize(const std::string& model_path, std::str
     }
 
     const auto& hp = model_->hparams();
-    uint32_t max_seq = std::min(hp.n_ctx_max, 2048u);
+    uint32_t max_seq = (n_ctx_ > 0)
+                           ? std::min(hp.n_ctx_max, static_cast<uint32_t>(n_ctx_))
+                           : std::min(hp.n_ctx_max, 2048u);
     if (max_seq == 0) max_seq = 512;
 
     if (!kv_cache_->allocate(hp.n_layers, hp.n_kv_heads, max_seq, hp.n_head_dim)) {
@@ -910,6 +1005,8 @@ bool uploadModelWeightsToOps(OpsT& ops, const hydroxl::HydroXLModel& model, std:
         const auto& w = model.layer(l);
         std::string pfx = "blk." + std::to_string(l) + ".";
         if (!upload(pfx + "attn_norm", w.attn_norm)) return false;
+        if (!upload(pfx + "attn_q_norm", w.attn_q_norm)) return false;
+        if (!upload(pfx + "attn_k_norm", w.attn_k_norm)) return false;
         if (!upload(pfx + "attn_q", w.attn_q)) return false;
         if (!upload(pfx + "attn_k", w.attn_k)) return false;
         if (!upload(pfx + "attn_v", w.attn_v)) return false;
@@ -932,7 +1029,9 @@ bool forwardTokenWithOps(OpsT& ops,
                          std::vector<float>& logits,
                          std::string& err,
                          bool compute_logits,
-                         bool gpu_geglu) {
+                         bool gpu_geglu,
+                         hydroxl::ExecutionTransparencyReport* trace_out = nullptr,
+                         const std::string& trace_stage = "decode") {
     if (!ops.isReady()) {
         err = "GPU ops not ready";
         return false;
@@ -950,20 +1049,27 @@ bool forwardTokenWithOps(OpsT& ops,
     float    rope_scale = hp.rope_freq_scale;
     bool     neox_rope  = (hp.rope_type == hydroxl::RoPEType::NEOX);
     float    attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const std::string hsh = "[" + std::to_string(n_embd) + "]";
+    const std::string cpu_fb_reason = "Hybrid F32 path (<128 MiB non-mmap model): op executes on CPU host vectors";
 
     if (logits.size() != vocab) {
         logits.resize(vocab);
     }
 
-    if (!hydroxl::embed_lookup(model.tokenEmbedding().data(), token_id,
-                               vocab, n_embd, sc.hidden_.data())) {
-        err = "Invalid token_id=" + std::to_string(token_id);
-        return false;
-    }
-    if (hp.embedding_scale != 1.0f) {
-        for (uint32_t i = 0; i < n_embd; ++i) {
-            sc.hidden_[i] *= hp.embedding_scale;
+    {
+        auto tc0 = std::chrono::steady_clock::now();
+        if (!model.embedToken(token_id, sc.hidden_.data())) {
+            err = "Invalid token_id=" + std::to_string(token_id);
+            return false;
         }
+        if (hp.embedding_scale != 1.0f) {
+            for (uint32_t i = 0; i < n_embd; ++i) {
+                sc.hidden_[i] *= hp.embedding_scale;
+            }
+        }
+        double cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+        recordAuditOp(trace_out, "embed_lookup", trace_stage, "hydroxl_metal", "cpu",
+                      "[1]", hsh, "F32", false, true, cpu_fb_reason, cms, 0.0, 0);
     }
 
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
@@ -987,40 +1093,63 @@ bool forwardTokenWithOps(OpsT& ops,
             return false;
         }
 
-        if (!w.attn_q_bias.empty()) {
-            for (uint32_t i = 0; i < n_heads * head_dim; ++i) sc.q_buf_[i] += w.attn_q_bias[i];
-        }
-        if (!w.attn_k_bias.empty()) {
-            for (uint32_t i = 0; i < n_kv * head_dim; ++i) sc.k_buf_[i] += w.attn_k_bias[i];
-        }
-        if (!w.attn_v_bias.empty()) {
-            for (uint32_t i = 0; i < n_kv * head_dim; ++i) sc.v_buf_[i] += w.attn_v_bias[i];
-        }
+        {
+            auto tc0 = std::chrono::steady_clock::now();
+            if (!w.attn_q_bias.empty()) {
+                for (uint32_t i = 0; i < n_heads * head_dim; ++i) sc.q_buf_[i] += w.attn_q_bias[i];
+            }
+            if (!w.attn_k_bias.empty()) {
+                for (uint32_t i = 0; i < n_kv * head_dim; ++i) sc.k_buf_[i] += w.attn_k_bias[i];
+            }
+            if (!w.attn_v_bias.empty()) {
+                for (uint32_t i = 0; i < n_kv * head_dim; ++i) sc.v_buf_[i] += w.attn_v_bias[i];
+            }
+            if (!w.attn_q_norm.empty()) {
+                hydroxl::per_head_rms_norm(sc.q_buf_.data(), w.attn_q_norm.data(),
+                                           n_heads, head_dim, hp.rms_norm_eps);
+            }
+            if (!w.attn_k_norm.empty()) {
+                hydroxl::per_head_rms_norm(sc.k_buf_.data(), w.attn_k_norm.data(),
+                                           n_kv, head_dim, hp.rms_norm_eps);
+            }
 
-        hydroxl::rope_apply_ext(sc.q_buf_.data(), n_heads,
-                                sc.k_buf_.data(), n_kv,
-                                head_dim, rope_dim, pos,
-                                rope_base, rope_scale, neox_rope);
+            hydroxl::rope_apply_ext(sc.q_buf_.data(), n_heads,
+                                    sc.k_buf_.data(), n_kv,
+                                    head_dim, rope_dim, pos,
+                                    rope_base, rope_scale, neox_rope);
 
-        if (!kv_cache.writeKV(l, pos, sc.k_buf_.data(), sc.v_buf_.data())) {
-            err = "KV cache write failed at layer " + std::to_string(l);
-            return false;
+            if (!kv_cache.writeKV(l, pos, sc.k_buf_.data(), sc.v_buf_.data())) {
+                err = "KV cache write failed at layer " + std::to_string(l);
+                return false;
+            }
+            double cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+            recordAuditOp(trace_out, "qk_norm_rope_kv_write", trace_stage, "hydroxl_metal", "cpu",
+                          "[" + std::to_string(n_heads * head_dim) + "]", "kv_cache",
+                          "F32", false, true, cpu_fb_reason, cms, 0.0, 0);
         }
 
         uint32_t seq_len = pos + 1;
-        if (!hydroxl::causal_attention(sc.q_buf_.data(),
-                                      kv_cache.kLayer(l),
-                                      kv_cache.vLayer(l),
-                                      sc.attn_out_.data(),
-                                      seq_len,
-                                      n_heads, n_kv, head_dim,
-                                      kv_cache.maxSeqLen(),
-                                      attn_scale,
-                                      sc.attn_scores_.data(),
-                                      hp.attn_logit_softcap,
-                                      hp.sliding_window)) {
-            err = "causal_attention failed at layer " + std::to_string(l);
-            return false;
+        {
+            auto tc0 = std::chrono::steady_clock::now();
+            if (!hydroxl::causal_attention(sc.q_buf_.data(),
+                                          kv_cache.kLayer(l),
+                                          kv_cache.vLayer(l),
+                                          sc.attn_out_.data(),
+                                          seq_len,
+                                          n_heads, n_kv, head_dim,
+                                          kv_cache.maxSeqLen(),
+                                          attn_scale,
+                                          sc.attn_scores_.data(),
+                                          hp.attn_logit_softcap,
+                                          hp.sliding_window)) {
+                err = "causal_attention failed at layer " + std::to_string(l);
+                return false;
+            }
+            double cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+            recordAuditOp(trace_out, "causal_attention", trace_stage, "hydroxl_metal", "cpu",
+                          "[" + std::to_string(n_heads * head_dim) + ",seq=" + std::to_string(seq_len) + "]",
+                          "[" + std::to_string(n_heads * head_dim) + "]",
+                          "F32", false, true, cpu_fb_reason, cms, 0.0, 0);
         }
 
         if (!ops.matvecHost(pfx + "attn_output", sc.attn_out_.data(), sc.proj_out_.data(), n_embd, n_heads * head_dim)) {
@@ -1028,7 +1157,11 @@ bool forwardTokenWithOps(OpsT& ops,
             return false;
         }
         if (!w.post_attn_norm.empty()) {
+            auto tc0 = std::chrono::steady_clock::now();
             hydroxl::rms_norm(sc.proj_out_.data(), w.post_attn_norm.data(), sc.proj_out_.data(), n_embd, hp.rms_norm_eps);
+            double cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+            recordAuditOp(trace_out, "post_attn_norm", trace_stage, "hydroxl_metal", "cpu",
+                          hsh, hsh, "F32", false, true, cpu_fb_reason, cms, 0.0, 0);
         }
         if (!ops.elemwise(sc.hidden_.data(), sc.proj_out_.data(), sc.hidden_.data(), n_embd, 0)) {
             err = "GPU residual add failed at layer " + std::to_string(l) + ": " + ops.lastError();
@@ -1053,7 +1186,12 @@ bool forwardTokenWithOps(OpsT& ops,
                     return false;
                 }
             } else {
+                auto tc0 = std::chrono::steady_clock::now();
                 hydroxl::geglu(sc.gate_buf_.data(), sc.up_buf_.data(), sc.ffn_buf_.data(), n_ff);
+                double cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+                recordAuditOp(trace_out, "ffn_geglu", trace_stage, "hydroxl_metal", "cpu",
+                              "[" + std::to_string(n_ff) + "]", "[" + std::to_string(n_ff) + "]",
+                              "F32", false, true, "Vulkan geglu fallback on CPU", cms, 0.0, 0);
             }
         } else {
             if (!ops.elemwise(sc.gate_buf_.data(), sc.up_buf_.data(), sc.ffn_buf_.data(), n_ff, 2)) {
@@ -1066,7 +1204,11 @@ bool forwardTokenWithOps(OpsT& ops,
             return false;
         }
         if (!w.post_ffn_norm.empty()) {
+            auto tc0 = std::chrono::steady_clock::now();
             hydroxl::rms_norm(sc.ffn_out_.data(), w.post_ffn_norm.data(), sc.ffn_out_.data(), n_embd, hp.rms_norm_eps);
+            double cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+            recordAuditOp(trace_out, "post_ffn_norm", trace_stage, "hydroxl_metal", "cpu",
+                          hsh, hsh, "F32", false, true, cpu_fb_reason, cms, 0.0, 0);
         }
         if (!ops.elemwise(sc.hidden_.data(), sc.ffn_out_.data(), sc.hidden_.data(), n_embd, 0)) {
             err = "GPU residual add ffn failed at layer " + std::to_string(l) + ": " + ops.lastError();
@@ -1085,24 +1227,33 @@ bool forwardTokenWithOps(OpsT& ops,
         return false;
     }
     if (hp.final_logit_softcap > 0.0f) {
+        auto tc0 = std::chrono::steady_clock::now();
         hydroxl::softcap_inplace(logits.data(), vocab, hp.final_logit_softcap);
+        double cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+        recordAuditOp(trace_out, "final_logit_softcap", trace_stage, "hydroxl_metal", "cpu",
+                      "[" + std::to_string(vocab) + "]", "[" + std::to_string(vocab) + "]",
+                      "F32", false, true, cpu_fb_reason, cms, 0.0, 0);
     }
     return true;
 }
 
-template <typename ForwardFn>
-bool runHydroXLStreamLoop(const std::string& backend_id,
-                          bool gpu_used,
-                          hydroxl::HydroXLTokenizer& tokenizer,
-                          hydroxl::HydroXLKVCache& kv_cache,
-                          const InferenceRequest& req,
-                          StreamCallback cb,
-                          InferenceResult& res,
-                          ForwardFn&& fwd) {
+template <typename ForwardTokFn, typename ForwardBatchFn>
+bool runHydroXLStreamLoopEx(const std::string& backend_id,
+                            bool gpu_used,
+                            bool use_batch_prefill,
+                            bool can_gpu_greedy_argmax,
+                            hydroxl::HydroXLTokenizer& tokenizer,
+                            hydroxl::HydroXLKVCache& kv_cache,
+                            const InferenceRequest& req,
+                            StreamCallback cb,
+                            InferenceResult& res,
+                            ForwardTokFn&& fwd_tok,
+                            ForwardBatchFn&& fwd_batch) {
     res = InferenceResult();
     res.backend_used = backend_id;
     res.gpu_used = gpu_used;
 
+    auto t_tok0 = std::chrono::steady_clock::now();
     std::vector<hydroxl::TokenID> prompt_tokens;
     if (!req.prompt_token_ids.empty()) {
         for (int tid : req.prompt_token_ids) {
@@ -1114,6 +1265,12 @@ bool runHydroXLStreamLoop(const std::string& backend_id,
         prompt_tokens = tokenizer.encode("The capital of France is", tokenizer.addsBos());
     }
     if (prompt_tokens.empty()) prompt_tokens.push_back(1);
+    double tokenize_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_tok0).count();
+    res.transparency.cpu_tokenize_ms = tokenize_ms;
+    recordAuditOp(&res.transparency, "tokenize_cpu", "prefill", backend_id, "cpu",
+                  "[text]", "[" + std::to_string(prompt_tokens.size()) + "]", "I32",
+                  false, false, "", tokenize_ms, 0.0, 0);
 
     int max_new_cap = req.max_new_tokens > 0 ? req.max_new_tokens : 16;
     uint32_t max_seq = kv_cache.maxSeqLen();
@@ -1128,39 +1285,6 @@ bool runHydroXLStreamLoop(const std::string& backend_id,
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
     kv_cache.reset();
 
-    generation::Deadline deadline(req.time_budget_ms);
-    std::vector<float> logits;
-    std::string err;
-    uint32_t pos = 0;
-
-    auto t_prefill_start = std::chrono::steady_clock::now();
-    for (size_t pi = 0; pi < prompt_tokens.size(); ++pi) {
-        if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
-            res.success = false;
-            res.error = "Cancelled";
-            res.finish_reason = generation::finish::kCancelled;
-            return false;
-        }
-        if (deadline.expired()) {
-            res.success = true;
-            res.finish_reason = generation::finish::kTimeBudget;
-            return true;
-        }
-        const bool compute_logits = (pi + 1 == prompt_tokens.size());
-        if (!fwd(static_cast<uint32_t>(prompt_tokens[pi]), pos, logits, err, compute_logits)) {
-            res.success = false;
-            res.error = "Prefill failed: " + err;
-            return false;
-        }
-        ++pos;
-    }
-    auto t_prefill_end = std::chrono::steady_clock::now();
-    res.prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
-    if (res.prompt_eval_ms > 0.0 && res.prompt_tokens > 0) {
-        res.prompt_tokens_per_second = static_cast<float>(
-            static_cast<double>(res.prompt_tokens) / (res.prompt_eval_ms / 1000.0));
-    }
-
     hydroxl::SamplerParams sp;
     sp.temperature = req.temperature;
     sp.top_k = 40;
@@ -1170,6 +1294,70 @@ bool runHydroXLStreamLoop(const std::string& backend_id,
                             ? req.repeat_penalty
                             : ((req.temperature <= 0.0f) ? 1.0f : 1.1f);
     hydroxl::HydroXLSampler sampler(sp);
+
+    const bool use_gpu_greedy = can_gpu_greedy_argmax &&
+                                sp.temperature <= 0.0f &&
+                                sp.repeat_penalty == 1.0f;
+
+    generation::Deadline deadline(req.time_budget_ms);
+    std::vector<float> logits;
+    std::string err;
+    uint32_t pos = 0;
+    uint32_t gpu_next_tok = 0;
+    bool have_gpu_tok = false;
+
+    auto t_prefill_start = std::chrono::steady_clock::now();
+    if (use_batch_prefill && prompt_tokens.size() > 1) {
+        if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
+            res.success = false;
+            res.error = "Cancelled";
+            res.finish_reason = generation::finish::kCancelled;
+            return false;
+        }
+        std::vector<uint32_t> u_toks(prompt_tokens.size());
+        for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+            u_toks[i] = static_cast<uint32_t>(prompt_tokens[i]);
+        }
+        uint32_t* gptr = use_gpu_greedy ? &gpu_next_tok : nullptr;
+        if (!fwd_batch(u_toks.data(), static_cast<uint32_t>(u_toks.size()), 0u,
+                       logits, err, true, gptr)) {
+            res.success = false;
+            res.error = "Batched prefill failed: " + err;
+            return false;
+        }
+        pos = static_cast<uint32_t>(prompt_tokens.size());
+        have_gpu_tok = use_gpu_greedy;
+    } else {
+        for (size_t pi = 0; pi < prompt_tokens.size(); ++pi) {
+            if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
+                res.success = false;
+                res.error = "Cancelled";
+                res.finish_reason = generation::finish::kCancelled;
+                return false;
+            }
+            if (deadline.expired()) {
+                res.success = true;
+                res.finish_reason = generation::finish::kTimeBudget;
+                return true;
+            }
+            const bool compute_logits = (pi + 1 == prompt_tokens.size());
+            uint32_t* gptr = (compute_logits && use_gpu_greedy) ? &gpu_next_tok : nullptr;
+            if (!fwd_tok(static_cast<uint32_t>(prompt_tokens[pi]), pos, logits, err,
+                         compute_logits, gptr, "prefill")) {
+                res.success = false;
+                res.error = "Prefill failed: " + err;
+                return false;
+            }
+            if (compute_logits && use_gpu_greedy) have_gpu_tok = true;
+            ++pos;
+        }
+    }
+    auto t_prefill_end = std::chrono::steady_clock::now();
+    res.prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
+    if (res.prompt_eval_ms > 0.0 && res.prompt_tokens > 0) {
+        res.prompt_tokens_per_second = static_cast<float>(
+            static_cast<double>(res.prompt_tokens) / (res.prompt_eval_ms / 1000.0));
+    }
 
     std::vector<int> out_ids;
     std::vector<hydroxl::TokenID> recent_tokens;
@@ -1185,6 +1373,7 @@ bool runHydroXLStreamLoop(const std::string& backend_id,
     auto t_first_token = t_gen_start;
     bool recorded_first_token = false;
     bool cancelled = false;
+    double cpu_sample_detok_ms = 0.0;
     for (int i = 0; i < max_new; ++i) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
             cancelled = true;
@@ -1200,20 +1389,28 @@ bool runHydroXLStreamLoop(const std::string& backend_id,
             break;
         }
 
-        if (sp.repeat_penalty != 1.0f) {
-            collectRecentUniqueTokens(out_ids, recent_tokens);
+        auto ts0 = std::chrono::steady_clock::now();
+        hydroxl::TokenID next_tok = hydroxl::TOKEN_INVALID;
+        if (have_gpu_tok) {
+            next_tok = static_cast<hydroxl::TokenID>(gpu_next_tok);
+            have_gpu_tok = false;
+        } else {
+            if (sp.repeat_penalty != 1.0f) {
+                collectRecentUniqueTokens(out_ids, recent_tokens);
+            }
+            next_tok = sampler.sample(
+                logits.data(),
+                static_cast<uint32_t>(logits.size()),
+                recent_tokens);
         }
-        hydroxl::TokenID next_tok = sampler.sample(
-            logits.data(),
-            static_cast<uint32_t>(logits.size()),
-            recent_tokens
-        );
         if (!recorded_first_token) {
             t_first_token = std::chrono::steady_clock::now();
             recorded_first_token = true;
         }
 
         if (tokenizer.isEndOfGeneration(next_tok) || next_tok == hydroxl::TOKEN_INVALID) {
+            cpu_sample_detok_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - ts0).count();
             finish_reason = generation::finish::kEos;
             break;
         }
@@ -1223,6 +1420,8 @@ bool runHydroXLStreamLoop(const std::string& backend_id,
         std::string raw_piece = tokenizer.decodeTokenStreaming(next_tok, utf8_pending, true);
         std::string piece = stop_filter.feed(raw_piece, stop_hit);
         out_text += piece;
+        cpu_sample_detok_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - ts0).count();
 
         if (cb && !piece.empty()) {
             if (!cb(piece, tid)) {
@@ -1237,7 +1436,8 @@ bool runHydroXLStreamLoop(const std::string& backend_id,
         }
 
         if (i + 1 < max_new) {
-            if (!fwd(static_cast<uint32_t>(next_tok), pos, logits, err, true)) {
+            uint32_t* gptr = use_gpu_greedy ? &gpu_next_tok : nullptr;
+            if (!fwd_tok(static_cast<uint32_t>(next_tok), pos, logits, err, true, gptr, "decode")) {
                 res.success = false;
                 res.error = "Forward pass failed during generation: " + err;
                 res.output_token_ids = out_ids;
@@ -1245,6 +1445,7 @@ bool runHydroXLStreamLoop(const std::string& backend_id,
                 res.output_tokens = static_cast<int>(out_ids.size());
                 return false;
             }
+            if (use_gpu_greedy) have_gpu_tok = true;
             ++pos;
         }
     }
@@ -1257,6 +1458,11 @@ bool runHydroXLStreamLoop(const std::string& backend_id,
     }
     utf8_pending.clear();
     auto t_gen_end = std::chrono::steady_clock::now();
+
+    res.transparency.cpu_sampling_detok_ms = cpu_sample_detok_ms;
+    recordAuditOp(&res.transparency, "sample_and_detokenize_cpu", "postprocess", backend_id, "cpu",
+                  use_gpu_greedy ? "[1]" : "[vocab]", "[" + std::to_string(out_ids.size()) + "]",
+                  use_gpu_greedy ? "U32" : "F32", false, false, "", cpu_sample_detok_ms, 0.0, 0);
 
     res.output_token_ids = out_ids;
     res.output_text = out_text;
@@ -1281,6 +1487,27 @@ bool runHydroXLStreamLoop(const std::string& backend_id,
         return false;
     }
     return true;
+}
+
+template <typename ForwardFn>
+bool runHydroXLStreamLoop(const std::string& backend_id,
+                          bool gpu_used,
+                          hydroxl::HydroXLTokenizer& tokenizer,
+                          hydroxl::HydroXLKVCache& kv_cache,
+                          const InferenceRequest& req,
+                          StreamCallback cb,
+                          InferenceResult& res,
+                          ForwardFn&& fwd) {
+    return runHydroXLStreamLoopEx(
+        backend_id, gpu_used, false, false, tokenizer, kv_cache, req, std::move(cb), res,
+        [&](uint32_t tok, uint32_t pos, std::vector<float>& logits, std::string& err,
+            bool compute_logits, uint32_t*, const std::string&) {
+            return fwd(tok, pos, logits, err, compute_logits);
+        },
+        [](const uint32_t*, uint32_t, uint32_t, std::vector<float>&, std::string& err, bool, uint32_t*) {
+            err = "Batched forward unavailable";
+            return false;
+        });
 }
 
 } // namespace
@@ -1315,6 +1542,12 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
         return false;
     }
 
+    use_quant_gpu_ = false;
+    unbatched_ = false;
+    if (const char* u = std::getenv("HETEROACCEL_METAL_UNBATCHED")) {
+        if (u[0] == '1') unbatched_ = true;
+    }
+
     model_     = std::make_unique<hydroxl::HydroXLModel>();
     tokenizer_ = std::make_unique<hydroxl::HydroXLTokenizer>();
     kv_cache_  = std::make_unique<hydroxl::HydroXLKVCache>();
@@ -1332,33 +1565,199 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
         tokenizer_->loadFromGGUF(tok_gguf);
     }
 
+    init_mem_snap_ = agr::MemoryTelemetry::captureSystem();
+
     const auto& hp = model_->hparams();
-    uint32_t max_seq = std::min(hp.n_ctx_max, 2048u);
+    uint32_t max_seq = (n_ctx_ > 0)
+                           ? std::min(hp.n_ctx_max, static_cast<uint32_t>(n_ctx_))
+                           : std::min(hp.n_ctx_max, 2048u);
     if (max_seq == 0) max_seq = 512;
 
-    if (!kv_cache_->allocate(hp.n_layers, hp.n_kv_heads, max_seq, hp.n_head_dim)) {
-        error = "Failed to allocate KV cache";
-        model_.reset();
-        tokenizer_.reset();
-        metal_ops_.shutdown();
-        is_ready_ = false;
-        return false;
+    if (model_->isQuantizedMmap()) {
+        const uint32_t hd = (hp.n_head_dim > 0) ? hp.n_head_dim : (hp.n_embd / std::max(1u, hp.n_heads));
+        const uint64_t kv_est = 2ULL * hp.n_layers * hp.n_kv_heads * max_seq * hd * sizeof(uint16_t);
+        uint64_t incore_bytes = 0;
+        if (model_->mappedData() && model_->mappedSize() > 0) {
+            incore_bytes = agr::MemoryTelemetry::inspectMappedRegion(
+                               model_->mappedData(), model_->mappedSize()).resident_incore_bytes;
+        }
+        agr::ModelMemoryInputs mem_in;
+        mem_in.file_size_bytes = model_->mappedSize() > 0 ? model_->mappedSize() : model_->memoryBytes();
+        mem_in.quantized_mmap_virtual_bytes = model_->mappedSize();
+        mem_in.uploaded_f32_bytes = static_cast<uint64_t>(model_->outputNorm().size()) * sizeof(float) +
+                                    hp.n_layers * (static_cast<uint64_t>(hp.n_embd) * 4ULL * sizeof(float));
+        mem_in.kv_cache_bytes = kv_est;
+        mem_in.scratch_bytes = 96ULL * 1024ULL * 1024ULL;
+        mem_in.active_weights_per_token_bytes = estimateActivePerTokenBytes(*model_);
+        mem_in.already_incore_bytes = incore_bytes;
+        mem_in.gpu_recommended_working_set_bytes = metal_ops_.recommendedMaxWorkingSetBytes();
+        mem_in.unified_memory = metal_ops_.isUnifiedMemory();
+        feasibility_ = agr::MemoryTelemetry::assessFeasibility(mem_in);
+
+        if (!feasibility_.execution_feasible) {
+            error = "Insufficient memory for safe Metal execution: " + feasibility_.warning_message;
+            model_.reset();
+            tokenizer_.reset();
+            metal_ops_.shutdown();
+            is_ready_ = false;
+            return false;
+        }
+
+        // Phase 38: Adaptive madvise residency policy driven by measured memory headroom
+        model_->adviseResidency(feasibility_.full_residency_feasible);
+
+        if (!kv_cache_->allocateExternal(hp.n_layers, hp.n_kv_heads, max_seq, hp.n_head_dim)) {
+            error = "Failed to initialize GPU KV cache metadata";
+            model_.reset();
+            tokenizer_.reset();
+            metal_ops_.shutdown();
+            is_ready_ = false;
+            return false;
+        }
+        if (model_->mappedData() && model_->mappedSize() > 0) {
+            if (!metal_ops_.registerMappedRegion(model_->mappedData(), model_->mappedSize())) {
+                error = "Failed to bind zero-copy mmap region to Metal: " + metal_ops_.lastError();
+                model_.reset();
+                tokenizer_.reset();
+                kv_cache_.reset();
+                metal_ops_.shutdown();
+                is_ready_ = false;
+                return false;
+            }
+        }
+
+        auto upF32 = [&](const std::string& name, const std::vector<float>& vec) -> bool {
+            if (vec.empty()) return true;
+            if (!metal_ops_.uploadTensor(name, vec.data(), static_cast<uint32_t>(vec.size()))) {
+                error = "Failed to upload " + name + ": " + metal_ops_.lastError();
+                return false;
+            }
+            return true;
+        };
+        auto upQ = [&](const std::string& name, const hydroxl::QuantTensorView& v) -> bool {
+            if (!metal_ops_.uploadQuantTensor(name, v)) {
+                error = "Failed to bind quantized tensor " + name + ": " + metal_ops_.lastError();
+                return false;
+            }
+            return true;
+        };
+
+        if (!upF32("output_norm", model_->outputNorm()) ||
+            !upQ("token_embd", model_->tokenEmbeddingView()) ||
+            !upQ("output.weight", model_->lmHeadView())) {
+            model_.reset();
+            tokenizer_.reset();
+            kv_cache_.reset();
+            metal_ops_.shutdown();
+            is_ready_ = false;
+            return false;
+        }
+
+        for (uint32_t l = 0; l < hp.n_layers; ++l) {
+            const auto& w = model_->layer(l);
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            if (!upF32(pfx + "attn_norm", w.attn_norm) ||
+                !upF32(pfx + "ffn_norm", w.ffn_norm) ||
+                !upF32(pfx + "attn_q_norm", w.attn_q_norm) ||
+                !upF32(pfx + "attn_k_norm", w.attn_k_norm) ||
+                !upF32(pfx + "attn_q_bias", w.attn_q_bias) ||
+                !upF32(pfx + "attn_k_bias", w.attn_k_bias) ||
+                !upF32(pfx + "attn_v_bias", w.attn_v_bias) ||
+                !upF32(pfx + "post_attn_norm", w.post_attn_norm) ||
+                !upF32(pfx + "post_ffn_norm", w.post_ffn_norm) ||
+                !upQ(pfx + "attn_q", w.attn_q_view) ||
+                !upQ(pfx + "attn_k", w.attn_k_view) ||
+                !upQ(pfx + "attn_v", w.attn_v_view) ||
+                !upQ(pfx + "attn_output", w.attn_out_view)) {
+                model_.reset();
+                tokenizer_.reset();
+                kv_cache_.reset();
+                metal_ops_.shutdown();
+                is_ready_ = false;
+                return false;
+            }
+            if (hp.is_moe) {
+                if (!upF32(pfx + "ffn_gate_inp", w.ffn_gate_inp) ||
+                    !upQ(pfx + "ffn_gate_exps", w.ffn_gate_exps_view) ||
+                    !upQ(pfx + "ffn_up_exps", w.ffn_up_exps_view) ||
+                    !upQ(pfx + "ffn_down_exps", w.ffn_down_exps_view)) {
+                    model_.reset();
+                    tokenizer_.reset();
+                    kv_cache_.reset();
+                    metal_ops_.shutdown();
+                    is_ready_ = false;
+                    return false;
+                }
+            } else {
+                if (!upQ(pfx + "ffn_gate", w.ffn_gate_view) ||
+                    !upQ(pfx + "ffn_up", w.ffn_up_view) ||
+                    !upQ(pfx + "ffn_down", w.ffn_down_view)) {
+                    model_.reset();
+                    tokenizer_.reset();
+                    kv_cache_.reset();
+                    metal_ops_.shutdown();
+                    is_ready_ = false;
+                    return false;
+                }
+            }
+        }
+
+        const uint32_t batch_cap = unbatched_ ? 1u : std::max<uint32_t>(1u, feasibility_.recommended_prefill_batch);
+        if (!metal_ops_.prepareTransformerState(hp, max_seq, batch_cap, feasibility_.full_residency_feasible)) {
+            error = "Failed to prepare Metal transformer state: " + metal_ops_.lastError();
+            model_.reset();
+            tokenizer_.reset();
+            kv_cache_.reset();
+            metal_ops_.shutdown();
+            is_ready_ = false;
+            return false;
+        }
+        use_quant_gpu_ = true;
+    } else {
+        const uint32_t hd = (hp.n_head_dim > 0) ? hp.n_head_dim : (hp.n_embd / std::max(1u, hp.n_heads));
+        agr::ModelMemoryInputs mem_in;
+        mem_in.file_size_bytes = model_->memoryBytes();
+        mem_in.uploaded_f32_bytes = model_->memoryBytes();
+        mem_in.kv_cache_bytes = 2ULL * hp.n_layers * hp.n_kv_heads * max_seq * hd * sizeof(float);
+        mem_in.scratch_bytes = 16ULL * 1024ULL * 1024ULL;
+        mem_in.active_weights_per_token_bytes = model_->memoryBytes();
+        mem_in.gpu_recommended_working_set_bytes = metal_ops_.recommendedMaxWorkingSetBytes();
+        mem_in.unified_memory = metal_ops_.isUnifiedMemory();
+        feasibility_ = agr::MemoryTelemetry::assessFeasibility(mem_in);
+
+        if (!feasibility_.execution_feasible) {
+            error = "Insufficient memory for safe execution: " + feasibility_.warning_message;
+            model_.reset();
+            tokenizer_.reset();
+            metal_ops_.shutdown();
+            is_ready_ = false;
+            return false;
+        }
+
+        if (!kv_cache_->allocate(hp.n_layers, hp.n_kv_heads, max_seq, hp.n_head_dim)) {
+            error = "Failed to allocate KV cache";
+            model_.reset();
+            tokenizer_.reset();
+            metal_ops_.shutdown();
+            is_ready_ = false;
+            return false;
+        }
+
+        if (!uploadModelWeightsToOps(metal_ops_, *model_, error)) {
+            model_.reset();
+            tokenizer_.reset();
+            kv_cache_.reset();
+            metal_ops_.shutdown();
+            is_ready_ = false;
+            return false;
+        }
+
+        scratch_.resize(hp.n_embd, hp.n_heads, hp.n_kv_heads, hp.n_head_dim, hp.n_ff, max_seq);
+
+        // Unified memory optimization: release duplicate host-side F32 layer vectors after
+        // uploading them into MTLResourceStorageModeShared buffers.
+        model_->releaseUploadedGpuWeights();
     }
-
-    if (!uploadModelWeightsToOps(metal_ops_, *model_, error)) {
-        model_.reset();
-        tokenizer_.reset();
-        kv_cache_.reset();
-        metal_ops_.shutdown();
-        is_ready_ = false;
-        return false;
-    }
-
-    scratch_.resize(hp.n_embd, hp.n_heads, hp.n_kv_heads, hp.n_head_dim, hp.n_ff, max_seq);
-
-    // Unified memory optimization: release duplicate host-side F32 layer vectors after
-    // uploading them into MTLResourceStorageModeShared buffers.
-    model_->releaseUploadedGpuWeights();
 
     model_path_ = model_path;
     is_ready_ = true;
@@ -1368,13 +1767,49 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
 bool HydroXLMetalEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
                                               std::vector<float>& logits,
                                               std::string& err,
-                                              bool compute_logits) {
+                                              bool compute_logits,
+                                              uint32_t* greedy_token_out,
+                                              hydroxl::ExecutionTransparencyReport* trace_out) {
     if (!model_ || !kv_cache_) {
         err = "Model or KV cache not ready";
         return false;
     }
+    if (use_quant_gpu_) {
+        if (compute_logits && greedy_token_out == nullptr && logits.size() != model_->hparams().vocab_size) {
+            logits.resize(model_->hparams().vocab_size);
+        }
+        if (!metal_ops_.forwardTokenGpu(*model_, token_id, pos,
+                                        (compute_logits && greedy_token_out == nullptr) ? logits.data() : nullptr,
+                                        compute_logits, !unbatched_, greedy_token_out)) {
+            err = metal_ops_.lastError();
+            return false;
+        }
+        return true;
+    }
     return forwardTokenWithOps(metal_ops_, *model_, *kv_cache_, scratch_,
-                               token_id, pos, logits, err, compute_logits, /*gpu_geglu=*/true);
+                               token_id, pos, logits, err, compute_logits,
+                               /*gpu_geglu=*/true, trace_out,
+                               (pos == 0) ? "prefill" : "decode");
+}
+
+bool HydroXLMetalEngineAdapter::forward_batch(const uint32_t* token_ids, uint32_t n_tokens,
+                                              uint32_t start_pos, std::vector<float>& logits,
+                                              std::string& err, bool compute_logits,
+                                              uint32_t* greedy_token_out) {
+    if (!model_ || !kv_cache_ || !use_quant_gpu_) {
+        err = "forward_batch requires quantized mmap Metal mode";
+        return false;
+    }
+    if (compute_logits && greedy_token_out == nullptr && logits.size() != model_->hparams().vocab_size) {
+        logits.resize(model_->hparams().vocab_size);
+    }
+    if (!metal_ops_.forwardBatchGpu(*model_, token_ids, n_tokens, start_pos,
+                                    (compute_logits && greedy_token_out == nullptr) ? logits.data() : nullptr,
+                                    compute_logits, greedy_token_out)) {
+        err = metal_ops_.lastError();
+        return false;
+    }
+    return true;
 }
 
 InferenceResult HydroXLMetalEngineAdapter::run(const InferenceRequest& req) {
@@ -1395,11 +1830,36 @@ bool HydroXLMetalEngineAdapter::run_stream(const InferenceRequest& req,
         res.error = "Engine not ready or not initialized";
         return false;
     }
-    bool ok = runHydroXLStreamLoop(
-        "hydroxl_metal", true, *tokenizer_, *kv_cache_, req, std::move(cb), res,
-        [this](uint32_t tok, uint32_t p, std::vector<float>& lg, std::string& e, bool cl) {
-            return forward_token(tok, p, lg, e, cl);
+    metal_ops_.setOpTraceEnabled(req.collect_op_trace);
+    metal_ops_.resetTelemetry();
+    const auto sys_before = agr::MemoryTelemetry::captureSystem();
+
+    const bool use_batch = use_quant_gpu_ && !unbatched_ && metal_ops_.maxBatchLen() > 1u;
+    const bool can_greedy_argmax = use_quant_gpu_ && (model_->hparams().final_logit_softcap <= 0.0f);
+
+    bool ok = runHydroXLStreamLoopEx(
+        "hydroxl_metal", true, use_batch, can_greedy_argmax,
+        *tokenizer_, *kv_cache_, req, std::move(cb), res,
+        [this, &res](uint32_t tok, uint32_t p, std::vector<float>& lg, std::string& e,
+                     bool cl, uint32_t* greedy_out, const std::string&) {
+            return forward_token(tok, p, lg, e, cl, greedy_out,
+                                 use_quant_gpu_ ? nullptr : &res.transparency);
+        },
+        [this](const uint32_t* toks, uint32_t n, uint32_t sp, std::vector<float>& lg,
+               std::string& e, bool cl, uint32_t* greedy_out) {
+            return forward_batch(toks, n, sp, lg, e, cl, greedy_out);
         });
+
+    metal_ops_.consumeTelemetry(res.transparency);
+    res.transparency.sys_mem_before = sys_before;
+    res.transparency.sys_mem_after  = agr::MemoryTelemetry::captureSystem();
+    res.transparency.proc_mem_after = agr::MemoryTelemetry::captureProcess();
+    res.transparency.feasibility    = feasibility_;
+    if (!use_quant_gpu_) {
+        res.transparency.pipeline_mode = "hybrid_f32_metal_matvec_with_cpu_attention";
+    }
+    metal_ops_.setOpTraceEnabled(false);
+
     res.peak_memory_bytes = metal_ops_.memoryUsedBytes();
     return ok;
 }

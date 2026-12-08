@@ -408,3 +408,23 @@ agr_add_test(test_p36_metal_backend              test_p36_metal_backend.cpp)
 target_link_libraries(test_p36_metal_backend PRIVATE agr_sdk agr_compat)
 set_tests_properties(test_p36_metal_backend PROPERTIES TIMEOUT 180)
 
+# Phase 37 - Qwen3 / Qwen3-MoE, IQ4_XS Quantization & Scalability Verification
+agr_add_test(test_p37_qwen3_moe_and_scalability test_p37_qwen3_moe_and_scalability.cpp)
+target_link_libraries(test_p37_qwen3_moe_and_scalability PRIVATE agr_sdk agr_compat llama ggml)
+target_include_directories(test_p37_qwen3_moe_and_scalability PRIVATE
+    ${llama_cpp_SOURCE_DIR}/include
+    ${llama_cpp_SOURCE_DIR}/ggml/include
+    ${llama_cpp_SOURCE_DIR}/ggml/src
+)
+set_tests_properties(test_p37_qwen3_moe_and_scalability PROPERTIES TIMEOUT 240)
+
+# Phase 38 - Native Metal Execution Audit, Memory Telemetry, Batched Prefill & SDK APIs
+agr_add_test(test_p38_metal_audit_perf_and_sdk test_p38_metal_audit_perf_and_sdk.cpp)
+target_link_libraries(test_p38_metal_audit_perf_and_sdk PRIVATE agr_sdk agr_compat llama ggml)
+target_include_directories(test_p38_metal_audit_perf_and_sdk PRIVATE
+    ${llama_cpp_SOURCE_DIR}/include
+    ${llama_cpp_SOURCE_DIR}/ggml/include
+    ${llama_cpp_SOURCE_DIR}/ggml/src
+)
+set_tests_properties(test_p38_metal_audit_perf_and_sdk PROPERTIES TIMEOUT 240)
+

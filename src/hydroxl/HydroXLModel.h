@@ -30,18 +30,70 @@
 #include "hydroxl/GGUFLoader.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace agr {
 namespace hydroxl {
 
+/// Zero-copy read-only view into a quantized 2D or 3D GGUF weight tensor
+/// backed by the file's memory mapping.
+struct QuantTensorView {
+    const uint8_t* data        = nullptr;
+    uint64_t       file_offset = 0;   ///< Byte offset from start of GGUF file
+    uint64_t       n_bytes     = 0;   ///< Total raw byte size
+    uint64_t       row_bytes   = 0;   ///< Bytes per output row (cols / bs * bb)
+    uint64_t       slice_bytes = 0;   ///< Bytes per 2D matrix slice (rows * row_bytes)
+    uint32_t       rows        = 0;   ///< dim[1] (output rows per slice)
+    uint32_t       cols        = 0;   ///< dim[0] (inner reduction dim)
+    uint32_t       n_slices    = 1;   ///< 1 for 2D weights, n_experts for 3D *_exps weights
+    GGMLType       type        = GGMLType::UNKNOWN;
+
+    bool isValid() const noexcept {
+        return data != nullptr && rows > 0 && cols > 0 && n_slices > 0 &&
+               row_bytes > 0 && is_quant_type_supported(type);
+    }
+
+    const uint8_t* sliceData(uint32_t slice = 0) const noexcept {
+        if (!data || slice >= n_slices) return nullptr;
+        return data + static_cast<size_t>(slice) * slice_bytes;
+    }
+
+    uint64_t sliceFileOffset(uint32_t slice = 0) const noexcept {
+        return file_offset + static_cast<uint64_t>(slice) * slice_bytes;
+    }
+
+    QuantTensorView rowSlice(uint32_t start_row, uint32_t count) const noexcept {
+        QuantTensorView sub = *this;
+        if (!data || start_row + count > rows) {
+            sub.data = nullptr;
+            sub.rows = 0;
+            sub.n_bytes = 0;
+            return sub;
+        }
+        const uint64_t byte_delta = static_cast<uint64_t>(start_row) * row_bytes;
+        sub.data        = data + byte_delta;
+        sub.file_offset = file_offset + byte_delta;
+        sub.rows        = count;
+        sub.slice_bytes = static_cast<uint64_t>(count) * row_bytes;
+        sub.n_bytes     = sub.slice_bytes;
+        sub.n_slices    = 1;
+        return sub;
+    }
+};
+
+class MmapRegion;
+
 struct Qwen2LayerWeights {
     std::vector<float> attn_norm;       ///< [n_embd]
     std::vector<float> ffn_norm;        ///< [n_embd]
     std::vector<float> post_attn_norm;  ///< [n_embd] (Gemma 2 post-attention RMSNorm, optional)
     std::vector<float> post_ffn_norm;   ///< [n_embd] (Gemma 2 post-FFN RMSNorm, optional)
+    std::vector<float> attn_q_norm;     ///< [head_dim] (Qwen3 / Qwen3-MoE per-head Q RMSNorm, optional)
+    std::vector<float> attn_k_norm;     ///< [head_dim] (Qwen3 / Qwen3-MoE per-head K RMSNorm, optional)
 
+    // Dense or small-model F32 tensors (empty in quantized_mmap mode)
     std::vector<float> attn_q;          ///< [n_heads*head_dim, n_embd]  row-major
     std::vector<float> attn_k;          ///< [n_kv_heads*head_dim, n_embd]
     std::vector<float> attn_v;          ///< [n_kv_heads*head_dim, n_embd]
@@ -55,11 +107,37 @@ struct Qwen2LayerWeights {
     std::vector<float> ffn_up;          ///< [n_ff, n_embd]
     std::vector<float> ffn_down;        ///< [n_embd, n_ff]
 
-    bool isComplete() const {
-        return !attn_norm.empty() && !ffn_norm.empty()
-            && !attn_q.empty() && !attn_k.empty() && !attn_v.empty()
-            && !attn_out.empty()
-            && !ffn_gate.empty() && !ffn_up.empty() && !ffn_down.empty();
+    // MoE router weight [n_experts, n_embd] (always F32 — tiny ~1 MB/layer)
+    std::vector<float> ffn_gate_inp;
+
+    // Zero-copy quantized mmap views (populated whenever file is memory-mapped)
+    QuantTensorView attn_q_view;
+    QuantTensorView attn_k_view;
+    QuantTensorView attn_v_view;
+    QuantTensorView attn_out_view;
+    QuantTensorView ffn_gate_view;
+    QuantTensorView ffn_up_view;
+    QuantTensorView ffn_down_view;
+    QuantTensorView ffn_gate_exps_view; ///< [n_embd, n_ff_exp, n_experts]
+    QuantTensorView ffn_up_exps_view;   ///< [n_embd, n_ff_exp, n_experts]
+    QuantTensorView ffn_down_exps_view; ///< [n_ff_exp, n_embd, n_experts]
+
+    bool isComplete(bool is_moe = false) const {
+        const bool norms_ok = !attn_norm.empty() && !ffn_norm.empty();
+        const bool attn_ok  = (!attn_q.empty() || attn_q_view.isValid()) &&
+                              (!attn_k.empty() || attn_k_view.isValid()) &&
+                              (!attn_v.empty() || attn_v_view.isValid()) &&
+                              (!attn_out.empty() || attn_out_view.isValid());
+        if (!norms_ok || !attn_ok) return false;
+        if (is_moe) {
+            return !ffn_gate_inp.empty() &&
+                   ffn_gate_exps_view.isValid() &&
+                   ffn_up_exps_view.isValid() &&
+                   ffn_down_exps_view.isValid();
+        }
+        return (!ffn_gate.empty() || ffn_gate_view.isValid()) &&
+               (!ffn_up.empty()   || ffn_up_view.isValid())   &&
+               (!ffn_down.empty() || ffn_down_view.isValid());
     }
 };
 
@@ -67,53 +145,74 @@ using TransformerLayerWeights = Qwen2LayerWeights;
 
 class HydroXLModel {
 public:
-    HydroXLModel() = default;
-    ~HydroXLModel() = default;
+    HydroXLModel();
+    ~HydroXLModel();
 
     // Non-copyable (large weight tensors), movable
     HydroXLModel(const HydroXLModel&) = delete;
     HydroXLModel& operator=(const HydroXLModel&) = delete;
-    HydroXLModel(HydroXLModel&&) = default;
-    HydroXLModel& operator=(HydroXLModel&&) = default;
+    HydroXLModel(HydroXLModel&&) noexcept;
+    HydroXLModel& operator=(HydroXLModel&&) noexcept;
 
-    /// Load and dequantize all weights from a GGUF file.
-    /// Returns false on any error. lastError() contains the reason.
-    bool load(const std::string& path);
+    /// Load weights from a GGUF file.
+    /// Small/dense models keep dequantized FP32 vectors for full compatibility;
+    /// large (>=128 MiB), MoE, or prefer_quantized_mmap=true models keep 2D/3D
+    /// weights quantized in a zero-copy mmap region.
+    bool load(const std::string& path, bool prefer_quantized_mmap = false);
 
     bool isLoaded() const { return loaded_; }
+    bool isQuantizedMmap() const { return quantized_mmap_; }
 
     const Qwen2HParams&          hparams() const { return hparams_; }
     const std::vector<float>&    tokenEmbedding() const { return tok_embd_; }
+    const QuantTensorView&       tokenEmbeddingView() const { return tok_embd_view_; }
     const std::vector<float>&    outputNorm()    const { return output_norm_; }
     const std::vector<float>&    lmHead()        const { return lm_head_tied_ ? tok_embd_ : lm_head_; }
+    const QuantTensorView&       lmHeadView()    const { return lm_head_tied_ ? tok_embd_view_ : lm_head_view_; }
     bool                         isLmHeadTied()  const { return lm_head_tied_; }
     const Qwen2LayerWeights&     layer(uint32_t l) const { return layers_.at(l); }
+
+    /// Look up one token embedding row into out_embd[0..n_embd-1].
+    /// Works identically in both FP32 and zero-copy quantized mmap modes.
+    bool embedToken(uint32_t token_id, float* out_embd) const noexcept;
+
+    /// Mapped file base pointer and size (for zero-copy Metal buffer wrapping).
+    const uint8_t* mappedData() const noexcept;
+    size_t         mappedSize() const noexcept;
+    void           adviseResidency(bool full_prefetch) const noexcept;
 
     const std::string& path()      const { return path_; }
     std::string        lastError() const { return last_error_; }
 
-    // Memory footprint of all dequantized weights (bytes)
+    // Memory footprint of resident host weights + mapped file (bytes)
     size_t memoryBytes() const { return memory_bytes_; }
 
-    /// Phase 35: After HydroXLVulkanEngineAdapter uploads layer weights, output_norm,
-    /// and lm_head to device-local Vulkan buffers, release the duplicate host F32
-    /// copies while retaining token_embd and CPU-side biases/post-norms.
+    /// Phase 35/36: After uploading layer weights to GPU buffers, release
+    /// duplicate host-side F32 layer copies while retaining needed metadata.
     void releaseUploadedGpuWeights();
 
 private:
     bool loadHParams(GGUFLoader& gguf);
     bool loadTensor(GGUFLoader& gguf, const std::string& name,
                     uint64_t expected_elems, std::vector<float>& out);
+    bool mapQuantView(GGUFLoader& gguf, const std::string& name,
+                      uint32_t expected_rows, uint32_t expected_cols,
+                      uint32_t expected_slices, QuantTensorView& out);
 
     std::string path_;
     bool loaded_ = false;
+    bool quantized_mmap_ = false;
     bool lm_head_tied_ = false;
+    std::shared_ptr<MmapRegion> mmap_;
     std::vector<uint8_t> raw_buf_;
 
     Qwen2HParams hparams_;
-    std::vector<float> tok_embd_;     ///< [vocab_size * n_embd]
+    std::vector<float> tok_embd_;     ///< [vocab_size * n_embd] (dense/small mode)
     std::vector<float> output_norm_;  ///< [n_embd]
-    std::vector<float> lm_head_;      ///< [vocab_size * n_embd]
+    std::vector<float> lm_head_;      ///< [vocab_size * n_embd] (dense/small mode)
+
+    QuantTensorView tok_embd_view_;
+    QuantTensorView lm_head_view_;
 
     std::vector<Qwen2LayerWeights> layers_;
 

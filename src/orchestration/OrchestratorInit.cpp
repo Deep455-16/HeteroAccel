@@ -26,16 +26,17 @@ void register_default_backends(EngineOrchestrator& orch, const HardwareDetector&
     cpu.backend_id = "hydroxl_cpu";
     cpu.backend_family = "CPU";
     cpu.engine_family = "HydroXL";
-    cpu.supported_quant_types = {0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15};
+    cpu.supported_quant_types = {0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 20, 23};
     cpu.supported_arch = {
-        "llama", "qwen2", "qwen2_vl",
+        "llama", "qwen2", "qwen2_vl", "qwen3", "qwen3moe",
         "mistral", "mistral3",
         "phi2", "phi3",
         "gemma", "gemma2"
     };
     cpu.supported_ops = {"matvec", "rmsnorm", "rope", "attention", "softmax", "elemwise", "swiglu", "geglu", "dequant"};
-    cpu.supported_dtypes = {"F32", "F16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K"};
-    cpu.execution_features = {"streaming", "cancellation", "time_budget", "stop_sequences", "thread_pool"};
+    cpu.supported_dtypes = {"F32", "F16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ4_NL", "IQ4_XS"};
+    cpu.execution_features = {"streaming", "cancellation", "time_budget", "stop_sequences", "thread_pool", "mmap_quantized"};
+    cpu.uses_quantized_weights = true;
     cpu.requires_cuda = false;
     cpu.requires_vulkan = false;
     cpu.requires_metal = false;
@@ -56,7 +57,7 @@ void register_default_backends(EngineOrchestrator& orch, const HardwareDetector&
         // routes natively to CPU orchestrator target.
         vk.supported_quant_types = {0, 1, 7, 8};
         vk.supported_arch = {
-            "llama", "qwen2", "qwen2_vl",
+            "llama", "qwen2", "qwen2_vl", "qwen3", "qwen3moe",
             "mistral", "mistral3",
             "phi2", "phi3",
             "gemma", "gemma2"
@@ -85,25 +86,26 @@ void register_default_backends(EngineOrchestrator& orch, const HardwareDetector&
         hmtl.backend_id = "hydroxl_metal";
         hmtl.backend_family = "Metal";
         hmtl.engine_family = "HydroXL";
-        hmtl.supported_quant_types = {0, 1, 7, 8};
+        hmtl.supported_quant_types = {0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 20, 23};
         hmtl.supported_arch = {
-            "llama", "qwen2", "qwen2_vl",
+            "llama", "qwen2", "qwen2_vl", "qwen3", "qwen3moe",
             "mistral", "mistral3",
             "phi2", "phi3",
             "gemma", "gemma2"
         };
-        hmtl.supported_ops = {"matvec", "rmsnorm", "elemwise", "swiglu", "geglu", "softmax"};
-        hmtl.supported_dtypes = {"F32", "F16", "Q5_1", "Q8_0"};
-        hmtl.execution_features = {"streaming", "cancellation", "time_budget", "msl_compute", "unified_memory_zero_copy"};
+        hmtl.supported_ops = {"matvec", "rmsnorm", "rope", "attention", "softmax", "elemwise", "swiglu", "geglu", "dequant"};
+        hmtl.supported_dtypes = {"F32", "F16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ4_NL", "IQ4_XS"};
+        hmtl.execution_features = {"streaming", "cancellation", "time_budget", "msl_compute", "unified_memory_zero_copy", "mmap_quantized", "moe_routing"};
         hmtl.requires_metal = true;
+        hmtl.uses_quantized_weights = true;
         hmtl.target_device_index = (mdev && mdev->metal_device_index >= 0) ? mdev->metal_device_index : 0;
         hmtl.supports_unified_memory = mdev ? mdev->is_unified_memory : true;
         hmtl.min_vram_bytes = 0;
         hmtl.min_ram_bytes = 512 * 1024 * 1024;
-        hmtl.relative_throughput = 3.5f;
-        hmtl.init_cost_ms = 350.0f;
+        hmtl.relative_throughput = 5.0f;
+        hmtl.init_cost_ms = 300.0f;
         hmtl.estimated_transfer_overhead_ms = 0.0;
-        hmtl.priority = 24;
+        hmtl.priority = 27;
         orch.register_backend(hmtl);
     }
 

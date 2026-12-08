@@ -398,12 +398,21 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
     };
 
     auto& info = r.info;
+    const bool is_qwen3     = (arch == "qwen3");
+    const bool is_qwen3_moe = (arch == "qwen3moe");
     info.n_embd    = required("embedding_length", 896);
     info.n_heads   = required("attention.head_count", 14);
     info.n_layers  = required("block_count", 24);
-    info.n_ff      = required("feed_forward_length", 4864);
+    info.n_ff      = is_qwen3_moe
+                         ? u32("feed_forward_length", 0, nullptr)
+                         : required("feed_forward_length", 4864);
     info.n_kv_heads = u32("attention.head_count_kv", qwen_fallback ? 2u : info.n_heads, nullptr);
-    info.context_length = u32("context_length", qwen_fallback ? 32768u : 4096u, nullptr);
+    info.context_length = u32("context_length", (qwen_fallback || is_qwen3 || is_qwen3_moe) ? 32768u : 4096u, nullptr);
+
+    const uint32_t n_experts      = is_qwen3_moe ? u32("expert_count", 0, nullptr) : 0;
+    const uint32_t n_experts_used = is_qwen3_moe ? u32("expert_used_count", 0, nullptr) : 0;
+    const uint32_t n_ff_exp       = is_qwen3_moe ? u32("expert_feed_forward_length", 0, nullptr) : 0;
+    if (is_qwen3_moe && info.n_ff == 0) info.n_ff = n_ff_exp;
 
     uint32_t head_dim = info.n_heads ? info.n_embd / info.n_heads : 0;
     head_dim = u32("attention.key_length", head_dim, nullptr);
@@ -422,7 +431,8 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
 
     bool hparams_ok = arch_entry != nullptr;
     if (arch_entry) {
-        if (info.n_embd == 0 || info.n_heads == 0 || info.n_layers == 0 || info.n_ff == 0 || vocab == 0) {
+        if (info.n_embd == 0 || info.n_heads == 0 || info.n_layers == 0 ||
+            (!is_qwen3_moe && info.n_ff == 0) || vocab == 0) {
             hparams_ok = false;
             if (!r.firstError("hydroxl")) {
                 c.add("HPARAM_INVALID", Severity::ERR, "hydroxl",
@@ -431,6 +441,13 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
                           ", ff=" + std::to_string(info.n_ff) + ", vocab=" + std::to_string(vocab) + ").",
                       "The model metadata is incomplete or corrupt. Re-export the model.");
             }
+        } else if (is_qwen3_moe && (n_experts < 2 || n_experts_used == 0 || n_experts_used > n_experts || n_ff_exp == 0)) {
+            hparams_ok = false;
+            c.add("HPARAM_INVALID", Severity::ERR, "hydroxl",
+                  "Invalid MoE hyperparameters (expert_count=" + std::to_string(n_experts) +
+                      ", expert_used_count=" + std::to_string(n_experts_used) +
+                      ", expert_feed_forward_length=" + std::to_string(n_ff_exp) + ").",
+                  "The qwen3moe GGUF metadata is incomplete or inconsistent.");
         } else if (info.n_kv_heads == 0 || info.n_heads % info.n_kv_heads != 0) {
             hparams_ok = false;
             c.add("HPARAM_INVALID", Severity::ERR, "hydroxl",
@@ -477,7 +494,7 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
             if (!hydroxl::is_quant_type_supported(t.type)) {
                 c.add("QUANT_UNSUPPORTED", Severity::ERR, "hydroxl",
                       "Tensor '" + name + "' uses unsupported type " + typeName(static_cast<uint32_t>(t.type)) + ".",
-                      "HydroXL decodes F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q2_K..Q8_K. Re-quantize the model to one of those, or use llama.cpp.");
+                      "HydroXL decodes F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K..Q8_K, IQ4_NL and IQ4_XS. Re-quantize the model or use llama.cpp.");
             } else {
                 const uint32_t bs = hydroxl::ggml_type_block_size(t.type);
                 if (bs && n % bs != 0) {
@@ -511,6 +528,10 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
             const std::string b = "blk." + std::to_string(l) + ".";
             need(b + "attn_norm.weight", E, true);
             need(b + "ffn_norm.weight", E, true);
+            if (is_qwen3 || is_qwen3_moe) {
+                need(b + "attn_q_norm.weight", head_dim, true);
+                need(b + "attn_k_norm.weight", head_dim, true);
+            }
             if (tmap.count(b + "attn_q.weight")) {
                 need(b + "attn_q.weight", q_rows * E, true);
                 need(b + "attn_k.weight", kv_rows * E, true);
@@ -523,17 +544,26 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
                       "The model uses an unsupported attention tensor layout. Re-export it, or use llama.cpp.");
             }
             need(b + "attn_output.weight", q_rows * E, true);
-            if (tmap.count(b + "ffn_gate.weight")) {
-                need(b + "ffn_gate.weight", ff_in, true);
-                need(b + "ffn_up.weight", ff_in, true);
-            } else if (tmap.count(b + "ffn_up.weight")) {
-                need(b + "ffn_up.weight", 2 * ff_in, true);
+            if (is_qwen3_moe) {
+                const uint64_t exp_in  = static_cast<uint64_t>(n_ff_exp) * E * n_experts;
+                const uint64_t exp_out = static_cast<uint64_t>(E) * n_ff_exp * n_experts;
+                need(b + "ffn_gate_inp.weight", static_cast<uint64_t>(n_experts) * E, true);
+                need(b + "ffn_gate_exps.weight", exp_in, true);
+                need(b + "ffn_up_exps.weight", exp_in, true);
+                need(b + "ffn_down_exps.weight", exp_out, true);
             } else {
-                c.add("TENSOR_MISSING", Severity::ERR, "hydroxl",
-                      "Layer " + std::to_string(l) + " has neither ffn_gate+ffn_up nor a fused ffn_up tensor.",
-                      "The model uses an unsupported FFN tensor layout. Re-export it, or use llama.cpp.");
+                if (tmap.count(b + "ffn_gate.weight")) {
+                    need(b + "ffn_gate.weight", ff_in, true);
+                    need(b + "ffn_up.weight", ff_in, true);
+                } else if (tmap.count(b + "ffn_up.weight")) {
+                    need(b + "ffn_up.weight", 2 * ff_in, true);
+                } else {
+                    c.add("TENSOR_MISSING", Severity::ERR, "hydroxl",
+                          "Layer " + std::to_string(l) + " has neither ffn_gate+ffn_up nor a fused ffn_up tensor.",
+                          "The model uses an unsupported FFN tensor layout. Re-export it, or use llama.cpp.");
+                }
+                need(b + "ffn_down.weight", ff_in, true);
             }
-            need(b + "ffn_down.weight", ff_in, true);
         }
     }
 
@@ -565,16 +595,24 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
         const uint32_t ctx_eff = opt.requested_ctx ? opt.requested_ctx
                                                    : std::min<uint32_t>(info.context_length ? info.context_length : 2048, 2048);
         const uint64_t kv_elems = 2ull * info.n_layers * info.n_kv_heads * head_dim * ctx_eff;
-        r.estimated_hydroxl_bytes = f32_bytes + max_raw + kv_elems * 4;
+        const bool quant_mmap = is_qwen3_moe || (r.info.file_size_bytes >= (128ull << 20));
+        if (quant_mmap) {
+            const uint64_t f32_aux = static_cast<uint64_t>(info.n_layers) *
+                                     (info.n_embd * 2ull + head_dim * 2ull + n_experts * info.n_embd) * 4ull;
+            r.estimated_hydroxl_bytes = r.info.file_size_bytes + f32_aux + kv_elems * 2 + (128ull << 20);
+        } else {
+            r.estimated_hydroxl_bytes = f32_bytes + max_raw + kv_elems * 4;
+        }
         r.estimated_llamacpp_bytes = r.info.file_size_bytes + kv_elems * 2 + (256ull << 20);
 
         if (opt.available_ram_bytes > 0) {
             const std::string avail = humanBytes(opt.available_ram_bytes);
             if (r.estimated_hydroxl_bytes > opt.available_ram_bytes) {
                 c.add("MEMORY_INSUFFICIENT", Severity::ERR, "hydroxl",
-                      "HydroXL needs about " + humanBytes(r.estimated_hydroxl_bytes) + " (weights expand to F32) but only " +
-                          avail + " is available.",
-                      "Use llama.cpp (it keeps weights quantized), pick a smaller or more compressed model, or free memory.");
+                      "HydroXL needs about " + humanBytes(r.estimated_hydroxl_bytes) +
+                          (quant_mmap ? " (quantized mmap + KV cache)" : " (weights expand to F32)") +
+                          " but only " + avail + " is available.",
+                      "Pick a smaller or more compressed model, reduce --n-ctx, or free memory.");
             } else if (r.estimated_hydroxl_bytes > opt.available_ram_bytes / 10 * 8) {
                 c.add("MEMORY_TIGHT", Severity::WARNING, "hydroxl",
                       "HydroXL needs about " + humanBytes(r.estimated_hydroxl_bytes) + " of " + avail + " available.", "");

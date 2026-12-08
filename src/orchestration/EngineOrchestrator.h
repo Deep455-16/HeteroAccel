@@ -27,6 +27,7 @@ public:
         int quant_type = 0;           // GGML type ID
         size_t model_size_bytes = 0;
         size_t n_ctx = 512;
+        int context_size_override = 0; // >0 overrides engine adapter default context window
         bool prefer_latency = false;  // true = minimize TTFT, false = maximize throughput
         bool allow_cpu_fallback = true;
         std::string forced_backend;   // empty = auto-select

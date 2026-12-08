@@ -2,6 +2,9 @@
 // HeteroAccel Phase 24: Native Streaming and Intelligent Runtime Resource Management
 
 #define _CRT_SECURE_NO_WARNINGS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "heteroaccel/heteroaccel.h"
 
 #include "orchestration/EngineOrchestrator.h"
@@ -14,7 +17,11 @@
 #include "hydroxl/HydroXLTokenizer.h"
 #include "hydroxl/GGUFLoader.h"
 #include "collaboration/CollaborativeExecutionOrchestrator.h"
+#include "compat/ModelValidator.h"
 #include "generation/GenerationBudget.h"
+#include "generation/PromptTemplates.h"
+#include "hardware/MemoryTelemetry.h"
+#include "hydroxl/MetalExecutionTelemetry.h"
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +86,8 @@ struct HaSession_ {
     std::string last_error_message;
     std::string last_telemetry_report;
     std::string last_query_category;
+    agr::hydroxl::ExecutionTransparencyReport last_transparency;
+    std::string last_transparency_json;
     agr::collaboration::CollaborativeExecutionOrchestrator collab_orch;
 };
 
@@ -220,6 +229,7 @@ HaModel ha_model_load(HaRuntime rt, const char* path, HaError* err_out) {
         if (n_kv_heads == 0) n_kv_heads = loader.kvUInt32("qwen2.attention.head_count_kv", 2);
 
         uint32_t n_ff       = loader.kvUInt32(arch + ".feed_forward_length", 0);
+        if (n_ff == 0 && arch == "qwen3moe") n_ff = loader.kvUInt32(arch + ".expert_feed_forward_length", 768);
         if (n_ff == 0) n_ff = loader.kvUInt32("qwen2.feed_forward_length", 4864);
 
         auto* model = new HaModel_();
@@ -464,6 +474,7 @@ HaResult ha_infer(HaSession session, const HaInferParams* params) {
 
         session->last_output_text = std::move(inf_res.output_text);
         session->last_output_token_ids = std::move(inf_res.output_token_ids);
+        session->last_transparency = inf_res.transparency;
         session->last_error_message.clear();
 
         res.output_text = const_cast<char*>(session->last_output_text.c_str());
@@ -581,6 +592,7 @@ HaError ha_infer_stream(HaSession session, const HaInferParams* params,
             session->last_backend_used = inf_res.backend_used;
             session->last_output_text = std::move(inf_res.output_text);
             session->last_output_token_ids = std::move(inf_res.output_token_ids);
+            session->last_transparency = inf_res.transparency;
 
             // Record perf if available
             if (session->model && session->model->rt && inf_res.tokens_per_second > 0.0f) {
@@ -632,6 +644,7 @@ HaError ha_infer_stream(HaSession session, const HaInferParams* params,
 
         session->last_output_text = std::move(inf_res.output_text);
         session->last_output_token_ids = std::move(inf_res.output_token_ids);
+        session->last_transparency = inf_res.transparency;
 
         if (session->model && session->model->tokenizer && session->model->tokenizer->isLoaded()
             && !session->last_output_token_ids.empty()) {
@@ -824,4 +837,458 @@ HaCollaborateResult ha_collaborate(HaSession session, const HaCollaborateParams*
     HaCollaborateResult res = {};
     ha_collaborate_stream(session, params, nullptr, nullptr, &res);
     return res;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 38: Additive Hardware Capabilities, Telemetry, Validation & Ex APIs
+// ---------------------------------------------------------------------------
+
+namespace {
+
+inline void copyCStr(char* dst, size_t dst_sz, const std::string& src) {
+    if (!dst || dst_sz == 0) return;
+    const size_t n = std::min(src.size(), dst_sz - 1);
+    if (n > 0) std::memcpy(dst, src.data(), n);
+    dst[n] = '\0';
+}
+
+inline int pressureToInt(agr::SystemMemoryPressure p) {
+    switch (p) {
+        case agr::SystemMemoryPressure::WARNING:  return 1;
+        case agr::SystemMemoryPressure::CRITICAL: return 2;
+        default:                                  return 0;
+    }
+}
+
+std::string formatPromptEx(const std::string& arch, const HaInferParamsEx* params,
+                           bool& parse_special_out, std::vector<std::string>& extra_stops_out) {
+    parse_special_out = false;
+    std::string raw = (params && params->prompt) ? params->prompt : "";
+    if (!params || !params->use_chat_template) return raw;
+
+    const auto fam = agr::generation::familyForArchitecture(arch);
+    if (fam == agr::generation::TemplateFamily::CHATML) {
+        std::ostringstream oss;
+        if (params->system_prompt && params->system_prompt[0] != '\0') {
+            oss << "<|im_start|>system\n" << params->system_prompt << "<|im_end|>\n";
+        }
+        oss << "<|im_start|>user\n" << raw << "<|im_end|>\n<|im_start|>assistant\n";
+        if (params->no_think) {
+            oss << "<think>\n\n</think>\n\n";
+        }
+        parse_special_out = true;
+        extra_stops_out.push_back("<|im_end|>");
+        return oss.str();
+    }
+    return raw;
+}
+
+} // namespace
+
+HaError ha_backend_get_capabilities(HaRuntime rt, int index, HaBackendCapabilities* out) {
+    if (!rt || !out) return HA_ERR_INVALID_ARG;
+    std::memset(out, 0, sizeof(*out));
+    if (index < 0 || static_cast<size_t>(index) >= rt->backends.size()) {
+        return HA_ERR_INVALID_ARG;
+    }
+    try {
+        const auto& b = rt->backends[static_cast<size_t>(index)];
+        copyCStr(out->id, sizeof(out->id), b.id);
+        out->available = b.available;
+        out->is_gpu = (b.id != "hydroxl_cpu") ? 1 : 0;
+        out->supports_fp16 = 1;
+        out->supports_quantized_mmap = (b.id == "hydroxl_metal" || b.id == "hydroxl_cpu" ||
+                                        b.id == "metal" || b.id == "llamacpp_metal") ? 1 : 0;
+        out->supports_op_trace = (b.id == "hydroxl_metal" || b.id == "metal" || b.id == "llamacpp_metal") ? 1 : 0;
+
+        auto& hw = agr::orchestration::HardwareDetector::instance();
+        hw.detect();
+
+        if (b.id == "hydroxl_metal" || b.id == "metal" || b.id == "llamacpp_metal") {
+            const auto* gpu = hw.best_metal_gpu();
+            copyCStr(out->architecture, sizeof(out->architecture), "metal");
+            out->supports_int4 = 1;
+            if (gpu) {
+                copyCStr(out->name, sizeof(out->name), gpu->name);
+                out->unified_memory = gpu->is_unified_memory ? 1 : 0;
+                out->total_memory_bytes = gpu->system_ram_bytes > 0 ? gpu->system_ram_bytes : gpu->vram_bytes;
+                out->recommended_max_working_set_bytes = gpu->vram_bytes;
+                out->compute_units = static_cast<int>(gpu->compute_units);
+            } else {
+                copyCStr(out->name, sizeof(out->name), "Apple Metal GPU");
+            }
+        } else if (b.id == "vulkan" || b.id == "hydroxl_vulkan") {
+            const auto* gpu = hw.best_vulkan_gpu();
+            copyCStr(out->architecture, sizeof(out->architecture), "vulkan");
+            out->supports_int4 = 0;
+            if (gpu) {
+                copyCStr(out->name, sizeof(out->name), gpu->vulkan_device_name.empty() ? gpu->name : gpu->vulkan_device_name);
+                out->unified_memory = gpu->is_unified_memory ? 1 : 0;
+                out->total_memory_bytes = gpu->vram_bytes;
+                out->recommended_max_working_set_bytes = gpu->vram_bytes;
+                out->compute_units = static_cast<int>(gpu->compute_units);
+            } else {
+                copyCStr(out->name, sizeof(out->name), "Vulkan Compute GPU");
+            }
+        } else if (b.id == "cuda") {
+            const auto* gpu = hw.best_cuda_gpu();
+            copyCStr(out->architecture, sizeof(out->architecture), "cuda");
+            out->supports_int4 = 1;
+            if (gpu) {
+                copyCStr(out->name, sizeof(out->name), gpu->name);
+                out->unified_memory = gpu->is_unified_memory ? 1 : 0;
+                out->total_memory_bytes = gpu->cuda_total_bytes > 0 ? gpu->cuda_total_bytes : gpu->vram_bytes;
+                out->recommended_max_working_set_bytes = out->total_memory_bytes;
+                out->compute_units = static_cast<int>(gpu->compute_units);
+            } else {
+                copyCStr(out->name, sizeof(out->name), "NVIDIA CUDA GPU");
+            }
+        } else {
+            copyCStr(out->architecture, sizeof(out->architecture), "cpu");
+            copyCStr(out->name, sizeof(out->name), "Host CPU (HydroXL / llama.cpp)");
+            out->supports_int4 = 1;
+            out->unified_memory = 1;
+            const auto sys = agr::MemoryTelemetry::captureSystem();
+            out->total_memory_bytes = sys.total_physical_bytes;
+            out->recommended_max_working_set_bytes = sys.available_reclaimable_bytes;
+            out->compute_units = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+        }
+        return HA_OK;
+    } catch (...) {
+        return HA_ERR_INTERNAL;
+    }
+}
+
+HaError ha_system_memory_query(HaSystemMemoryInfo* out) {
+    if (!out) return HA_ERR_INVALID_ARG;
+    std::memset(out, 0, sizeof(*out));
+    try {
+        const auto sys = agr::MemoryTelemetry::captureSystem();
+        const auto proc = agr::MemoryTelemetry::captureProcess();
+        out->total_physical_bytes = sys.total_physical_bytes;
+        out->available_reclaimable_bytes = sys.available_reclaimable_bytes;
+        out->free_bytes = sys.free_bytes;
+        out->swap_total_bytes = sys.swap_total_bytes;
+        out->swap_used_bytes = sys.swap_used_bytes;
+        out->process_rss_bytes = proc.resident_rss_bytes;
+        out->process_peak_rss_bytes = proc.peak_resident_rss_bytes;
+        out->process_phys_footprint_bytes = proc.phys_footprint_bytes;
+        out->pressure_level = pressureToInt(sys.pressure);
+        return HA_OK;
+    } catch (...) {
+        return HA_ERR_INTERNAL;
+    }
+}
+
+HaError ha_model_validate_path(const char* path, int use_hydroxl, HaValidationInfo* out) {
+    if (!path || path[0] == '\0' || !out) return HA_ERR_INVALID_ARG;
+    std::memset(out, 0, sizeof(*out));
+    try {
+        auto rep = agr::compat::validateModelFile(path);
+        const std::string engine_key = use_hydroxl ? "hydroxl_metal" : "llamacpp";
+        out->valid = rep.hasErrors() ? 0 : 1;
+        out->hydroxl_supported = (rep.usableBy("hydroxl_metal") || rep.usableBy("hydroxl_cpu")) ? 1 : 0;
+        out->llamacpp_supported = rep.usableBy("llamacpp") ? 1 : 0;
+        copyCStr(out->architecture, sizeof(out->architecture), rep.info.architecture);
+        copyCStr(out->chat_family, sizeof(out->chat_family), rep.info.chat_family);
+        std::string dominant_q;
+        uint32_t dominant_cnt = 0;
+        for (const auto& kv : rep.info.quant_histogram) {
+            if (kv.second >= dominant_cnt && kv.first != "F32") {
+                dominant_cnt = kv.second;
+                dominant_q = kv.first;
+            }
+        }
+        if (dominant_q.empty() && !rep.info.quant_histogram.empty()) {
+            dominant_q = rep.info.quant_histogram.begin()->first;
+        }
+        copyCStr(out->quantization, sizeof(out->quantization), dominant_q);
+        out->file_size_bytes = rep.info.file_size_bytes;
+        out->estimated_hydroxl_bytes = rep.estimated_hydroxl_bytes;
+        out->estimated_llamacpp_bytes = rep.estimated_llamacpp_bytes;
+        const auto* first_err = rep.firstError(use_hydroxl ? "hydroxl" : "llamacpp");
+        if (first_err) {
+            copyCStr(out->error_summary, sizeof(out->error_summary),
+                     "[" + first_err->code + "] " + first_err->message);
+        } else {
+            const auto* v = rep.verdict(engine_key);
+            if (v && !v->usable && !v->reason.empty()) {
+                copyCStr(out->error_summary, sizeof(out->error_summary), v->reason);
+            }
+        }
+        return HA_OK;
+    } catch (...) {
+        return HA_ERR_INTERNAL;
+    }
+}
+
+HaError ha_model_assess_memory(HaRuntime /*rt*/, const char* path, uint32_t n_ctx, HaMemoryAssessment* out) {
+    if (!path || path[0] == '\0' || !out) return HA_ERR_INVALID_ARG;
+    std::memset(out, 0, sizeof(*out));
+    try {
+        auto rep = agr::compat::validateModelFile(path);
+        if (rep.info.file_size_bytes == 0) {
+            copyCStr(out->summary, sizeof(out->summary), "Model file invalid or unreadable");
+            return HA_ERR_MODEL_LOAD;
+        }
+        const uint32_t ctx = (n_ctx > 0) ? n_ctx : 2048u;
+        const uint32_t hd = (rep.info.n_heads > 0 && rep.info.n_embd >= rep.info.n_heads)
+                                ? (rep.info.n_embd / rep.info.n_heads) : 128u;
+        const uint64_t kv_bytes = 2ULL * std::max(1u, rep.info.n_layers) *
+                                  std::max(1u, rep.info.n_kv_heads) * ctx * hd * sizeof(uint16_t);
+        auto& hw = agr::orchestration::HardwareDetector::instance();
+        hw.detect();
+        const auto* mtl = hw.best_metal_gpu();
+
+        agr::ModelMemoryInputs minp;
+        minp.file_size_bytes = rep.info.file_size_bytes;
+        minp.quantized_mmap_virtual_bytes = rep.info.file_size_bytes;
+        minp.uploaded_f32_bytes = std::max<uint64_t>(4ULL << 20, rep.info.n_layers * rep.info.n_embd * 16ULL);
+        minp.kv_cache_bytes = kv_bytes;
+        minp.scratch_bytes = 96ULL << 20;
+        minp.active_weights_per_token_bytes =
+            (rep.info.architecture.find("moe") != std::string::npos)
+                ? std::max<uint64_t>(rep.info.file_size_bytes / 6ULL, 256ULL << 20)
+                : rep.info.file_size_bytes;
+        minp.gpu_recommended_working_set_bytes = mtl ? mtl->vram_bytes : 0ULL;
+        minp.unified_memory = mtl ? mtl->is_unified_memory : true;
+
+        const auto f = agr::MemoryTelemetry::assessFeasibility(minp);
+        out->file_size_bytes = f.file_size_bytes;
+        out->quantized_mmap_virtual_bytes = f.quantized_mmap_virtual_bytes;
+        out->kv_cache_bytes = f.kv_cache_bytes;
+        out->scratch_bytes = f.scratch_bytes;
+        out->active_weights_per_token_bytes = f.active_weights_per_token_bytes;
+        out->minimum_execution_bytes = f.minimum_execution_bytes;
+        out->full_residency_working_set_bytes = f.full_residency_working_set_bytes;
+        out->host_available_bytes = f.host_available_bytes;
+        out->gpu_recommended_working_set_bytes = f.gpu_recommended_working_set_bytes;
+        out->loadable = f.loadable ? 1 : 0;
+        out->execution_feasible = f.execution_feasible ? 1 : 0;
+        out->full_residency_feasible = f.full_residency_feasible ? 1 : 0;
+        out->performance_feasible = f.performance_feasible ? 1 : 0;
+        out->recommended_prefill_batch = f.recommended_prefill_batch;
+        out->pressure_level = pressureToInt(f.pressure);
+        copyCStr(out->summary, sizeof(out->summary), f.summary);
+        return HA_OK;
+    } catch (...) {
+        return HA_ERR_INTERNAL;
+    }
+}
+
+HaSession ha_session_create_ex(HaModel model, const HaSessionOptions* opts, HaError* err_out) {
+    if (err_out) *err_out = HA_OK;
+    if (!model || model->path.empty()) {
+        if (err_out) *err_out = HA_ERR_INVALID_ARG;
+        return nullptr;
+    }
+    try {
+        agr::orchestration::EngineOrchestrator::SelectionRequest sel_req;
+        sel_req.model_path = model->path;
+        sel_req.model_arch = model->arch;
+        sel_req.quant_type = model->quant_type;
+        sel_req.model_size_bytes = model->model_size_bytes;
+        const uint32_t req_ctx = (opts && opts->n_ctx > 0)
+                                     ? opts->n_ctx
+                                     : ((model->context_length > 0) ? (std::min)(model->context_length, 2048u) : 512u);
+        sel_req.n_ctx = req_ctx;
+        sel_req.context_size_override = static_cast<int>(req_ctx);
+        sel_req.prefer_latency = false;
+        sel_req.allow_cpu_fallback = opts ? (opts->allow_cpu_fallback != 0) : true;
+        if (opts && opts->backend_override && opts->backend_override[0] != '\0') {
+            std::string b = opts->backend_override;
+            if (b == "cpu") b = "hydroxl_cpu";
+            else if (b == "vulkan") b = "hydroxl_vulkan";
+            sel_req.forced_backend = b;
+        }
+        sel_req.n_layers = model->n_layers;
+        sel_req.n_embd = model->n_embd;
+        sel_req.n_heads = model->n_heads;
+        sel_req.n_kv_heads = model->n_kv_heads;
+        sel_req.n_ff = model->n_ff;
+        sel_req.vocab_size = model->vocab_size;
+
+        auto& orch = agr::orchestration::EngineOrchestrator::instance();
+        auto sel_res = orch.select_backend(sel_req);
+
+        std::string create_err;
+        auto engine = orch.create_engine(sel_res, sel_req, create_err);
+        if (!engine && sel_req.allow_cpu_fallback) {
+            auto cpu_engine = std::make_shared<agr::orchestration::HydroXLCpuEngineAdapter>();
+            std::string cpu_err;
+            if (cpu_engine->initialize(model->path, cpu_err)) {
+                engine = cpu_engine;
+            }
+        }
+        if (!engine || !engine->is_ready()) {
+            if (err_out) *err_out = HA_ERR_NO_BACKEND;
+            return nullptr;
+        }
+
+        auto* session = new HaSession_();
+        session->model = model;
+        session->engine = engine;
+        session->last_backend_used = engine->backend_id();
+        return session;
+    } catch (const std::bad_alloc&) {
+        if (err_out) *err_out = HA_ERR_OOM;
+        return nullptr;
+    } catch (...) {
+        if (err_out) *err_out = HA_ERR_INTERNAL;
+        return nullptr;
+    }
+}
+
+HaError ha_infer_stream_ex(HaSession session,
+                           const HaInferParamsEx* params,
+                           HaTokenCallback cb,
+                           void* user_data,
+                           HaResult* result_out) {
+    HaResult local_res = {};
+    local_res.error = HA_OK;
+    if (!session || !session->engine || !params || !params->prompt) {
+        local_res.error = HA_ERR_INVALID_ARG;
+        local_res.error_message = "Invalid session or parameters";
+        if (result_out) *result_out = local_res;
+        return HA_ERR_INVALID_ARG;
+    }
+
+    std::lock_guard<std::mutex> lock(session->mutex);
+    session->cancelled.store(false);
+
+    try {
+        agr::orchestration::InferenceRequest req;
+        bool parse_special = false;
+        std::vector<std::string> extra_stops;
+        const std::string arch = session->model ? session->model->arch : "";
+        req.prompt = formatPromptEx(arch, params, parse_special, extra_stops);
+        req.max_new_tokens = params->max_tokens > 0 ? params->max_tokens : 64;
+        req.temperature = params->temperature;
+        req.top_p = params->top_p > 0.0f ? params->top_p : 0.95f;
+        req.repeat_penalty = params->repeat_penalty > 0.0f ? params->repeat_penalty : 1.0f;
+        req.parse_special = parse_special;
+        req.stop_sequences = std::move(extra_stops);
+        req.stream = (cb != nullptr);
+        req.cancel_flag = &session->cancelled;
+        req.collect_op_trace = (params->collect_op_trace != 0);
+
+        agr::orchestration::InferenceResult inf_res;
+        bool ok = false;
+        if (cb && session->engine->supports_streaming()) {
+            ok = session->engine->run_stream(req, [session, cb, user_data](const std::string& tok, int tid) -> bool {
+                if (session->cancelled.load()) return false;
+                return cb(tok.c_str(), tid, user_data) == 0;
+            }, inf_res);
+        } else {
+            inf_res = session->engine->run(req);
+            ok = inf_res.success;
+            if (ok && cb && !inf_res.output_text.empty()) {
+                cb(inf_res.output_text.c_str(),
+                   inf_res.output_token_ids.empty() ? 0 : inf_res.output_token_ids[0],
+                   user_data);
+            }
+        }
+
+        session->last_backend_used = inf_res.backend_used;
+        session->last_transparency = inf_res.transparency;
+        if (!ok || !inf_res.success) {
+            session->last_error_message = inf_res.error.empty() ? "Inference failed" : inf_res.error;
+            session->last_output_text.clear();
+            session->last_output_token_ids.clear();
+            local_res.error = HA_ERR_INFERENCE;
+            local_res.error_message = session->last_error_message.c_str();
+            local_res.backend_used = session->last_backend_used.c_str();
+            local_res.gpu_used = inf_res.gpu_used ? 1 : 0;
+            if (result_out) *result_out = local_res;
+            return HA_ERR_INFERENCE;
+        }
+
+        session->last_output_text = std::move(inf_res.output_text);
+        session->last_output_token_ids = std::move(inf_res.output_token_ids);
+        session->last_error_message.clear();
+
+        local_res.output_text = const_cast<char*>(session->last_output_text.c_str());
+        local_res.output_token_ids = session->last_output_token_ids.empty() ? nullptr : session->last_output_token_ids.data();
+        local_res.n_output_tokens = static_cast<int>(session->last_output_token_ids.size());
+        local_res.n_prompt_tokens = inf_res.prompt_tokens;
+        local_res.tokens_per_second = inf_res.tokens_per_second;
+        local_res.gpu_used = inf_res.gpu_used ? 1 : 0;
+        local_res.backend_used = session->last_backend_used.c_str();
+        local_res.error = HA_OK;
+        local_res.error_message = "";
+        if (result_out) *result_out = local_res;
+        return HA_OK;
+    } catch (const std::bad_alloc&) {
+        session->last_error_message = "Out of memory during inference";
+        local_res.error = HA_ERR_OOM;
+        local_res.error_message = session->last_error_message.c_str();
+        if (result_out) *result_out = local_res;
+        return HA_ERR_OOM;
+    } catch (const std::exception& e) {
+        session->last_error_message = e.what();
+        local_res.error = HA_ERR_INTERNAL;
+        local_res.error_message = session->last_error_message.c_str();
+        if (result_out) *result_out = local_res;
+        return HA_ERR_INTERNAL;
+    } catch (...) {
+        session->last_error_message = "Unknown error during inference";
+        local_res.error = HA_ERR_INTERNAL;
+        local_res.error_message = session->last_error_message.c_str();
+        if (result_out) *result_out = local_res;
+        return HA_ERR_INTERNAL;
+    }
+}
+
+HaResult ha_infer_ex(HaSession session, const HaInferParamsEx* params) {
+    HaResult res = {};
+    ha_infer_stream_ex(session, params, nullptr, nullptr, &res);
+    return res;
+}
+
+HaError ha_session_last_telemetry(HaSession session,
+                                  HaExecutionTelemetry* out,
+                                  char* json_buf,
+                                  size_t json_buf_size) {
+    if (!session) return HA_ERR_INVALID_ARG;
+    try {
+        const auto& tr = session->last_transparency;
+        if (out) {
+            std::memset(out, 0, sizeof(*out));
+            copyCStr(out->pipeline_mode, sizeof(out->pipeline_mode), tr.pipeline_mode);
+            copyCStr(out->actual_backend, sizeof(out->actual_backend), session->last_backend_used);
+            out->prefill_batched = tr.prefill_batched ? 1 : 0;
+            out->prefill_batch_size_used = tr.prefill_batch_size_used;
+            out->zero_copy_mmap = tr.metal_memory.zero_copy_mmap ? 1 : 0;
+            out->residency_set_pinned = tr.metal_memory.residency_set_pinned ? 1 : 0;
+            out->command_buffers_submitted = tr.command_buffers_submitted;
+            out->gpu_kernel_dispatches = tr.gpu_kernel_dispatches;
+            out->gpu_op_calls = tr.gpu_op_calls;
+            out->cpu_op_calls = tr.cpu_op_calls;
+            out->fallback_count = tr.fallback_count;
+            out->gpu_hardware_ms = tr.gpu_hardware_ms;
+            out->prefill_gpu_hardware_ms = tr.prefill_gpu_hardware_ms;
+            out->decode_gpu_hardware_ms = tr.decode_gpu_hardware_ms;
+            out->host_sync_overhead_ms = tr.host_encode_and_sync_overhead_ms;
+            out->cpu_tokenize_ms = tr.cpu_tokenize_ms;
+            out->cpu_sampling_detok_ms = tr.cpu_sampling_detok_ms;
+            out->mapped_model_virtual_bytes = tr.metal_memory.mapped_model_virtual_bytes;
+            out->mapped_model_resident_bytes = tr.metal_memory.mapped_model_resident_bytes;
+            out->kv_cache_allocated_bytes = tr.metal_memory.kv_cache_allocated_bytes;
+            out->scratch_allocated_bytes = tr.metal_memory.scratch_allocated_bytes;
+            out->metal_driver_allocated_bytes = tr.metal_memory.metal_driver_allocated_bytes;
+            out->process_rss_bytes = tr.proc_mem_after.resident_rss_bytes;
+            out->process_phys_footprint_bytes = tr.proc_mem_after.phys_footprint_bytes;
+            out->swap_delta_bytes = (tr.sys_mem_after.swap_used_bytes > tr.sys_mem_before.swap_used_bytes)
+                                        ? (tr.sys_mem_after.swap_used_bytes - tr.sys_mem_before.swap_used_bytes)
+                                        : 0ULL;
+            out->pressure_after = pressureToInt(tr.sys_mem_after.pressure);
+        }
+        if (json_buf && json_buf_size > 0) {
+            session->last_transparency_json = tr.toJson();
+            copyCStr(json_buf, json_buf_size, session->last_transparency_json);
+        }
+        return HA_OK;
+    } catch (...) {
+        return HA_ERR_INTERNAL;
+    }
 }

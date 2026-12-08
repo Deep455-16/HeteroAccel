@@ -38,6 +38,11 @@ public:
     bool allocate(uint32_t n_layers, uint32_t n_kv_heads,
                   uint32_t max_seq_len, uint32_t head_dim);
 
+    /// Record KV dimensions for external GPU-resident KV cache without
+    /// allocating duplicate host-side FP32 buffers.
+    bool allocateExternal(uint32_t n_layers, uint32_t n_kv_heads,
+                          uint32_t max_seq_len, uint32_t head_dim);
+
     bool isAllocated() const { return allocated_; }
 
     uint32_t nLayers()     const { return n_layers_; }
