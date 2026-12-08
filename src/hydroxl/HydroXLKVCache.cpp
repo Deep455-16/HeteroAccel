@@ -3,6 +3,8 @@
 
 #include "hydroxl/HydroXLKVCache.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 

@@ -8,6 +8,7 @@
 
 #include "heteroaccel.h"
 
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -625,14 +626,16 @@ public:
             c.collect_op_trace = p.collect_op_trace ? 1 : 0;
 
             struct Ctx { std::function<bool(const std::string&, int)> fn; } ctx{std::move(cb)};
-            auto trampoline = [](const char* piece, int tid, void* ud) -> int {
+            HaTokenCallback trampoline = [](const char* piece, int tid, void* ud) -> int {
                 auto* cptr = static_cast<Ctx*>(ud);
                 if (!cptr || !cptr->fn) return 0;
                 return cptr->fn(piece ? std::string(piece) : std::string(), tid) ? 0 : 1;
             };
+            HaTokenCallback cb_ptr = ctx.fn ? trampoline : nullptr;
+            void* ud_ptr = ctx.fn ? static_cast<void*>(&ctx) : nullptr;
 
             HaResult hr{};
-            HaError err = ha_infer_stream_ex(session_, &c, ctx.fn ? trampoline : nullptr, ctx.fn ? &ctx : nullptr, &hr);
+            HaError err = ha_infer_stream_ex(session_, &c, cb_ptr, ud_ptr, &hr);
             if (err != HA_OK && hr.error == HA_OK) hr.error = err;
             if (hr.error != HA_OK) {
                 throw Exception(hr.error, hr.error_message ? hr.error_message : ha_error_string(hr.error));
