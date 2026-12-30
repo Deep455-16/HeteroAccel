@@ -99,9 +99,9 @@ All allocations during `HydroXLMetalEngineAdapter::initialize()`, prefill, decod
 3. **`src/hydroxl/MetalTensorOps.mm`:**
    - Explicitly nil'd all 12 M2.5 PSO pointers inside `MetalTensorOps::shutdown()`.
 
-### Before vs After Measurements
+### Before vs After Measurements (Initial Post-Fix Check `20261231_003220`)
 
-| Metric | Before (`06af2ac`) | After Fix | Delta |
+| Metric | Before (`06af2ac`) | After Fix (`470c692`) | Delta |
 |---|---:|---:|---:|
 | Process `phys_footprint` (256-tok run) | `403.37 MiB` | **`361.25 MiB`** | **`-42.12 MiB` (-10.4%)** |
 | `driver_alloc` (256-tok run) | `16,331.92 MiB` | **`16,327.28 MiB`** | `-4.64 MiB` |
@@ -115,9 +115,68 @@ All allocations during `HydroXLMetalEngineAdapter::initialize()`, prefill, decod
 
 ---
 
+## Observed Pre-Fix Metal OOM Incident (`06af2ac`, Transparency Record)
+
+During a pre-fix M2.5 benchmark session (partial log preserved at `.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log`, interrupted after measured run 2), macOS / Metal reported:
+
+```text
+Metal command buffer error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)
+```
+
+Reported host state around the incident on 24 GiB unified memory:
+- Approximately `10%` system-wide free memory
+- `1,199,117` wired pages (`~18.30 GiB` at 16 KiB/page)
+- `152,290` compressed pages (`~2.32 GiB` at 16 KiB/page)
+- `WARNING` and `CRITICAL` memory pressure labels reported during the run
+
+### What Is Confirmed vs. What Remains Unverified
+
+- **Confirmed:**
+  - HydroXL does not leak memory across repeated runs (flat `14.28 → 14.30 → 14.28 GiB` RSS; immediate return to `~17.3–17.8 GiB` available on exit).
+  - Both HydroXL Metal (`18.30 GiB` wired) and `llama.cpp` Metal (`18.56 GiB` wired) leave only `~1.7–2.0 GiB` free on a 24 GiB Mac when running `Qwen3-30B-A3B-IQ4_XS.gguf` alongside normal desktop apps.
+  - Pre-fix `MemoryTelemetry.cpp` elevated OS `NORMAL`/`WARNING` pressure to `CRITICAL` via its `< 8%` heuristic (fixed in `470c692`).
+  - `48.80 MiB` of duplicate CPU-side F32 vectors were retained unnecessarily in zero-copy Metal mode (fixed in `470c692`).
+  - **Zero swap growth in a single run does NOT prove memory headroom is safe.**
+- **Unverified / Open Investigation Areas:**
+  - Whether intermittent `kIOGPUCommandBufferCallbackErrorOutOfMemory` can still recur under sustained multi-app contention (browsers, IDEs, screen sharing, or heavier Metal workloads) on 24 GiB unified memory.
+  - Exact XNU/IOGPU wired-page reclaim thresholds when macOS hits `10%` system-wide free memory with concurrent Metal allocations.
+  - Effect of `MTLResidencySet` pinning vs dynamic unpinned residency under tight background RAM conditions.
+
+### Reproduction & Safe Troubleshooting
+
+1. **Inspect before launching:** `./hydroxl memory` (check `System Available`, `System Wired`, `System Compressed`, and `Memory Pressure (<source>)`).
+2. **Reduce contention:** Close memory-heavy browser tabs or background apps before loading a `15.33 GiB` model on a 24 GiB machine.
+3. **Lower context footprint:** Use `--n-ctx 1024` or smaller if running concurrently with other GPU apps (reduces KV cache proportionally from `192 MiB` at `n_ctx=2048`).
+4. **Reproduce safely:** Run `./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256` while monitoring `vm_stat` and `sysctl kern.memorystatus_vm_pressure_level` in a separate terminal; stop immediately if `kIOGPUCommandBufferCallbackErrorOutOfMemory` appears rather than looping retries.
+
+---
+
+## Final Post-Memory-Fix Verification (`470c692`, `20261231_003638`)
+
+After applying the `470c692` memory-pressure fixes, the authoritative 5-run verification session completed cleanly with zero Metal OOM errors:
+
+- **Command:** `./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256`
+- **Hardware / Model:** Apple M5 Pro (24 GiB unified memory), `Qwen3-30B-A3B-IQ4_XS.gguf`, `n_ctx=2048`, `256` tokens, greedy (`temp=0`), `backend=hydroxl_metal`, `gpu_used=true`
+- **JSON Artifact:** [`docs/benchmarks/hydroxl_bench_20261231_003638.json`](../benchmarks/hydroxl_bench_20261231_003638.json)
+- **Raw Log:** [`.hydroxl/logs/bench_hydroxl_metal_20261231_003638.log`](../../.hydroxl/logs/bench_hydroxl_metal_20261231_003638.log)
+
+| Run | Decode (tok/s) | Prefill (tok/s) | TTFT (ms) | Pressure | Swap Δ |
+|---|---:|---:|---:|---|---:|
+| Warmup | 95.76 | 105.30 | 94.97 | NORMAL | 0.00 MiB |
+| 1 | 95.64 | 112.14 | 89.18 | NORMAL | 0.00 MiB |
+| 2 | 95.89 | 112.41 | 88.96 | NORMAL | 0.00 MiB |
+| 3 | 95.87 | 112.87 | 88.60 | NORMAL | 0.00 MiB |
+| 4 | 95.89 | 112.04 | 89.25 | NORMAL | 0.00 MiB |
+| 5 | 95.86 | 112.09 | 89.21 | NORMAL | 0.00 MiB |
+
+- **Summary:** decode median **`95.87 tok/s`** (`95.83 ± 0.11`, min `95.64`, max `95.89`), prefill median `112.14 tok/s`, TTFT median `89.18 ms`, peak RSS **`15.33 GiB`**, macOS memory pressure **`NORMAL` throughout**, swap delta **`0.00 MiB`**, **no Metal OOM error**.
+- **Important accounting distinction:** Process RSS (`15.33 GiB`), physical footprint (`~361 MiB` anonymous), Metal driver allocation (`~16,327 MiB`, including `384 MiB` virtual sliding-window overlap), and total system memory (`24 GiB` shared by macOS, Metal, and user apps) measure different things and **must not be added together**. A `15.33 GiB` process RSS does **not** mean the remaining `~8.67 GiB` of the 24 GiB system is idle.
+
+---
+
 ## M3 Readiness Verdict
 
-**SAFE to proceed to M3 — with mandatory 24 GiB memory-budget guardrails.**
+**SAFE to proceed to M3 — with mandatory 24 GiB memory-budget guardrails and continued monitoring of transient Metal OOM risk.**
 
 - There is **no HydroXL memory leak**, no model weight duplication, and HydroXL uses slightly *less* wired memory than `llama.cpp` Metal (`18.30` vs `18.56 GiB`).
-- However, because Qwen3-30B-A3B (`15.33 GiB`) leaves only **`~1.7–2.0 GiB` free** on a 24 GiB M5 Pro alongside normal desktop apps, **M3 must NOT allocate a large separate resident expert cache on top of a fully mapped 15.33 GiB model**. M3's SpareCore-inspired packed expert cache should target models exceeding RAM (streaming/SSD tiering) or reuse existing mapped memory with strict `MemoryTelemetry` headroom checks.
+- Because `Qwen3-30B-A3B` (`15.33 GiB`) leaves limited free RAM on a 24 GiB M5 Pro alongside desktop apps (and a pre-fix session encountered `kIOGPUCommandBufferCallbackErrorOutOfMemory`), **M3 must NOT allocate a large separate resident expert cache on top of a fully mapped 15.33 GiB model**. M3's SpareCore-inspired packed expert cache should target models exceeding RAM (streaming/SSD tiering) or reuse existing mapped memory with strict `MemoryTelemetry` headroom checks.

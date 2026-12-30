@@ -1,0 +1,190 @@
+# HydroXL CLI Reference (`./hydroxl`)
+
+The root `./hydroxl` launcher invokes the compiled `hydroxl-cli` binary (`apps/hydroxl-cli/`) relative to the repository root, providing a standalone command-line and interactive chat experience for HeteroAccel.
+
+> Build first if `build/hydroxl-cli` is missing:
+> `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --target hydroxl-cli -j`
+
+---
+
+## 1. Direct Commands
+
+Every command below is verified against `apps/hydroxl-cli/src/commands.cpp`.
+
+```bash
+./hydroxl                        # Launch interactive chat (default)
+./hydroxl help [command]         # Show general or command-specific help
+./hydroxl --help | -h            # Alias for help
+./hydroxl version | --version    # Show runtime, version, and Git commit
+```
+
+### Interactive Chat
+
+```bash
+./hydroxl chat [--model <path.gguf>] [--backend <name>] [--verbose]
+```
+
+- Resolves defaults from `.hydroxl/config.toml`.
+- Multiline input: end a line with `\` or wrap text in `"""` delimiters.
+- `Ctrl+C` cancels active generation; `Ctrl+C` or `Ctrl+D` on an empty prompt exits cleanly.
+- Slash commands are never sent to the model as prompts.
+
+### Benchmarking
+
+```bash
+./hydroxl bench [options]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--backend <name>` | `.hydroxl/config.toml` | Verified backend: `metal`, `cpu`, `llama.cpp`, `vulkan`, `cuda` |
+| `--all` | off | Benchmark all available registered backends |
+| `--model <path.gguf>` | configured default | Override model path |
+| `--prompt <text>` | configured default | Override prompt string |
+| `--n-ctx <N>` | `2048` | Context window length |
+| `--max-tokens <N>` | `256` | Generated token count |
+| `--warmup <N>` | `1` | Warm-up runs excluded from summary statistics |
+| `--runs <N>` | `5` | Measured runs for median/mean/stddev/min/max |
+| `--json` | off | Emit machine-readable JSON |
+| `--help` | — | Show benchmark help |
+
+`./hydroxl bench` forces the requested backend with `allow_cpu_fallback = false` and aborts if `res.backend_used != requested` — it never silently substitutes CPU for GPU. Raw logs are written to `.hydroxl/logs/bench_<backend>_<timestamp>.log` and JSON reports to `docs/benchmarks/hydroxl_bench_<timestamp>.json`.
+
+### Safe Update Workflow
+
+```bash
+./hydroxl update [--check] [--yes]
+```
+
+- Inspects Git branch, commit, and working-tree cleanliness.
+- Refuses to proceed if uncommitted changes are present (never runs `git reset --hard`, `git clean -fd`, or forced checkout).
+- `--check` previews status without modifying the repository or rebuilding.
+
+### Model Discovery & Inspection
+
+```bash
+./hydroxl models [scan|info|loaded] [--json]
+./hydroxl models inspect <path> [--json]
+./hydroxl models compare <model1> <model2> [--json]
+```
+
+Discovers GGUF models in configured `directories` and `external_directories`, reporting filename, size, architecture, quantization, accessibility, and header metadata where available.
+
+### Performance & Telemetry
+
+```bash
+./hydroxl speed [--live|--history] [--json]
+./hydroxl perf [--json]
+./hydroxl latency [--json]
+./hydroxl telemetry [--json]
+```
+
+Separates prefill throughput, decode throughput, TTFT, and per-token latency. Unavailable metrics are reported explicitly as `N/A` with a reason — never fabricated.
+
+### Devices, Resources & Storage
+
+```bash
+./hydroxl devices [--detail] [--memory] [--backends] [--detect] [--bandwidth] [--json]
+./hydroxl memory [--pressure] [--json]
+./hydroxl cache [--json]
+./hydroxl diagnostics [--json]
+./hydroxl logs [--json]
+./hydroxl storage [scan|verify] [--json]
+```
+
+- `./hydroxl devices --bandwidth` executes the portable `MemoryBandwidthBench` (`StorageModePrivate` Metal GPU timestamps on macOS; explicit unavailable reason on non-Metal builds).
+- `./hydroxl memory` reports process RSS, peak RSS, physical footprint, system total/available RAM, wired & compressed pages (macOS), swap usage, and memory pressure with source tag `(os)` or `(heuristic)`.
+
+---
+
+## 2. Interactive Chat Slash Commands
+
+| Command | Behavior |
+|---|---|
+| `/help` | Show interactive slash command help |
+| `/exit`, `/quit` | Exit chat safely |
+| `/clear` | Clear terminal screen (retains conversation history) |
+| `/reset` | Reset conversation history and KV context |
+| `/info` | Show active model, backend, device, and runtime info |
+| `/status` | Show runtime status and live memory usage |
+| `/bench [--runs N]` | Run a benchmark with the active model and backend |
+| `/models [scan\|loaded\|info]` | List or inspect locally configured models |
+| `/model [inspect [path]\|switch <path>]` | Display, inspect, or switch active model |
+| `/backend [<metal\|cpu\|llama.cpp\|...>]` | Display or switch active backend |
+| `/history` | Print current session conversation history |
+| `/save <file>` | Save conversation history to a file |
+| `/load <file>` | Load saved conversation history |
+| `/speed [live\|history]` | Show live, rolling, or historical throughput |
+| `/perf` | Show latest performance metrics |
+| `/latency` | Show TTFT and per-token latency stats |
+| `/telemetry` | Show runtime telemetry summary |
+| `/device [list\|detail\|memory\|backends\|bandwidth]` | Inspect detected devices and backends |
+| `/memory [pressure]` | Show process/system memory and pressure |
+| `/cache` | Show runtime and disk cache status |
+| `/threads` | Show configured CPU thread count |
+| `/context` | Show context window utilization |
+| `/queue` | Show active execution queue status |
+| `/diagnostics` | Run runtime and backend diagnostics |
+| `/logs` | Show recent benchmark/runtime logs |
+| `/storage [scan\|verify]` | Scan and verify model storage integrity |
+| `/update [--check]` | Invoke safe Git update workflow |
+| `/version` | Display runtime version |
+
+---
+
+## 3. Backend Name Mapping
+
+| CLI Name | Canonical Backend ID | Engine |
+|---|---|---|
+| `metal`, `hydroxl_metal`, `hydroxl-metal` | `hydroxl_metal` | Native HydroXL Metal engine |
+| `cpu`, `hydroxl_cpu`, `hydroxl-cpu` | `hydroxl_cpu` | Native HydroXL CPU engine |
+| `llama.cpp`, `llamacpp`, `llama_metal`, `ggml_metal` | `metal` | `llama.cpp` `GGML_METAL` engine |
+| `vulkan`, `hydroxl_vulkan` | `hydroxl_vulkan` | Native HydroXL Vulkan engine |
+| `cuda`, `ggml_cuda` | `cuda` | `llama.cpp` `GGML_CUDA` engine |
+
+Any unrecognized backend name exits non-zero with a clear error message.
+
+---
+
+## 4. Configuration (`.hydroxl/config.toml`)
+
+```toml
+[model]
+default_path = "models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf"
+directories = ["models"]
+external_directories = []
+
+[runtime]
+default_backend = "metal"
+context_length = 2048
+max_tokens = 256
+temperature = 0.0
+top_p = 1.0
+top_k = 1
+repeat_penalty = 1.0
+seed = 42
+threads = 0
+chat_mode = "raw"
+think = false
+
+[benchmark]
+prompt = "Explain heterogeneous Mixture-of-Experts inference."
+context_length = 2048
+max_tokens = 256
+warmup_runs = 1
+measured_runs = 5
+output_dir = "docs/benchmarks"
+log_dir = ".hydroxl/logs"
+```
+
+---
+
+## 5. Troubleshooting
+
+| Issue | Guidance |
+|---|---|
+| `Backend 'metal' is unavailable` | Rebuild with `-DHETEROACCEL_ENABLE_METAL=ON` on macOS Apple Silicon. |
+| `Model file not found` | Verify `default_path` in `.hydroxl/config.toml` or pass `--model <path>`. |
+| `kIOGPUCommandBufferCallbackErrorOutOfMemory` on 24 GB Mac | Close memory-heavy desktop/browser apps, inspect `./hydroxl memory`, and reduce `--n-ctx` if needed. See [M2.5 Memory Pressure Audit](phases/M2_5_MEMORY_PRESSURE_AUDIT.md). |
+| `./hydroxl update` stops with dirty tree | Commit or stash local changes first; `./hydroxl update` never discards user modifications. |
+| `adaptive-gpu` legacy CLI needed | `./build/adaptive-gpu` remains fully supported for `collaborate`, `model`, `analyze`, `plan`, and `--trace-ops`. |

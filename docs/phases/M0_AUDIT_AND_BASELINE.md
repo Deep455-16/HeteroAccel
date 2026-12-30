@@ -1,9 +1,11 @@
 # M0 Audit, Bandwidth Measurement & Normalized Baseline
 
+> **Historical Milestone Snapshot:** This document records the initial M0 baseline (`76.76 tok/s`). The latest verified M2.5 result is **`95.87 tok/s`** median (`NORMAL` memory pressure, `0.00 MiB` swap delta) — see [M2.5 Results Report](M2_5_90TOKS_RESULTS_REPORT.md) and [M2.5 Memory Pressure Audit](M2_5_MEMORY_PRESSURE_AUDIT.md).
+
 **Project:** HeteroAccel / HydroXL (`Deep455-16/HeteroAccel`)  
 **Hardware:** Apple M5 Pro (`arm64`), 15 cores (`5` Super + `10` Performance), `24 GiB` unified memory, Metal (`MTLGPUFamilyApple10` / `Apple9` reported by detector, `simdgroup_matrix=YES`, `recommendedMaxWorkingSetSize=17.76 GiB`)  
 **Model:** `models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf` (`16,458,003,104` B, `15.33 GiB`, `qwen3moe`, `48` layers, `128` experts, top-`8`, exact active weight traffic **`1.8478 GB/token`**)  
-**Machine-Readable Baseline:** [m0_baseline_m5pro.json](file:///Users/apple/Downloads/HeteroAccel-main/docs/benchmarks/m0_baseline_m5pro.json)  
+**Machine-Readable Baseline:** [m0_baseline_m5pro.json](../benchmarks/m0_baseline_m5pro.json)  
 **Raw Logs:** `docs/benchmarks/logs/m0/`
 
 ---

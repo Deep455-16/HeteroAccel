@@ -7,19 +7,33 @@
 
 ---
 
-## 1. Official Acceptance Benchmark — 3 Independent Sessions
+## 0. Latest Post-Memory-Fix Verification (`470c692` — Authoritative M2.5 Result)
+
+After the M2.5 memory-pressure audit fixes (`470c692`), the authoritative 5-run benchmark achieved:
+
+- **Command:** `./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256`
+- **Artifact:** [`docs/benchmarks/hydroxl_bench_20261231_003638.json`](../benchmarks/hydroxl_bench_20261231_003638.json) | Raw log: [`.hydroxl/logs/bench_hydroxl_metal_20261231_003638.log`](../../.hydroxl/logs/bench_hydroxl_metal_20261231_003638.log)
+- **Warmup:** prefill `105.30 tok/s`, decode `95.76 tok/s`, TTFT `94.97 ms`, `NORMAL`, `0.00 MiB` swap delta
+- **Measured runs:** `95.64`, `95.89`, `95.87`, `95.89`, `95.86 tok/s` (prefill `112.14`, `112.41`, `112.87`, `112.04`, `112.09 tok/s`; TTFT `89.18`, `88.96`, `88.60`, `89.25`, `89.21 ms`)
+- **Summary:** decode median **`95.87 tok/s`** (`95.83 ± 0.11`, min `95.64`, max `95.89`, `10.43 ms/tok`), prefill median `112.14 tok/s`, TTFT median `89.18 ms`, peak RSS `15.33 GiB`, **`NORMAL` macOS memory pressure throughout**, **`0.00 MiB` swap delta**, zero Metal OOM errors.
+- **Improvement vs M0 (`76.76 tok/s`):** **`+19.11 tok/s` (`+24.90%`)**.
+- See [M2.5 Memory Pressure Audit](M2_5_MEMORY_PRESSURE_AUDIT.md) for full details including the earlier pre-fix `kIOGPUCommandBufferCallbackErrorOutOfMemory` incident.
+
+---
+
+## 1. Initial M2.5 Acceptance Benchmark — 3 Independent Sessions (`06af2ac`, Pre-Memory-Fix)
 
 Command: `./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256`
 
-| Session | JSON Artifact | Decode Median | Mean ± Std | Min / Max | Prefill Median | TTFT Median | Peak RSS | Pressure | Swap Δ | Status |
+| Session | JSON Artifact | Decode Median | Mean ± Std | Min / Max | Prefill Median | TTFT Median | Peak RSS | Pressure *(pre-fix heuristic)* | Swap Δ | Status |
 |---|---|---:|---:|---:|---:|---:|---:|---|---:|---|
-| **Session 1** | `docs/benchmarks/hydroxl_bench_20261231_001715.json` | **94.59 tok/s** | 94.47 ± 0.72 | 93.37 / 95.14 | 112.57 tok/s | 88.83 ms | 14.48 GiB | CRITICAL | 0.00 MiB | **PASS** |
+| **Session 1** | `docs/benchmarks/hydroxl_bench_20261231_001715.json` | **94.59 tok/s** | 94.47 ± 0.72 | 93.37 / 95.14 | 112.57 tok/s | 88.83 ms | 14.48 GiB | CRITICAL *(pre-fix heur.)* | 0.00 MiB | **PASS** |
 | **Session 2** | `docs/benchmarks/hydroxl_bench_20261231_001737.json` | **95.55 tok/s** | 95.23 ± 0.62 | 94.20 / 95.66 | 113.07 tok/s | 88.44 ms | 15.48 GiB | WARNING | 0.00 MiB | **PASS** |
-| **Session 3** | `docs/benchmarks/hydroxl_bench_20261231_001756.json` | **94.73 tok/s** | 94.58 ± 0.53 | 93.96 / 95.20 | 112.46 tok/s | 88.92 ms | 15.48 GiB | CRITICAL | 0.00 MiB | **PASS** |
+| **Session 3** | `docs/benchmarks/hydroxl_bench_20261231_001756.json` | **94.73 tok/s** | 94.58 ± 0.53 | 93.96 / 95.20 | 112.46 tok/s | 88.92 ms | 15.48 GiB | CRITICAL *(pre-fix heur.)* | 0.00 MiB | **PASS** |
 
 - **All 3 independent sessions exceeded 90 tok/s (and 15/15 individual runs landed between 93.37 and 95.66 tok/s).**
 - Raw logs preserved in `.hydroxl/logs/bench_hydroxl_metal_20261231_*.log`.
-- macOS reports `WARNING`/`CRITICAL` memory pressure while mapping the 15.33 GiB model on a 24 GiB host; `swap_delta = 0.00 MiB` on every run.
+- Note: The `CRITICAL` labels in Sessions 1 & 3 were elevated by the pre-fix `MemoryTelemetry` `< 8%` heuristic; fixed in `470c692` to report macOS's authoritative `kern.memorystatus_vm_pressure_level`.
 
 ---
 

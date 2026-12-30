@@ -1,4 +1,29 @@
-# Benchmarking & Performance (Phase 29)
+# Benchmarking & Performance (Phase 29 & M0–M2.5)
+
+> **Latest Apple Silicon M2.5 Results (`470c692`):** Native HydroXL Metal (`hydroxl_metal`) on Apple M5 Pro (`24 GiB` unified memory, `Qwen3-30B-A3B-IQ4_XS.gguf`, `n_ctx=2048`, `256` tokens, greedy) reached **`95.87 tok/s` median** (`mean=95.83 ± 0.11`, `NORMAL` memory pressure, `0.00 MiB` swap delta) — see [`docs/benchmarks/README.md`](benchmarks/README.md) and [`hydroxl_bench_20261231_003638.json`](benchmarks/hydroxl_bench_20261231_003638.json).
+>
+> Reproduce on macOS Metal:
+> ```bash
+> ./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256
+> ```
+> Out-of-process cross-engine comparison (`m0..m25_m5pro.json`):
+> ```bash
+> python3 scripts/benchmark_unified.py --backends hydroxl_metal --out docs/benchmarks/run.json
+> ```
+>
+> | Milestone | Harness | Decode Median | Notes |
+> |---|---|---:|---|
+> | M0 Baseline | `benchmark_unified.py` | `76.76 tok/s` | [`m0_baseline_m5pro.json`](benchmarks/m0_baseline_m5pro.json) |
+> | M1 Execution | `benchmark_unified.py` | `77.96 tok/s` | [`m1_m5pro.json`](benchmarks/m1_m5pro.json) |
+> | M2 Kernels | `benchmark_unified.py` | `80.91 tok/s` | [`m2_m5pro.json`](benchmarks/m2_m5pro.json) |
+> | M2.5 previous baseline (`06af2ac`) | `benchmark_unified.py` | `95.03 tok/s` | [`m25_m5pro.json`](benchmarks/m25_m5pro.json) |
+> | **M2.5 latest verification (`470c692`)** | `./hydroxl bench` | **`95.87 tok/s`** | [`hydroxl_bench_20261231_003638.json`](benchmarks/hydroxl_bench_20261231_003638.json) |
+> | Reference: orchestrated `llama.cpp` | `benchmark_unified.py` | `90.65 tok/s` | [`m0_baseline_m5pro.json`](benchmarks/m0_baseline_m5pro.json) |
+> | Reference: standalone `llama.cpp` | `benchmark_unified.py` | `91.70 tok/s` | [`m0_baseline_m5pro.json`](benchmarks/m0_baseline_m5pro.json) |
+
+---
+
+## Phase 29 Cross-Platform Harness (`heteroaccel-bench`)
 
 `heteroaccel-bench` measures **complete end-to-end inference** through the same
 `IInferenceEngine` implementations the SDK uses. Nothing is synthetic: every

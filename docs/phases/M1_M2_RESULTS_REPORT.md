@@ -1,5 +1,7 @@
 # HeteroAccel — M1 & M2 Results Report
 
+> **Historical Milestone Snapshot:** This document records the M1 (`77.96 tok/s`) and M2 (`80.91 tok/s`) results. For the latest verified M2.5 result (**`95.87 tok/s`** median, `NORMAL` memory pressure, `0.00 MiB` swap delta), see [M2.5 Results Report](M2_5_90TOKS_RESULTS_REPORT.md) and [M2.5 Memory Pressure Audit](M2_5_MEMORY_PRESSURE_AUDIT.md).
+
 **Date:** 2026-12-30  
 **Hardware:** MacBook Pro M5 Pro (`24 GiB` unified memory, 15 CPU cores, Apple M5 Pro GPU, Metal)  
 **Model:** `models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf` (`16.46 GB`, `qwen3moe`, 48 layers, 128 experts / 8 active, 579 tensors)  

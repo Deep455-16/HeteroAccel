@@ -8,8 +8,10 @@ HeteroAccel is a heterogeneous CPU/GPU inference runtime for quantized LLM model
 
 ```
 HeteroAccel/
+├── apps/hydroxl-cli/  Native ./hydroxl CLI & interactive chat (commands, bench, update, monitoring)
+├── scripts/           Normalized benchmark runner (benchmark_unified.py)
 ├── shaders/           Vulkan GLSL #version 450 compute shaders (11 total; 6 added in Phase 39)
-├── tests/             144 CTest suites (incl. test_p35_runtime_audit, test_p38, test_p39_perf_intelligence)
+├── tests/             147 CTest suites (incl. test_p38, test_p39, test_p39_1, test_hydroxl_cli, test_m1_m2_metal_kernels)
 └── src/
     ├── core/          Shared types, HardwareInfo (ISA flags, perf cores, cache line), JSON serialization
     ├── hardware/      CPUDetector (macOS/Linux/Windows ISA & topology), GPU, CUDA, Vulkan, Metal detection
@@ -51,7 +53,7 @@ HydroXL parses GGUF v2/v3 files directly and executes full transformer and spars
 | `HydroXLForwardPass.h/.cpp` | Decode + `forwardBatch` prefill, 2-dispatch parallel CPU MoE decode sharing one `Q8_K`/`Q8_0` quantization, expert-grouped CPU MoE prefill |
 | `KernelSelector.h/.cpp` | Phase 39 deterministic kernel selector (backend, ISA, `SystemMemoryPressure`, dims, quant type, batch size, EMA measured bandwidth) with human-readable selection reason |
 | `MetalExecutionTelemetry.h` | Per-op GPU/CPU execution audit (`OpExecutionRecord` incl. `selected_kernel`, `kernel_reason`, GPU HW timestamps, fallback count, unified memory breakdown) |
-| `MetalTensorOps.mm` | Native Metal backend: zero-copy quantized mmap views (`384 MiB` overlap), single-CB decode, batched prefill (`batch_cap = 64` under `NORMAL` pressure), Phase 39 `NR0=2/4` decode matvecs, `threadgroup` LUTs, warp-32 MoE top-k routing, `NR0=2` fused MoE decode & `IQ4_XS` down kernel, 128-thread expert group builder, `tc8` grouped MoE prefill, coalesced online-softmax `half4` GQA, fused `residual_rmsnorm`, `Q8_0` tiled matmul, and `simdgroup_matrix` `64×32` `qmatmul` MMA (`batch >= 16`) |
+| `MetalTensorOps.mm` | Native Metal backend (M0–M2.5): zero-copy quantized mmap views (`384 MiB` overlap), `ResolvedMatvecPlan` zero-alloc hot decode loop, `MTLResourceStorageModePrivate` state/KV/MoE scratch, `MTLDispatchTypeConcurrent` encoder + `MTLBarrierScopeBuffers`, `commandBufferWithUnretainedReferences` + 2-CB early-commit pipelining (`SPLIT_LAYER=6`), 2-stage parallel `argmax_f32`, Split-K `F32` router (`NSG=4, NR0=2`), Split-K `Q8_0` (`packed_char4`), `NSG=2` `Q5_K` 4-blk / `Q6_K` 2-blk (`packed_uchar4`) / `IQ4_XS` 2-blk kernels, concurrent specialized Q/K/V dispatches, M2 MoE `IQ4_XS` 2-blk kernels, `simdgroup_matrix` `64×32` MMA (`batch >= 16`), and full PSO cleanup in `shutdown()` |
 | `VulkanTensorOps.h/.cpp` | Vulkan compute ops: `VkPipelineCache`, persistent `VkFence` & primary `VkCommandBuffer` (`beginBatch`/`endBatchAndSubmit`), `isSoftwareDevice()`, optional loading of 6 Phase 39 `.spv` pipelines |
 | `HydroXLEngine.h/.cpp` | `IExecutionEngine` adapter registered as `"hydroxl"` in `ExecutionEngineRegistry` |
 
@@ -95,12 +97,35 @@ HeteroAccel enforces a strict separation between **hardware-independent orchestr
 | **CUDA Backend** | `LlamaCppEngine.cpp` (`GGML_CUDA`), `CudaRuntime` (`#ifdef AGR_HAVE_CUDA`) | Isolated optional NVIDIA backend; physical validation gated on NVIDIA runners. |
 | **ROCm / Future Accelerators** | Extension point via `IExecutionEngine` / `ExecutionEngineRegistry` | Not yet implemented natively; AMD GPUs currently route via Vulkan or CPU. |
 
+## Engine Independence, Discovery, Selection & Overrides
+
+HeteroAccel separates **orchestration** (`src/orchestration/`) from **execution engines** (`HydroXL`, `llama.cpp`, `Colibri`):
+
+- **Engine Independence:** `HydroXL` (`src/hydroxl/`) is a standalone, dependency-free inference engine with its own GGUF parser, quantized kernels, KV cache, tokenizer, and Metal/CPU/Vulkan backends — not a wrapper around `llama.cpp`. `llama.cpp` (`metal`, `llamacpp_vulkan`, `cuda`) and `Colibri` (`colibri_cpu`) implement the same `IInferenceEngine` interface.
+- **Engine Discovery & Compatibility:** `HardwareDetector` enumerates CPU ISA features, Metal devices, physical vs software Vulkan ICDs, and CUDA driver availability without loading model weights or initializing every engine. `ModelValidator` / `CapabilityRegistry` inspect GGUF headers only to check architecture, quantization, and memory feasibility before allocating buffers.
+- **Zero Duplicate Weight Loading:** Only the **selected** engine loads the model weights. In zero-copy Metal quantized mode, `HydroXLModel::releaseUploadedF32Weights()` also releases the `48.80 MiB` host-side F32 norm/bias/router copies after GPU upload completes.
+- **Explicit User Overrides:** Passing `--backend <name>` (e.g., `./hydroxl bench --backend metal`, `adaptive-gpu infer --backend hydroxl_metal`) sets `forced_backend`. In `./hydroxl bench`, `allow_cpu_fallback = false` guarantees an error rather than silent CPU substitution.
+- **Compatibility Checks vs. Real Benchmarks:** Header-only preflight (`model validate`, `devices`) never reports throughput numbers; performance figures come solely from real timed generation (`./hydroxl bench`, `scripts/benchmark_unified.py`, `heteroaccel-bench`).
+- **OS-First Memory Telemetry:** On macOS, `MemoryTelemetry::captureSystem()` treats `kern.memorystatus_vm_pressure_level` as authoritative; percentage-of-RAM heuristics run only when an OS does not expose native kernel VM pressure.
+
+## Implemented Today vs. Planned Roadmap
+
+| Capability | Status |
+|---|---|
+| HydroXL native engine (`hydroxl_cpu`, `hydroxl_metal`, `hydroxl_vulkan`), M0–M2.5 Metal optimizations (`95.87 tok/s` verified on M5 Pro) | **Implemented & Validated** |
+| Native `./hydroxl` CLI, interactive chat, `bench`, safe `update`, monitoring (`docs/CLI.md`) | **Implemented & Validated** |
+| `llama.cpp` backends (`metal`, `llamacpp_vulkan`, `cuda` compile/CI) & Colibri deterministic analyzer | **Implemented** (physical NVIDIA GPU pending) |
+| M3 SpareCore-inspired packed MoE expert cache & SSD/RAM tiering (for models exceeding RAM) | **Planned (Not Started)** |
+| Lossless speculative decoding / batched target verification (path toward 100–150 tok/s) | **Planned (Not Started)** |
+| Native AMD ROCm backend & multi-GPU tensor parallelism | **Planned (Not Started)** |
+
 ## Build System (Cross-Platform CMake + C++17)
 
 - **macOS (Apple Silicon):** Ninja/Make, Apple clang, `HETEROACCEL_ENABLE_METAL=ON` (links Metal & Accelerate, enables `-march=armv8.2-a+dotprod+fp16` on `arm64`) or `HETEROACCEL_ENABLE_METAL=OFF`.
 - **Linux / Windows:** CPU-only (with optional `HETEROACCEL_ENABLE_BLAS` for system CBLAS / OpenBLAS / MKL), Vulkan (optional Vulkan SDK + `glslc`; `copy_directory` copies all 11 `.spv` shaders on multi-config builds), and CUDA (`HETEROACCEL_ENABLE_CUDA=ON`).
-- **Build & Test:** `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure`.
-- **Phase 39 Status, Benchmarks & Matrix:** See [PHASE39_IMPLEMENTATION_REPORT.md](file:///Users/apple/Downloads/HeteroAccel-main/docs/phases/PHASE39_IMPLEMENTATION_REPORT.md), [PHASE39_BENCHMARK_REPORT.md](file:///Users/apple/Downloads/HeteroAccel-main/docs/phases/PHASE39_BENCHMARK_REPORT.md), and [PHASE39_CROSS_PLATFORM_MATRIX.md](file:///Users/apple/Downloads/HeteroAccel-main/docs/phases/PHASE39_CROSS_PLATFORM_MATRIX.md).
+- **Build & Test:** `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure` (**`147/147` passing** on both `METAL=ON` and `METAL=OFF`).
+- **M0–M2.5 Reports:** See [M0_AUDIT_AND_BASELINE.md](phases/M0_AUDIT_AND_BASELINE.md), [M1_M2_RESULTS_REPORT.md](phases/M1_M2_RESULTS_REPORT.md), [M2_5_90TOKS_RESULTS_REPORT.md](phases/M2_5_90TOKS_RESULTS_REPORT.md), and [M2_5_MEMORY_PRESSURE_AUDIT.md](phases/M2_5_MEMORY_PRESSURE_AUDIT.md).
+- **Phase 39 Status, Benchmarks & Matrix:** See [PHASE39_IMPLEMENTATION_REPORT.md](phases/PHASE39_IMPLEMENTATION_REPORT.md), [PHASE39_BENCHMARK_REPORT.md](phases/PHASE39_BENCHMARK_REPORT.md), and [PHASE39_CROSS_PLATFORM_MATRIX.md](phases/PHASE39_CROSS_PLATFORM_MATRIX.md).
 
 ## Research Archive
 
