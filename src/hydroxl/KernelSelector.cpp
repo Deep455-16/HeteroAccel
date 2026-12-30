@@ -139,6 +139,38 @@ KernelDecision KernelSelector::select(const KernelContext& ctx) {
     if (ctx.backend == KernelBackend::METAL) {
         switch (ctx.op) {
             case KernelOpKind::MATVEC_QUANT:
+                if (ctx.prefer_multiblock_ilp) {
+                    if (ctx.quant_type == 23) {
+                        if (ctx.m_rows >= 2048 && (ctx.m_rows % 4 == 0)) {
+                            d.kernel_name = "hydroxl_qmatvec_iq4xs_2blk_nr4_simd";
+                            d.nr0 = 4;
+                            d.reason = "M2 IQ4_XS 2-block-parallel NR0=4 (16 weights/scale decode)";
+                        } else {
+                            d.kernel_name = "hydroxl_qmatvec_iq4xs_2blk_nr2_simd";
+                            d.nr0 = 2;
+                            d.reason = "M2 IQ4_XS 2-block-parallel NR0=2 (16 weights/scale decode)";
+                        }
+                        return d;
+                    }
+                    if (ctx.quant_type == 13) {
+                        d.kernel_name = "hydroxl_qmatvec_q5k_4blk_nr1_simd";
+                        d.nr0 = 1;
+                        d.reason = "M2 Q5_K 4-block-parallel NR0=1 (16-bit scale unpack, low VGPR)";
+                        return d;
+                    }
+                    if (ctx.quant_type == 14) {
+                        d.kernel_name = "hydroxl_qmatvec_q6k_2blk_nr2_simd";
+                        d.nr0 = 2;
+                        d.reason = "M2 Q6_K 2-block-parallel NR0=2 (packed_uchar4 loads)";
+                        return d;
+                    }
+                    if (ctx.quant_type == 8) {
+                        d.kernel_name = "hydroxl_qmatvec_q8_0_vec_nr1_simd";
+                        d.nr0 = 1;
+                        d.reason = "M2 Q8_0 8-block vectorized NR0=1 (packed_char4, high TG occupancy)";
+                        return d;
+                    }
+                }
                 if (ctx.quant_type == 23) {
                     if (ctx.m_rows >= 2048 && (ctx.m_rows % 4 == 0)) {
                         d.kernel_name = "hydroxl_qmatvec_iq4xs_nr4_simd";
@@ -222,6 +254,12 @@ KernelDecision KernelSelector::select(const KernelContext& ctx) {
                 return d;
 
             case KernelOpKind::MATVEC_F32:
+                if (ctx.prefer_multiblock_ilp && ctx.m_rows > 0 && ctx.m_rows <= 256) {
+                    d.kernel_name = "hydroxl_matvec_f32_router_hiocc";
+                    d.nr0 = 1;
+                    d.reason = "M2 F32 router high-occupancy: 1 row/TG (128 TGs for E=128)";
+                    return d;
+                }
                 d.kernel_name = "hydroxl_matvec_f32_nr4_simd";
                 d.nr0 = 4;
                 d.reason = "F32 router/dense decode: 4 rows/simdgroup with float4 loads";

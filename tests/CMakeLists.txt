@@ -451,3 +451,30 @@ target_include_directories(test_p39_1_inference_correctness PRIVATE
 )
 set_tests_properties(test_p39_1_inference_correctness PROPERTIES TIMEOUT 300)
 
+# M0-M2 - Native hydroxl CLI & M1/M2 Metal kernel parity tests
+agr_add_test(test_hydroxl_cli test_hydroxl_cli.cpp)
+target_sources(test_hydroxl_cli PRIVATE
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/commands.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/config.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/monitor.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/terminal.cpp
+)
+target_include_directories(test_hydroxl_cli PRIVATE
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src
+    ${CMAKE_SOURCE_DIR}/src
+)
+target_link_libraries(test_hydroxl_cli PRIVATE agr_orchestration agr_hydroxl agr_core)
+target_compile_definitions(test_hydroxl_cli PRIVATE
+    HYDROXL_CLI_VERSION="${PROJECT_VERSION}"
+    HYDROXL_GIT_COMMIT="test"
+)
+
+agr_add_test(test_m1_m2_metal_kernels test_m1_m2_metal_kernels.cpp)
+target_link_libraries(test_m1_m2_metal_kernels PRIVATE agr_sdk agr_compat llama ggml)
+target_include_directories(test_m1_m2_metal_kernels PRIVATE
+    ${llama_cpp_SOURCE_DIR}/include
+    ${llama_cpp_SOURCE_DIR}/ggml/include
+    ${llama_cpp_SOURCE_DIR}/ggml/src
+)
+set_tests_properties(test_m1_m2_metal_kernels PROPERTIES TIMEOUT 180)
+

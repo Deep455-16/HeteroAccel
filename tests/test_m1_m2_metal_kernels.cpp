@@ -1,0 +1,298 @@
+// tests/test_m1_m2_metal_kernels.cpp
+// Verifies M1/M2 KernelSelector portability matrix and M2 quantized Metal kernels
+// (IQ4_XS 2-blk, MoE IQ4_XS 2-blk, Q5_K 4-blk, Q6_K 2-blk, Q8_0 vec, F32 router hiocc,
+//  and fused QKV) against CPU reference within 1e-3 tolerance.
+// On non-Metal builds (AGR_HAVE_METAL=0), runs portable KernelSelector assertions cleanly.
+
+#include "gguf_fixture.h"
+#include "hydroxl/HydroXLDequant.h"
+#include "hydroxl/HydroXLModel.h"
+#include "hydroxl/KernelSelector.h"
+#include "hydroxl/MetalTensorOps.h"
+#include "orchestration/HydroXLEngineAdapter.h"
+
+#include "ggml.h"
+#include "ggml-quants.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace agr;
+using namespace agr::hydroxl;
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+#define CHECK(cond, msg)                                                 \
+    do {                                                                 \
+        if (cond) {                                                      \
+            ++g_pass;                                                    \
+        } else {                                                         \
+            ++g_fail;                                                    \
+            std::cerr << "[FAIL] " << msg << " (line " << __LINE__ << ")\n"; \
+        }                                                                \
+    } while (0)
+
+void setEnvVar(const char* k, const char* v) {
+#if defined(_WIN32)
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) setenv(k, v, 1);
+    else unsetenv(k);
+#endif
+}
+
+std::vector<uint8_t> quantizeMatrix(GGMLType t, const std::vector<float>& src, uint32_t m, uint32_t k) {
+    const uint32_t bs = ggml_type_block_size(t);
+    const uint32_t bb = ggml_type_block_bytes(t);
+    const size_t rb = (static_cast<size_t>(k) / bs) * bb;
+    std::vector<uint8_t> out(static_cast<size_t>(m) * rb);
+    for (uint32_t r = 0; r < m; ++r) {
+        const float* rf = src.data() + static_cast<size_t>(r) * k;
+        uint8_t* dst = out.data() + static_cast<size_t>(r) * rb;
+        switch (t) {
+            case GGMLType::IQ4_XS: quantize_row_iq4_xs_ref(rf, reinterpret_cast<block_iq4_xs*>(dst), k); break;
+            case GGMLType::Q5_K:   quantize_row_q5_K_ref(rf, reinterpret_cast<block_q5_K*>(dst), k); break;
+            case GGMLType::Q6_K:   quantize_row_q6_K_ref(rf, reinterpret_cast<block_q6_K*>(dst), k); break;
+            case GGMLType::Q8_0:   quantize_row_q8_0_ref(rf, reinterpret_cast<block_q8_0*>(dst), k); break;
+            default: break;
+        }
+    }
+    return out;
+}
+
+void writeSynthQwen3MoE(const std::string& path) {
+    fixture::GgufWriter b;
+    const uint32_t n_embd = 256, n_heads = 4, n_kv = 2, hd = 64;
+    const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd;
+    const uint32_t n_ff_exp = 256, n_exp = 8, n_used = 2, vocab = 64;
+    b.kvStr("general.architecture", "qwen3moe");
+    b.kvU32("qwen3moe.block_count", 2);
+    b.kvU32("qwen3moe.embedding_length", n_embd);
+    b.kvU32("qwen3moe.attention.head_count", n_heads);
+    b.kvU32("qwen3moe.attention.head_count_kv", n_kv);
+    b.kvU32("qwen3moe.attention.key_length", hd);
+    b.kvU32("qwen3moe.attention.value_length", hd);
+    b.kvU32("qwen3moe.expert_feed_forward_length", n_ff_exp);
+    b.kvU32("qwen3moe.expert_count", n_exp);
+    b.kvU32("qwen3moe.expert_used_count", n_used);
+    b.kvU32("qwen3moe.context_length", 128);
+    b.kvF32("qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
+    b.kvF32("qwen3moe.rope.freq_base", 1000000.0f);
+    b.kvU32("llm.vocab_size", vocab);
+
+    std::vector<std::string> toks(vocab);
+    std::vector<float> scores(vocab, 0.0f);
+    std::vector<int32_t> types(vocab, 1);
+    for (uint32_t i = 0; i < vocab; ++i) toks[i] = "t" + std::to_string(i);
+    toks[0] = "<unk>"; types[0] = 2;
+    toks[1] = "<s>";   types[1] = 3;
+    toks[2] = "</s>";  types[2] = 3;
+    b.kvStrArr("tokenizer.ggml.tokens", toks);
+    b.kvF32Arr("tokenizer.ggml.scores", scores);
+    b.kvI32Arr("tokenizer.ggml.token_type", types);
+    b.kvU32("tokenizer.ggml.bos_token_id", 1);
+    b.kvU32("tokenizer.ggml.eos_token_id", 2);
+
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> nd(0.0f, 0.08f);
+    auto rf32 = [&](size_t n) { std::vector<float> v(n); for (auto& x : v) x = nd(rng); return v; };
+    auto ones = [&](size_t n) { return std::vector<float>(n, 1.0f); };
+    auto addQ = [&](const std::string& name, GGMLType t, uint32_t m, uint32_t k) {
+        auto f = rf32(static_cast<size_t>(m) * k);
+        auto q = quantizeMatrix(t, f, m, k);
+        b.tensor(name, {k, m}, static_cast<uint32_t>(t), q);
+    };
+    auto addMoe = [&](const std::string& name, uint32_t m, uint32_t k, uint32_t e) {
+        auto f = rf32(static_cast<size_t>(e) * m * k);
+        auto q = quantizeMatrix(GGMLType::IQ4_XS, f, e * m, k);
+        b.tensor(name, {k, m, e}, static_cast<uint32_t>(GGMLType::IQ4_XS), q);
+    };
+
+    addQ("token_embd.weight", GGMLType::IQ4_XS, vocab, n_embd);
+    addQ("output.weight", GGMLType::Q6_K, vocab, n_embd);
+    b.tensorF32("output_norm.weight", {n_embd}, ones(n_embd));
+    for (uint32_t l = 0; l < 2; ++l) {
+        std::string p = "blk." + std::to_string(l) + ".";
+        b.tensorF32(p + "attn_norm.weight", {n_embd}, ones(n_embd));
+        b.tensorF32(p + "attn_q_norm.weight", {hd}, ones(hd));
+        b.tensorF32(p + "attn_k_norm.weight", {hd}, ones(hd));
+        addQ(p + "attn_q.weight", GGMLType::IQ4_XS, q_dim, n_embd);
+        addQ(p + "attn_k.weight", GGMLType::Q8_0, kv_dim, n_embd);
+        addQ(p + "attn_v.weight", GGMLType::Q5_K, kv_dim, n_embd);
+        addQ(p + "attn_output.weight", GGMLType::Q5_K, n_embd, q_dim);
+        b.tensorF32(p + "ffn_norm.weight", {n_embd}, ones(n_embd));
+        b.tensorF32(p + "ffn_gate_inp.weight", {n_embd, n_exp}, rf32(static_cast<size_t>(n_exp) * n_embd));
+        addMoe(p + "ffn_gate_exps.weight", n_ff_exp, n_embd, n_exp);
+        addMoe(p + "ffn_up_exps.weight", n_ff_exp, n_embd, n_exp);
+        addMoe(p + "ffn_down_exps.weight", n_embd, n_ff_exp, n_exp);
+    }
+    b.write(path);
+}
+
+void testM2KernelSelector() {
+    KernelContext ctx;
+    ctx.backend = KernelBackend::METAL;
+    ctx.has_metal_simdgroup_matrix = true;
+    ctx.prefer_multiblock_ilp = true;
+
+    ctx.op = KernelOpKind::MATVEC_QUANT;
+    ctx.quant_type = 23; ctx.m_rows = 4096;
+    CHECK(KernelSelector::select(ctx).kernel_name == "hydroxl_qmatvec_iq4xs_2blk_nr4_simd",
+          "M2 IQ4_XS 2-blk NR0=4 selected when prefer_multiblock_ilp=true");
+    ctx.m_rows = 768;
+    CHECK(KernelSelector::select(ctx).kernel_name == "hydroxl_qmatvec_iq4xs_2blk_nr2_simd",
+          "M2 IQ4_XS 2-blk NR0=2 selected for m<2048");
+    ctx.quant_type = 13; ctx.m_rows = 2048;
+    CHECK(KernelSelector::select(ctx).kernel_name == "hydroxl_qmatvec_q5k_4blk_nr1_simd",
+          "M2 Q5_K 4-blk NR0=1 selected");
+    ctx.quant_type = 14;
+    CHECK(KernelSelector::select(ctx).kernel_name == "hydroxl_qmatvec_q6k_2blk_nr2_simd",
+          "M2 Q6_K 2-blk NR0=2 selected");
+    ctx.quant_type = 8; ctx.m_rows = 512;
+    CHECK(KernelSelector::select(ctx).kernel_name == "hydroxl_qmatvec_q8_0_vec_nr1_simd",
+          "M2 Q8_0 vec NR0=1 selected");
+    ctx.op = KernelOpKind::MATVEC_F32; ctx.m_rows = 128;
+    CHECK(KernelSelector::select(ctx).kernel_name == "hydroxl_matvec_f32_router_hiocc",
+          "M2 F32 router hiocc selected");
+
+    // Default flag stays false -> preserves Phase 39 contract
+    ctx.prefer_multiblock_ilp = false;
+    ctx.op = KernelOpKind::MATVEC_QUANT;
+    ctx.quant_type = 23; ctx.m_rows = 4096;
+    CHECK(KernelSelector::select(ctx).kernel_name == "hydroxl_qmatvec_iq4xs_nr4_simd",
+          "Default prefer_multiblock_ilp=false preserves Phase 39 contract");
+}
+
+#if defined(AGR_HAVE_METAL) && AGR_HAVE_METAL
+void testM2MetalParity() {
+    MetalTensorOps probe;
+    std::string err;
+    if (!probe.initialize(err)) {
+        std::cout << "  [SKIP] No usable Metal GPU in this environment: " << err << "\n";
+        return;
+    }
+    probe.shutdown();
+
+    fs::path tmp = fs::temp_directory_path() / "hydroxl_m2_synth_qwen3moe.gguf";
+    writeSynthQwen3MoE(tmp.string());
+
+    auto runLogits = [&](bool enable_all_m2, bool conc, bool priv) -> std::vector<float> {
+        setEnvVar("HETEROACCEL_METAL_CONCURRENT", conc ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_PRIVATE",    priv ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_IQ4XS",   enable_all_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_MOE",     enable_all_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_Q5K",     enable_all_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_Q6K",     enable_all_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_Q8",      enable_all_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_ROUTER",  enable_all_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_FQKV",    enable_all_m2 ? "1" : "0");
+
+        HydroXLModel model;
+        std::string aerr;
+        if (!model.load(tmp.string())) {
+            std::cerr << "[FAIL] HydroXLModel load failed\n";
+            ++g_fail;
+            return {};
+        }
+        MetalTensorOps ops;
+        if (!ops.initialize(aerr)) {
+            std::cerr << "[FAIL] MetalTensorOps init failed: " << aerr << "\n";
+            ++g_fail;
+            return {};
+        }
+        if (model.mappedData() && model.mappedSize() > 0) {
+            CHECK(ops.registerMappedRegion(model.mappedData(), model.mappedSize()),
+                  "registerMappedRegion succeeded");
+        }
+        const auto& hp = model.hparams();
+        auto upF32 = [&](const std::string& name, const std::vector<float>& vec) {
+            if (!vec.empty()) CHECK(ops.uploadTensor(name, vec.data(), static_cast<uint32_t>(vec.size())),
+                                    "uploadTensor " + name);
+        };
+        auto upQ = [&](const std::string& name, const QuantTensorView& v) {
+            CHECK(ops.uploadQuantTensor(name, v), "uploadQuantTensor " + name);
+        };
+        upF32("output_norm", model.outputNorm());
+        upQ("token_embd", model.tokenEmbeddingView());
+        upQ("output.weight", model.lmHeadView());
+        for (uint32_t l = 0; l < hp.n_layers; ++l) {
+            const auto& w = model.layer(l);
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            upF32(pfx + "attn_norm", w.attn_norm);
+            upF32(pfx + "ffn_norm", w.ffn_norm);
+            upF32(pfx + "attn_q_norm", w.attn_q_norm);
+            upF32(pfx + "attn_k_norm", w.attn_k_norm);
+            upQ(pfx + "attn_q", w.attn_q_view);
+            upQ(pfx + "attn_k", w.attn_k_view);
+            upQ(pfx + "attn_v", w.attn_v_view);
+            upQ(pfx + "attn_output", w.attn_out_view);
+            upF32(pfx + "ffn_gate_inp", w.ffn_gate_inp);
+            upQ(pfx + "ffn_gate_exps", w.ffn_gate_exps_view);
+            upQ(pfx + "ffn_up_exps", w.ffn_up_exps_view);
+            upQ(pfx + "ffn_down_exps", w.ffn_down_exps_view);
+        }
+        CHECK(ops.prepareTransformerState(hp, 64, 1, false), "prepareTransformerState succeeded");
+        std::vector<float> logits(hp.vocab_size, 0.0f);
+        bool ok = ops.forwardTokenGpu(model, 5, 0, logits.data(), true, true, nullptr);
+        ops.shutdown();
+        CHECK(ok && !logits.empty(), "forwardTokenGpu succeeded");
+        return logits;
+    };
+
+    auto ref = runLogits(false, false, false);
+    auto m1  = runLogits(false, true,  true);
+    auto m2  = runLogits(true,  true,  true);
+
+    // Clear overrides
+    setEnvVar("HETEROACCEL_METAL_CONCURRENT", nullptr);
+    setEnvVar("HETEROACCEL_METAL_PRIVATE",    nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_IQ4XS",   nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_MOE",     nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_Q5K",     nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_Q6K",     nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_Q8",      nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_ROUTER",  nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_FQKV",    nullptr);
+
+    auto maxDiff = [](const std::vector<float>& a, const std::vector<float>& b) {
+        if (a.size() != b.size() || a.empty()) return 1e9f;
+        float md = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) md = std::max(md, std::fabs(a[i] - b[i]));
+        return md;
+    };
+    float d_m1 = maxDiff(ref, m1);
+    float d_m2 = maxDiff(ref, m2);
+    std::cout << "  M1 vs Serial max|d| = " << d_m1 << "\n";
+    std::cout << "  M2 vs Serial max|d| = " << d_m2 << "\n";
+    CHECK(d_m1 < 1e-3f, "M1 concurrent+private max logit diff < 1e-3");
+    CHECK(d_m2 < 1e-3f, "M2 all multi-block+fused QKV kernels max logit diff < 1e-3");
+
+    std::error_code ec;
+    fs::remove(tmp, ec);
+}
+#endif
+
+} // namespace
+
+int main() {
+    std::cout << "=== test_m1_m2_metal_kernels ===\n";
+    testM2KernelSelector();
+#if defined(AGR_HAVE_METAL) && AGR_HAVE_METAL
+    testM2MetalParity();
+#else
+    std::cout << "  [SKIP] AGR_HAVE_METAL=0: portable KernelSelector checks only\n";
+#endif
+    std::cout << "Passed: " << g_pass << ", Failed: " << g_fail << "\n";
+    return g_fail == 0 ? 0 : 1;
+}

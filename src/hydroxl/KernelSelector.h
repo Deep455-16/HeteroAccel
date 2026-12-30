@@ -43,6 +43,7 @@ struct KernelContext {
     uint32_t      quant_type = 0;   // GGML type id (0=F32, 1=F16, 2=Q4_0, 8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K, 23=IQ4_XS, ...)
     bool          has_metal_simdgroup_matrix = false;
     bool          is_vulkan_software_icd = false;
+    bool          prefer_multiblock_ilp = false; // M2: opt-in llama.cpp-inspired multi-block matvec kernels
     SystemMemoryPressure pressure = SystemMemoryPressure::NORMAL;
     CPUInfo       cpu_info;
 };

@@ -4168,6 +4168,664 @@ kernel void hydroxl_moe_batch_reduce_residual_rmsnorm_simd(
         normed_out[hbase + i] = hidden[hbase + i] * inv * next_weight[i];
     }
 }
+
+// =========================================================================
+// M2 Multi-Block ILP Quantized Metal Kernels (llama.cpp-inspired)
+//   - IQ4_XS 2-block-parallel (ix = lane/16, 16 weights per scale decode)
+//   - Q5_K   4-block-parallel (ix = lane%4, 16-bit bitwise scale unpack)
+//   - Q6_K   2-block-parallel (ix = lane%2, packed_uchar4 alignment-safe)
+//   - Q8_0   8-block vectorized (packed_char4 alignment-safe, NR0=1/2)
+//   - High-occupancy F32 MoE router (1 row/TG -> 128 TGs for E=128)
+//   - Grid-partitioned fused QKV (single dispatch across IQ4_XS/Q8_0/Q5_K)
+// =========================================================================
+
+inline float lut_dot4_lo(uint q, float4 y, threadgroup const float* lut) {
+    return lut[q & 0xFu] * y.x + lut[(q >> 8) & 0xFu] * y.y
+         + lut[(q >> 16) & 0xFu] * y.z + lut[(q >> 24) & 0xFu] * y.w;
+}
+inline float lut_dot4_hi(uint q, float4 y, threadgroup const float* lut) {
+    return lut[(q >> 4) & 0xFu] * y.x + lut[(q >> 12) & 0xFu] * y.y
+         + lut[(q >> 20) & 0xFu] * y.z + lut[(q >> 28) & 0xFu] * y.w;
+}
+
+inline float dot_iq4xs_2blk_16(device const uchar* blk, device const float* yb,
+                               uint ib, uint il, threadgroup const float* lut) {
+    device const float4* y4 = reinterpret_cast<device const float4*>(yb);
+    float4 yl0 = y4[0];
+    float4 yl1 = y4[4];
+    float4 yl2 = y4[1];
+    float4 yl3 = y4[5];
+    uint q0 = read_u32_a(blk + 8u + 16u * ib + 8u * il);
+    uint q1 = read_u32_a(blk + 8u + 16u * ib + 8u * il + 4u);
+    float s0 = lut[q0 & 0xFu]         * yl0.x
+             + lut[(q0 >> 8)  & 0xFu] * yl0.y
+             + lut[(q0 >> 16) & 0xFu] * yl0.z
+             + lut[(q0 >> 24) & 0xFu] * yl0.w
+             + lut[(q0 >> 4)  & 0xFu] * yl1.x
+             + lut[(q0 >> 12) & 0xFu] * yl1.y
+             + lut[(q0 >> 20) & 0xFu] * yl1.z
+             + lut[(q0 >> 28) & 0xFu] * yl1.w;
+    float s1 = lut[q1 & 0xFu]         * yl2.x
+             + lut[(q1 >> 8)  & 0xFu] * yl2.y
+             + lut[(q1 >> 16) & 0xFu] * yl2.z
+             + lut[(q1 >> 24) & 0xFu] * yl2.w
+             + lut[(q1 >> 4)  & 0xFu] * yl3.x
+             + lut[(q1 >> 12) & 0xFu] * yl3.y
+             + lut[(q1 >> 20) & 0xFu] * yl3.z
+             + lut[(q1 >> 28) & 0xFu] * yl3.w;
+    ushort sh = read_u16_a(blk + 2u);
+    uchar  sl = blk[4u + (ib >> 1)];
+    int ls = (int((sl >> (4u * (ib & 1u))) & 0xFu) | (int((sh >> (2u * ib)) & 3u) << 4)) - 32;
+    float d = float(as_type<half>(read_u16_a(blk)));
+    return (d * float(ls)) * (s0 + s1);
+}
+
+kernel void hydroxl_qmatvec_iq4xs_2blk_nr2_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float shmem_lut[16];
+    if (tid < 16u) shmem_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row0 = (tgid * 4u + sg) * 2u;
+    if (row0 >= pc.m_rows) return;
+    bool has1 = (row0 + 1u < pc.m_rows);
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = has1 ? (r0 + pc.row_bytes) : r0;
+
+    uint nb = pc.k_cols >> 8;
+    uint ix = lane >> 4;         // 0 or 1
+    uint it = lane & 15u;        // 0..15
+    uint ib = it >> 1;           // 0..7
+    uint il = it & 1u;           // 0 or 1
+    float a0 = 0.0f, a1 = 0.0f;
+    device const float* yb = x + ix * 256u + ib * 32u + il * 8u;
+    for (uint ibl = ix; ibl < nb; ibl += 2u) {
+        ulong off = ulong(ibl) * 136ul;
+        a0 += dot_iq4xs_2blk_16(r0 + off, yb, ib, il, shmem_lut);
+        if (has1) a1 += dot_iq4xs_2blk_16(r1 + off, yb, ib, il, shmem_lut);
+        yb += 512u;
+    }
+    float t0 = simd_sum(a0);
+    float t1 = has1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0) {
+        out[row0] = t0;
+        if (has1) out[row0 + 1u] = t1;
+    }
+}
+
+kernel void hydroxl_qmatvec_iq4xs_2blk_nr4_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float shmem_lut[16];
+    if (tid < 16u) shmem_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row0 = (tgid * 4u + sg) * 4u;
+    if (row0 >= pc.m_rows) return;
+    bool h1 = (row0 + 1u < pc.m_rows);
+    bool h2 = (row0 + 2u < pc.m_rows);
+    bool h3 = (row0 + 3u < pc.m_rows);
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = r0 + pc.row_bytes;
+    device const uchar* r2 = r1 + pc.row_bytes;
+    device const uchar* r3 = r2 + pc.row_bytes;
+
+    uint nb = pc.k_cols >> 8;
+    uint ix = lane >> 4;
+    uint it = lane & 15u;
+    uint ib = it >> 1;
+    uint il = it & 1u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    device const float* yb = x + ix * 256u + ib * 32u + il * 8u;
+    for (uint ibl = ix; ibl < nb; ibl += 2u) {
+        device const float4* y4 = reinterpret_cast<device const float4*>(yb);
+        float4 yl0 = y4[0];
+        float4 yl1 = y4[4];
+        float4 yl2 = y4[1];
+        float4 yl3 = y4[5];
+        ulong off = ulong(ibl) * 136ul;
+        ulong qoff = off + 8ul + 16ul * ib + 8ul * il;
+        auto accRow = [&](device const uchar* rp) -> float {
+            device const uchar* blk = rp + off;
+            uint q0 = read_u32_a(rp + qoff);
+            uint q1 = read_u32_a(rp + qoff + 4ul);
+            float s0 = lut_dot4_lo(q0, yl0, shmem_lut) + lut_dot4_hi(q0, yl1, shmem_lut)
+                     + lut_dot4_lo(q1, yl2, shmem_lut) + lut_dot4_hi(q1, yl3, shmem_lut);
+            ushort sh = read_u16_a(blk + 2u);
+            uchar  sl = blk[4u + (ib >> 1)];
+            int ls = (int((sl >> (4u * (ib & 1u))) & 0xFu) | (int((sh >> (2u * ib)) & 3u) << 4)) - 32;
+            return (float(as_type<half>(read_u16_a(blk))) * float(ls)) * s0;
+        };
+        a0 += accRow(r0);
+        if (h1) a1 += accRow(r1);
+        if (h2) a2 += accRow(r2);
+        if (h3) a3 += accRow(r3);
+        yb += 512u;
+    }
+    float t0 = simd_sum(a0);
+    float t1 = h1 ? simd_sum(a1) : 0.0f;
+    float t2 = h2 ? simd_sum(a2) : 0.0f;
+    float t3 = h3 ? simd_sum(a3) : 0.0f;
+    if (lane == 0) {
+        out[row0] = t0;
+        if (h1) out[row0 + 1u] = t1;
+        if (h2) out[row0 + 2u] = t2;
+        if (h3) out[row0 + 3u] = t3;
+    }
+}
+
+kernel void hydroxl_moe_decode_gate_up_swiglu_iq4xs_2blk(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     x [[buffer(1)]],
+    device float*           moe_act [[buffer(2)]],
+    device const uint*      top_experts [[buffer(3)]],
+    constant MoeDecodeFusedPC& pc [[buffer(4)]],
+    device const uchar*     W_up [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float shmem_lut[16];
+    if (tid2.x < 16u) shmem_lut[tid2.x] = float(kValuesIQ4NL[tid2.x]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row0 = (tgid.x * 4u + sg) * 2u;
+    uint slot = tgid.y;
+    if (row0 >= pc.n_ff) return;
+    bool has1 = (row0 + 1u < pc.n_ff);
+
+    uint eid = top_experts[slot];
+    device const uchar* g0 = W    + pc.gate_offset + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.gate_row_bytes;
+    device const uchar* u0 = W_up + pc.up_offset   + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.up_row_bytes;
+    device const uchar* g1 = has1 ? (g0 + pc.gate_row_bytes) : g0;
+    device const uchar* u1 = has1 ? (u0 + pc.up_row_bytes)   : u0;
+
+    uint nb = pc.k_cols >> 8;
+    uint ix = lane >> 4;
+    uint it = lane & 15u;
+    uint ib = it >> 1;
+    uint il = it & 1u;
+    float ga0 = 0.0f, ua0 = 0.0f, ga1 = 0.0f, ua1 = 0.0f;
+    device const float* yb = x + ix * 256u + ib * 32u + il * 8u;
+    for (uint ibl = ix; ibl < nb; ibl += 2u) {
+        device const float4* y4 = reinterpret_cast<device const float4*>(yb);
+        float4 yl0 = y4[0], yl1 = y4[4], yl2 = y4[1], yl3 = y4[5];
+        ulong off = ulong(ibl) * 136ul;
+        ulong qoff = off + 8ul + 16ul * ib + 8ul * il;
+        auto acc = [&](device const uchar* rp) -> float {
+            device const uchar* blk = rp + off;
+            uint q0 = read_u32_a(rp + qoff);
+            uint q1 = read_u32_a(rp + qoff + 4ul);
+            float s = lut_dot4_lo(q0, yl0, shmem_lut) + lut_dot4_hi(q0, yl1, shmem_lut)
+                    + lut_dot4_lo(q1, yl2, shmem_lut) + lut_dot4_hi(q1, yl3, shmem_lut);
+            ushort sh = read_u16_a(blk + 2u);
+            uchar  sl = blk[4u + (ib >> 1)];
+            int ls = (int((sl >> (4u * (ib & 1u))) & 0xFu) | (int((sh >> (2u * ib)) & 3u) << 4)) - 32;
+            return (float(as_type<half>(read_u16_a(blk))) * float(ls)) * s;
+        };
+        ga0 += acc(g0);
+        ua0 += acc(u0);
+        if (has1) { ga1 += acc(g1); ua1 += acc(u1); }
+        yb += 512u;
+    }
+    float gt0 = simd_sum(ga0), ut0 = simd_sum(ua0);
+    float gt1 = has1 ? simd_sum(ga1) : 0.0f;
+    float ut1 = has1 ? simd_sum(ua1) : 0.0f;
+    if (lane == 0) {
+        ulong base = ulong(slot) * ulong(pc.n_ff);
+        moe_act[base + row0] = (gt0 / (1.0f + exp(-gt0))) * ut0;
+        if (has1) moe_act[base + row0 + 1u] = (gt1 / (1.0f + exp(-gt1))) * ut1;
+    }
+}
+
+kernel void hydroxl_moe_decode_down_iq4xs_2blk(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     moe_act [[buffer(1)]],
+    device float*           moe_out [[buffer(2)]],
+    device const uint*      top_experts [[buffer(3)]],
+    constant MoeGroupedDownPC& pc [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float shmem_lut[16];
+    if (tid2.x < 16u) shmem_lut[tid2.x] = float(kValuesIQ4NL[tid2.x]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row0 = (tgid.x * 4u + sg) * 2u;
+    uint slot = tgid.y;
+    if (row0 >= pc.m_rows) return;
+    bool has1 = (row0 + 1u < pc.m_rows);
+    uint eid = top_experts[slot];
+    device const uchar* r0 = W + pc.byte_offset + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.row_bytes;
+    device const uchar* r1 = has1 ? (r0 + pc.row_bytes) : r0;
+    device const float* x = moe_act + ulong(slot) * ulong(pc.k_cols);
+
+    uint nb = pc.k_cols >> 8;
+    uint ix = lane >> 4;
+    uint it = lane & 15u;
+    uint ib = it >> 1;
+    uint il = it & 1u;
+    float a0 = 0.0f, a1 = 0.0f;
+    device const float* yb = x + ix * 256u + ib * 32u + il * 8u;
+    for (uint ibl = ix; ibl < nb; ibl += 2u) {
+        device const float4* y4 = reinterpret_cast<device const float4*>(yb);
+        float4 yl0 = y4[0], yl1 = y4[4], yl2 = y4[1], yl3 = y4[5];
+        ulong off = ulong(ibl) * 136ul;
+        ulong qoff = off + 8ul + 16ul * ib + 8ul * il;
+        auto acc = [&](device const uchar* rp) -> float {
+            device const uchar* blk = rp + off;
+            uint q0 = read_u32_a(rp + qoff);
+            uint q1 = read_u32_a(rp + qoff + 4ul);
+            float s = lut_dot4_lo(q0, yl0, shmem_lut) + lut_dot4_hi(q0, yl1, shmem_lut)
+                    + lut_dot4_lo(q1, yl2, shmem_lut) + lut_dot4_hi(q1, yl3, shmem_lut);
+            ushort sh = read_u16_a(blk + 2u);
+            uchar  sl = blk[4u + (ib >> 1)];
+            int ls = (int((sl >> (4u * (ib & 1u))) & 0xFu) | (int((sh >> (2u * ib)) & 3u) << 4)) - 32;
+            return (float(as_type<half>(read_u16_a(blk))) * float(ls)) * s;
+        };
+        a0 += acc(r0);
+        if (has1) a1 += acc(r1);
+        yb += 512u;
+    }
+    float t0 = simd_sum(a0);
+    float t1 = has1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0) {
+        ulong base = ulong(slot) * ulong(pc.m_rows);
+        moe_out[base + row0] = t0;
+        if (has1) moe_out[base + row0 + 1u] = t1;
+    }
+}
+
+template <int NR0>
+inline void qmatvec_q5k_4blk_impl(
+    device const uchar* W,
+    device const float* x,
+    device float*       out,
+    QMatvecPC           pc,
+    device const uint*  top_experts,
+    uint tgid, uint sg, uint lane)
+{
+    uint row0 = (tgid * 4u + sg) * uint(NR0);
+    if (row0 >= pc.m_rows) return;
+    uint nb = pc.k_cols >> 8;
+
+    uint tid = lane >> 2;  // 0..7
+    uint ix  = lane & 3u;  // 0..3
+    uint iq  = tid >> 2;   // 0 or 1
+    uint ir  = tid & 3u;   // 0..3
+    uint l0  = 8u * ir;
+    uint q_off = 32u * iq + l0;
+    uint y_off = 64u * iq + l0;
+    uchar hm1 = uchar(1u << (2u * iq));
+    uchar hm2 = uchar(hm1 << 1);
+    uchar hm3 = uchar(hm1 << 4);
+    uchar hm4 = uchar(hm2 << 4);
+    constexpr ushort kmask1 = 0x3f3f;
+    constexpr ushort kmask2 = 0x0f0f;
+    constexpr ushort kmask3 = 0xc0c0;
+
+    device const uchar* rp[NR0];
+    float sumf[NR0];
+    ulong q5_base = pc.byte_offset + ((pc.expert_slot != 0xFFFFFFFFu)
+        ? (ulong(top_experts[pc.expert_slot]) * pc.slice_bytes) : 0ul);
+    for (int r = 0; r < NR0; ++r) {
+        rp[r] = (row0 + uint(r) < pc.m_rows)
+            ? (W + q5_base + ulong(row0 + uint(r)) * pc.row_bytes) : W;
+        sumf[r] = 0.0f;
+    }
+
+    device const float* y1 = x + ix * 256u + y_off;
+    for (uint i = ix; i < nb; i += 4u) {
+        device const float* y2 = y1 + 128u;
+        float yl[16], yh[16];
+        float4 sumy = float4(0.0f);
+        for (uint l = 0; l < 8u; ++l) {
+            yl[l + 0u] = y1[l + 0u];  sumy.x += yl[l + 0u];
+            yl[l + 8u] = y1[l + 32u]; sumy.y += yl[l + 8u];
+            yh[l + 0u] = y2[l + 0u];  sumy.z += yh[l + 0u];
+            yh[l + 8u] = y2[l + 32u]; sumy.w += yh[l + 8u];
+        }
+        ulong boff = ulong(i) * 176ul;
+        for (int r = 0; r < NR0; ++r) {
+            if (row0 + uint(r) >= pc.m_rows) continue;
+            device const uchar* blk = rp[r] + boff;
+            float d    = float(as_type<half>(read_u16_a(blk)));
+            float dmin = float(as_type<half>(read_u16_a(blk + 2u)));
+            device const ushort* a = reinterpret_cast<device const ushort*>(blk + 4u) + iq;
+            ushort sc16[4];
+            sc16[0] = a[0] & kmask1;
+            sc16[1] = a[2] & kmask1;
+            sc16[2] = ((a[4] >> 0) & kmask2) | ((a[0] & kmask3) >> 2);
+            sc16[3] = ((a[4] >> 4) & kmask2) | ((a[2] & kmask3) >> 2);
+            thread const uchar* sc8 = reinterpret_cast<thread const uchar*>(sc16);
+            device const uchar* qh = blk + 16u + l0;
+            device const uchar* q1 = blk + 48u + q_off;
+            device const uchar* q2 = q1 + 64u;
+            float4 acc1 = float4(0.0f);
+            float4 acc2 = float4(0.0f);
+            for (uint l = 0; l < 8u; ++l) {
+                uchar h = qh[l];
+                acc1.x += yl[l + 0u] * float(q1[l] & 0x0Fu);
+                acc1.y += yl[l + 8u] * float(q1[l] >> 4);
+                acc1.z += yh[l + 0u] * float(q2[l] & 0x0Fu);
+                acc1.w += yh[l + 8u] * float(q2[l] >> 4);
+                acc2.x += float((h & hm1) != 0u) * yl[l + 0u];
+                acc2.y += float((h & hm2) != 0u) * yl[l + 8u];
+                acc2.z += float((h & hm3) != 0u) * yh[l + 0u];
+                acc2.w += float((h & hm4) != 0u) * yh[l + 8u];
+            }
+            sumf[r] += d * (float(sc8[0]) * (acc1.x + 16.0f * acc2.x)
+                          + float(sc8[1]) * (acc1.y + 16.0f * acc2.y)
+                          + float(sc8[4]) * (acc1.z + 16.0f * acc2.z)
+                          + float(sc8[5]) * (acc1.w + 16.0f * acc2.w))
+                     - dmin * (sumy.x * float(sc8[2]) + sumy.y * float(sc8[3])
+                             + sumy.z * float(sc8[6]) + sumy.w * float(sc8[7]));
+        }
+        y1 += 1024u;
+    }
+    for (int r = 0; r < NR0; ++r) {
+        if (row0 + uint(r) < pc.m_rows) {
+            float tot = simd_sum(sumf[r]);
+            if (lane == 0) out[row0 + uint(r)] = tot;
+        }
+    }
+}
+
+kernel void hydroxl_qmatvec_q5k_4blk_nr1_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    qmatvec_q5k_4blk_impl<1>(W, x, out, pc, top_experts, tgid, sg, lane);
+}
+
+kernel void hydroxl_qmatvec_q5k_4blk_nr2_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    qmatvec_q5k_4blk_impl<2>(W, x, out, pc, top_experts, tgid, sg, lane);
+}
+
+// Q6_K 2-block-parallel (block_q6_K = 210 B, 2-byte aligned ONLY -> packed_uchar4!)
+template <uint NSG>
+inline void qmatvec_q6k_2blk_nr2_impl(
+    device const uchar* W,
+    device const float* x,
+    device float*       out,
+    constant QMatvecPC& pc,
+    device const uint*  top_experts,
+    uint tgid, uint sg, uint lane)
+{
+    uint row0 = (tgid * NSG + sg) * 2u;
+    if (row0 >= pc.m_rows) return;
+    bool has1 = (row0 + 1u < pc.m_rows);
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = has1 ? (r0 + pc.row_bytes) : r0;
+
+    uint nb = pc.k_cols >> 8;
+    uint tid = lane >> 1;  // 0..15
+    uint ix  = lane & 1u;  // 0 or 1
+    uint ip  = tid >> 3;   // 0 or 1
+    uint il  = tid & 7u;   // 0..7
+    uint l0  = 4u * il;
+    uint is  = 8u * ip + (l0 >> 4);
+    uint y_off  = 128u * ip + l0;
+    uint ql_off =  64u * ip + l0;
+    uint qh_off =  32u * ip + l0;
+
+    float a0 = 0.0f, a1 = 0.0f;
+    device const float* yb = x + ix * 256u + y_off;
+    for (uint i = ix; i < nb; i += 2u) {
+        float4 y0 = *(device const float4*)(yb +  0u);
+        float4 y1 = *(device const float4*)(yb + 32u);
+        float4 y2 = *(device const float4*)(yb + 64u);
+        float4 y3 = *(device const float4*)(yb + 96u);
+        ulong boff = ulong(i) * 210ul;
+        auto acc = [&](device const uchar* rp) -> float {
+            device const uchar* blk = rp + boff;
+            float d = float(as_type<half>(read_u16_a(blk + 208u)));
+            packed_uchar4 q1v = *(device const packed_uchar4*)(blk + ql_off);
+            packed_uchar4 q2v = *(device const packed_uchar4*)(blk + ql_off + 32u);
+            packed_uchar4 qhv = *(device const packed_uchar4*)(blk + 128u + qh_off);
+            device const char* sc = reinterpret_cast<device const char*>(blk + 192u + is);
+            float s0 = y0.x * float(int((q1v[0] & 0xFu) | ((qhv[0] & 0x03u) << 4)) - 32)
+                     + y0.y * float(int((q1v[1] & 0xFu) | ((qhv[1] & 0x03u) << 4)) - 32)
+                     + y0.z * float(int((q1v[2] & 0xFu) | ((qhv[2] & 0x03u) << 4)) - 32)
+                     + y0.w * float(int((q1v[3] & 0xFu) | ((qhv[3] & 0x03u) << 4)) - 32);
+            float s1 = y1.x * float(int((q2v[0] & 0xFu) | ((qhv[0] & 0x0Cu) << 2)) - 32)
+                     + y1.y * float(int((q2v[1] & 0xFu) | ((qhv[1] & 0x0Cu) << 2)) - 32)
+                     + y1.z * float(int((q2v[2] & 0xFu) | ((qhv[2] & 0x0Cu) << 2)) - 32)
+                     + y1.w * float(int((q2v[3] & 0xFu) | ((qhv[3] & 0x0Cu) << 2)) - 32);
+            float s2 = y2.x * float(int((q1v[0] >> 4)   |  (qhv[0] & 0x30u))       - 32)
+                     + y2.y * float(int((q1v[1] >> 4)   |  (qhv[1] & 0x30u))       - 32)
+                     + y2.z * float(int((q1v[2] >> 4)   |  (qhv[2] & 0x30u))       - 32)
+                     + y2.w * float(int((q1v[3] >> 4)   |  (qhv[3] & 0x30u))       - 32);
+            float s3 = y3.x * float(int((q2v[0] >> 4)   | ((qhv[0] & 0xC0u) >> 2)) - 32)
+                     + y3.y * float(int((q2v[1] >> 4)   | ((qhv[1] & 0xC0u) >> 2)) - 32)
+                     + y3.z * float(int((q2v[2] >> 4)   | ((qhv[2] & 0xC0u) >> 2)) - 32)
+                     + y3.w * float(int((q2v[3] >> 4)   | ((qhv[3] & 0xC0u) >> 2)) - 32);
+            return d * (s0 * float(sc[0]) + s1 * float(sc[2]) + s2 * float(sc[4]) + s3 * float(sc[6]));
+        };
+        a0 += acc(r0);
+        if (has1) a1 += acc(r1);
+        yb += 512u;
+    }
+    float t0 = simd_sum(a0);
+    float t1 = has1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0) {
+        out[row0] = t0;
+        if (has1) out[row0 + 1u] = t1;
+    }
+}
+
+kernel void hydroxl_qmatvec_q6k_2blk_nr2_sg4(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    qmatvec_q6k_2blk_nr2_impl<4u>(W, x, out, pc, top_experts, tgid, sg, lane);
+}
+
+kernel void hydroxl_qmatvec_q6k_2blk_nr2_sg8(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    qmatvec_q6k_2blk_nr2_impl<8u>(W, x, out, pc, top_experts, tgid, sg, lane);
+}
+
+// Q8_0 8-block vectorized NR0=1 (block_q8_0 = 34 B, 2-byte aligned ONLY -> packed_char4!)
+kernel void hydroxl_qmatvec_q8_0_vec_nr1_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row = tgid * 4u + sg;
+    if (row >= pc.m_rows) return;
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row);
+    uint nb = pc.k_cols >> 5;
+    uint ix = lane >> 2;        // 0..7 -> 8 blocks per iteration
+    uint il = (lane & 3u) * 8u; // 0, 8, 16, 24
+    float acc = 0.0f;
+    for (uint b = ix; b < nb; b += 8u) {
+        device const uchar* blk = r0 + ulong(b) * 34ul;
+        float d = float(as_type<half>(read_u16_a(blk)));
+        packed_char4 q0 = *(device const packed_char4*)(blk + 2u + il);
+        packed_char4 q1 = *(device const packed_char4*)(blk + 6u + il);
+        device const float* xp = x + b * 32u + il;
+        float4 x0 = *(device const float4*)(xp);
+        float4 x1 = *(device const float4*)(xp + 4u);
+        acc += d * (dot(float4(q0), x0) + dot(float4(q1), x1));
+    }
+    float t = simd_sum(acc);
+    if (lane == 0) out[row] = t;
+}
+
+// High-occupancy F32 MoE router: 1 row / threadgroup (32 threads/TG -> 128 TGs for E=128!)
+kernel void hydroxl_matvec_f32_router_hiocc(
+    device const float* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    uint row  [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (row >= pc.m_rows) return;
+    uint k4 = pc.k_cols >> 2;
+    device const float4* x4 = reinterpret_cast<device const float4*>(x);
+    device const float4* r0 = reinterpret_cast<device const float4*>(W + ulong(row) * pc.k_cols);
+    float acc = 0.0f;
+    for (uint i = lane; i < k4; i += 32u) {
+        acc += dot(r0[i], x4[i]);
+    }
+    uint tail = k4 << 2;
+    if (tail + lane < pc.k_cols) {
+        acc += W[ulong(row) * pc.k_cols + tail + lane] * x[tail + lane];
+    }
+    float t = simd_sum(acc);
+    if (lane == 0) out[row] = t;
+}
+
+// Fused mixed-quant QKV decode (IQ4_XS Q, Q8_0 K, Q5_K V) in one grid-partitioned dispatch.
+struct FusedQkvPC {
+    ulong q_off, q_row_bytes;
+    ulong k_off, k_row_bytes;
+    ulong v_off, v_row_bytes;
+    uint  m_q, m_k, m_v, k_cols;
+    uint  tg_q, tg_k;
+};
+
+kernel void hydroxl_qkv_fused_iq4xs_q8_q5k(
+    device const uchar* Wq [[buffer(0)]],
+    device const uchar* Wk [[buffer(1)]],
+    device const uchar* Wv [[buffer(2)]],
+    device const float* x  [[buffer(3)]],
+    device float*       oq [[buffer(4)]],
+    device float*       ok [[buffer(5)]],
+    device float*       ov [[buffer(6)]],
+    constant FusedQkvPC& pc [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float shmem_lut[16];
+    if (tgid < pc.tg_q) {
+        if (tid < 16u) shmem_lut[tid] = float(kValuesIQ4NL[tid]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint row0 = (tgid * 4u + sg) * 4u;
+        if (row0 >= pc.m_q) return;
+        bool h1 = (row0 + 1u < pc.m_q), h2 = (row0 + 2u < pc.m_q), h3 = (row0 + 3u < pc.m_q);
+        device const uchar* r0 = Wq + pc.q_off + ulong(row0) * pc.q_row_bytes;
+        device const uchar* r1 = r0 + pc.q_row_bytes;
+        device const uchar* r2 = r1 + pc.q_row_bytes;
+        device const uchar* r3 = r2 + pc.q_row_bytes;
+        uint nb = pc.k_cols >> 8;
+        uint ix = lane >> 4, it = lane & 15u, ib = it >> 1, il = it & 1u;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        device const float* yb = x + ix * 256u + ib * 32u + il * 8u;
+        for (uint ibl = ix; ibl < nb; ibl += 2u) {
+            device const float4* y4 = reinterpret_cast<device const float4*>(yb);
+            float4 yl0 = y4[0], yl1 = y4[4], yl2 = y4[1], yl3 = y4[5];
+            ulong off = ulong(ibl) * 136ul;
+            ulong qoff = off + 8ul + 16ul * ib + 8ul * il;
+            auto acc = [&](device const uchar* rp) -> float {
+                device const uchar* blk = rp + off;
+                uint q0 = read_u32_a(rp + qoff), q1 = read_u32_a(rp + qoff + 4ul);
+                float s = lut_dot4_lo(q0, yl0, shmem_lut) + lut_dot4_hi(q0, yl1, shmem_lut)
+                        + lut_dot4_lo(q1, yl2, shmem_lut) + lut_dot4_hi(q1, yl3, shmem_lut);
+                ushort sh = read_u16_a(blk + 2u);
+                uchar  sl = blk[4u + (ib >> 1)];
+                int ls = (int((sl >> (4u * (ib & 1u))) & 0xFu) | (int((sh >> (2u * ib)) & 3u) << 4)) - 32;
+                return (float(as_type<half>(read_u16_a(blk))) * float(ls)) * s;
+            };
+            a0 += acc(r0);
+            if (h1) a1 += acc(r1);
+            if (h2) a2 += acc(r2);
+            if (h3) a3 += acc(r3);
+            yb += 512u;
+        }
+        float t0 = simd_sum(a0), t1 = h1 ? simd_sum(a1) : 0.0f, t2 = h2 ? simd_sum(a2) : 0.0f, t3 = h3 ? simd_sum(a3) : 0.0f;
+        if (lane == 0) {
+            oq[row0] = t0;
+            if (h1) oq[row0 + 1u] = t1;
+            if (h2) oq[row0 + 2u] = t2;
+            if (h3) oq[row0 + 3u] = t3;
+        }
+    } else if (tgid < pc.tg_q + pc.tg_k) {
+        uint row = (tgid - pc.tg_q) * 4u + sg;
+        if (row >= pc.m_k) return;
+        device const uchar* r0 = Wk + pc.k_off + ulong(row) * pc.k_row_bytes;
+        uint nb = pc.k_cols >> 5;
+        uint ix = lane >> 2;
+        uint il = (lane & 3u) * 8u;
+        float acc = 0.0f;
+        for (uint b = ix; b < nb; b += 8u) {
+            device const uchar* blk = r0 + ulong(b) * 34ul;
+            float d = float(as_type<half>(read_u16_a(blk)));
+            packed_char4 q0 = *(device const packed_char4*)(blk + 2u + il);
+            packed_char4 q1 = *(device const packed_char4*)(blk + 6u + il);
+            device const float* xp = x + b * 32u + il;
+            float4 x0 = *(device const float4*)(xp);
+            float4 x1 = *(device const float4*)(xp + 4u);
+            acc += d * (dot(float4(q0), x0) + dot(float4(q1), x1));
+        }
+        float t = simd_sum(acc);
+        if (lane == 0) ok[row] = t;
+    } else {
+        uint row = (tgid - pc.tg_q - pc.tg_k) * 4u + sg;
+        if (row >= pc.m_v) return;
+        // Call from fused QKV kernel: explicit thread-address-space copy
+        QMatvecPC vpc{pc.v_off, pc.v_row_bytes, 0ul, pc.m_v, pc.k_cols, 13u, 0xFFFFFFFFu};
+        qmatvec_q5k_4blk_impl<1>(Wv, x, ov, vpc, nullptr, tgid - pc.tg_q - pc.tg_k, sg, lane);
+    }
+}
 )";
 
 
@@ -4230,6 +4888,13 @@ struct MoeGroupedDownPC  {
 };
 struct MoeReduceRmsPC  { uint32_t n_embd, k_used; float eps; };
 struct ArgmaxPC          { uint32_t n; };
+struct FusedQkvPC        {
+    uint64_t q_off, q_row_bytes;
+    uint64_t k_off, k_row_bytes;
+    uint64_t v_off, v_row_bytes;
+    uint32_t m_q, m_k, m_v, k_cols;
+    uint32_t tg_q, tg_k;
+};
 
 struct MappedQuantEntry {
     QuantTensorView view;
@@ -4371,6 +5036,29 @@ struct MetalTensorOps::Impl {
     id<MTLComputePipelineState> psoMoeBatchReduceRms   = nil;
     id<MTLComputePipelineState> psoQMatmulQ8_0        = nil;
     id<MTLComputePipelineState> psoQMatmulMma64x32    = nil;
+
+    // M2 Multi-block ILP PSOs + A/B toggles
+    id<MTLComputePipelineState> psoQMatvecIQ4XS2BlkNr2 = nil;
+    id<MTLComputePipelineState> psoQMatvecIQ4XS2BlkNr4 = nil;
+    id<MTLComputePipelineState> psoMoeGateUpIQ4XS2Blk  = nil;
+    id<MTLComputePipelineState> psoMoeDownIQ4XS2Blk    = nil;
+    id<MTLComputePipelineState> psoQMatvecQ5K4BlkNr1   = nil;
+    id<MTLComputePipelineState> psoQMatvecQ5K4BlkNr2   = nil;
+    id<MTLComputePipelineState> psoQMatvecQ6K2BlkSg4   = nil;
+    id<MTLComputePipelineState> psoQMatvecQ6K2BlkSg8   = nil;
+    id<MTLComputePipelineState> psoQMatvecQ8_0VecNr1   = nil;
+    id<MTLComputePipelineState> psoRouterHiOcc         = nil;
+    id<MTLComputePipelineState> psoQkvFused            = nil;
+
+    bool m2Iq4xs  = false;
+    bool m2MoeIq4 = false;
+    bool m2Q5k    = false;
+    int  m2Q5kNr  = 1;
+    bool m2Q6k    = false;
+    int  m2Q6kSg  = 8;
+    bool m2Q8     = false;
+    bool m2Router = false;
+    bool m2Fqkv   = false;
 
     bool        hasSimdgroupMatrix = false;
     std::string lastSelectedKernel;
@@ -4684,6 +5372,51 @@ struct MetalTensorOps::Impl {
     ResolvedMatvecPlan resolveMatvecPlan(const QuantBinding& qb, uint32_t m_override = 0) const {
         ResolvedMatvecPlan plan;
         const uint32_t m_rows = (m_override > 0) ? m_override : qb.rows;
+
+        // M2 multi-block ILP overrides (A/B gated)
+        if (m2Iq4xs && qb.type == GGMLType::IQ4_XS && (qb.cols % 256u) == 0u) {
+            if (m_rows >= 2048u && (m_rows % 4u) == 0u && psoQMatvecIQ4XS2BlkNr4) {
+                plan.pso = psoQMatvecIQ4XS2BlkNr4; plan.rows_per_tg = 16; plan.tg_threads = 128;
+                plan.kernel_name = "hydroxl_qmatvec_iq4xs_2blk_nr4_simd";
+                plan.reason = "M2 IQ4_XS 2-block-parallel NR0=4";
+            } else if (psoQMatvecIQ4XS2BlkNr2) {
+                plan.pso = psoQMatvecIQ4XS2BlkNr2; plan.rows_per_tg = 8; plan.tg_threads = 128;
+                plan.kernel_name = "hydroxl_qmatvec_iq4xs_2blk_nr2_simd";
+                plan.reason = "M2 IQ4_XS 2-block-parallel NR0=2";
+            }
+        } else if (m2Q5k && qb.type == GGMLType::Q5_K && (qb.cols % 256u) == 0u) {
+            if (m2Q5kNr == 2 && psoQMatvecQ5K4BlkNr2) {
+                plan.pso = psoQMatvecQ5K4BlkNr2; plan.rows_per_tg = 8; plan.tg_threads = 128;
+                plan.kernel_name = "hydroxl_qmatvec_q5k_4blk_nr2_simd";
+                plan.reason = "M2 Q5_K 4-block-parallel NR0=2";
+            } else if (psoQMatvecQ5K4BlkNr1) {
+                plan.pso = psoQMatvecQ5K4BlkNr1; plan.rows_per_tg = 4; plan.tg_threads = 128;
+                plan.kernel_name = "hydroxl_qmatvec_q5k_4blk_nr1_simd";
+                plan.reason = "M2 Q5_K 4-block-parallel NR0=1";
+            }
+        } else if (m2Q6k && qb.type == GGMLType::Q6_K && (qb.cols % 256u) == 0u) {
+            if (m2Q6kSg == 4 && psoQMatvecQ6K2BlkSg4) {
+                plan.pso = psoQMatvecQ6K2BlkSg4; plan.rows_per_tg = 8; plan.tg_threads = 128;
+                plan.kernel_name = "hydroxl_qmatvec_q6k_2blk_nr2_sg4";
+                plan.reason = "M2 Q6_K 2-block-parallel NR0=2 SG=4";
+            } else if (psoQMatvecQ6K2BlkSg8) {
+                plan.pso = psoQMatvecQ6K2BlkSg8; plan.rows_per_tg = 16; plan.tg_threads = 256;
+                plan.kernel_name = "hydroxl_qmatvec_q6k_2blk_nr2_sg8";
+                plan.reason = "M2 Q6_K 2-block-parallel NR0=2 SG=8";
+            }
+        } else if (m2Q8 && qb.type == GGMLType::Q8_0 && (qb.cols % 32u) == 0u && psoQMatvecQ8_0VecNr1) {
+            plan.pso = psoQMatvecQ8_0VecNr1; plan.rows_per_tg = 4; plan.tg_threads = 128;
+            plan.kernel_name = "hydroxl_qmatvec_q8_0_vec_nr1_simd";
+            plan.reason = "M2 Q8_0 8-block vectorized NR0=1 (packed_char4)";
+        }
+        if (plan.pso) {
+            plan.n_tg = std::max(1u, (m_rows + plan.rows_per_tg - 1u) / plan.rows_per_tg);
+            plan.m_rows = m_rows;
+            plan.k_cols = qb.cols;
+            plan.qtype = static_cast<uint32_t>(qb.type);
+            return plan;
+        }
+
         KernelContext kctx;
         kctx.backend = KernelBackend::METAL;
         kctx.op = KernelOpKind::MATVEC_QUANT;
@@ -4733,7 +5466,14 @@ struct MetalTensorOps::Impl {
         plan.m_rows = m_rows;
         plan.k_cols = k_cols;
         plan.qtype = static_cast<uint32_t>(GGMLType::F32);
-        if (psoMatvecF32Nr4 && (k_cols % 4u) == 0u) {
+        if (m2Router && psoRouterHiOcc && m_rows <= 256u && (k_cols % 4u) == 0u) {
+            plan.pso = psoRouterHiOcc;
+            plan.rows_per_tg = 1;
+            plan.tg_threads = 32;
+            plan.n_tg = std::max(1u, m_rows);
+            plan.kernel_name = "hydroxl_matvec_f32_router_hiocc";
+            plan.reason = "M2 high-occupancy F32 router (1 row/TG)";
+        } else if (psoMatvecF32Nr4 && (k_cols % 4u) == 0u) {
             plan.pso = psoMatvecF32Nr4;
             plan.rows_per_tg = 16;
             plan.tg_threads = 128;
@@ -5131,6 +5871,19 @@ bool MetalTensorOps::initialize(std::string& error_out) {
         impl_->psoMoeBatchReduceRms   = impl_->makePso("hydroxl_moe_batch_reduce_residual_rmsnorm_simd", pso_err);
         impl_->psoQMatmulQ8_0        = impl_->makePso("hydroxl_qmatmul_q8_0_simd", pso_err);
         impl_->psoQMatmulMma64x32    = impl_->makePso("hydroxl_qmatmul_mma_64x32", pso_err);
+
+        // M2 Multi-block ILP PSOs
+        impl_->psoQMatvecIQ4XS2BlkNr2 = impl_->makePso("hydroxl_qmatvec_iq4xs_2blk_nr2_simd", pso_err);
+        impl_->psoQMatvecIQ4XS2BlkNr4 = impl_->makePso("hydroxl_qmatvec_iq4xs_2blk_nr4_simd", pso_err);
+        impl_->psoMoeGateUpIQ4XS2Blk  = impl_->makePso("hydroxl_moe_decode_gate_up_swiglu_iq4xs_2blk", pso_err);
+        impl_->psoMoeDownIQ4XS2Blk    = impl_->makePso("hydroxl_moe_decode_down_iq4xs_2blk", pso_err);
+        impl_->psoQMatvecQ5K4BlkNr1   = impl_->makePso("hydroxl_qmatvec_q5k_4blk_nr1_simd", pso_err);
+        impl_->psoQMatvecQ5K4BlkNr2   = impl_->makePso("hydroxl_qmatvec_q5k_4blk_nr2_simd", pso_err);
+        impl_->psoQMatvecQ6K2BlkSg4   = impl_->makePso("hydroxl_qmatvec_q6k_2blk_nr2_sg4", pso_err);
+        impl_->psoQMatvecQ6K2BlkSg8   = impl_->makePso("hydroxl_qmatvec_q6k_2blk_nr2_sg8", pso_err);
+        impl_->psoQMatvecQ8_0VecNr1   = impl_->makePso("hydroxl_qmatvec_q8_0_vec_nr1_simd", pso_err);
+        impl_->psoRouterHiOcc         = impl_->makePso("hydroxl_matvec_f32_router_hiocc", pso_err);
+        impl_->psoQkvFused            = impl_->makePso("hydroxl_qkv_fused_iq4xs_q8_q5k", pso_err);
 
         if (!pso_err.empty()) {
             error_out = pso_err;
@@ -5592,7 +6345,7 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
             lb.plan_out = impl_->resolveMatvecPlan(lb.attn_output);
         }
 
-        // M1.2 / M1.3 runtime toggles (default ON after A/B verification)
+        // M1.2 / M1.3 / M2 runtime toggles
         impl_->usePrivateState = true;
         if (const char* p = std::getenv("HETEROACCEL_METAL_PRIVATE")) {
             if (p[0] == '0') impl_->usePrivateState = false;
@@ -5601,6 +6354,27 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
         if (const char* c = std::getenv("HETEROACCEL_METAL_CONCURRENT")) {
             if (c[0] == '0') impl_->useConcurrentEnc = false;
         }
+        auto envFlag = [](const char* name, bool def) {
+            const char* v = std::getenv(name);
+            if (!v || !v[0]) return def;
+            return v[0] != '0';
+        };
+        // M2: Default measured winners ON (overrideable with =0 for A/B)
+        impl_->m2Iq4xs  = envFlag("HETEROACCEL_METAL_M2_IQ4XS",  false);
+        impl_->m2MoeIq4 = envFlag("HETEROACCEL_METAL_M2_MOE",    true);
+        impl_->m2Q5k    = envFlag("HETEROACCEL_METAL_M2_Q5K",    false);
+        impl_->m2Q5kNr  = 1;
+        if (const char* v = std::getenv("HETEROACCEL_METAL_M2_Q5K_NR")) {
+            if (v[0] == '2') impl_->m2Q5kNr = 2;
+        }
+        impl_->m2Q6k    = envFlag("HETEROACCEL_METAL_M2_Q6K",    false);
+        impl_->m2Q6kSg  = 8;
+        if (const char* v = std::getenv("HETEROACCEL_METAL_M2_Q6K_SG")) {
+            if (v[0] == '4') impl_->m2Q6kSg = 4;
+        }
+        impl_->m2Q8     = envFlag("HETEROACCEL_METAL_M2_Q8",     false);
+        impl_->m2Router = envFlag("HETEROACCEL_METAL_M2_ROUTER", false);
+        impl_->m2Fqkv   = envFlag("HETEROACCEL_METAL_M2_FQKV",   true);
 
         // Allocate workspace + KV cache buffers (M1.2: GPU-only intermediates use Private storage)
         impl_->dummyF32 = impl_->allocStateBuf(64);
@@ -5776,10 +6550,38 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                        hp.n_embd, hp.rms_norm_eps);
                 barrier();
 
-                // Independent Q, K, V projections read stateNormed, write disjoint buffers -> concurrent!
-                impl_->encodeQMatvecFast(e, lb.plan_q, lb.attn_q, impl_->stateNormed, impl_->stateQ);
-                impl_->encodeQMatvecFast(e, lb.plan_k, lb.attn_k, impl_->stateNormed, impl_->stateK);
-                impl_->encodeQMatvecFast(e, lb.plan_v, lb.attn_v, impl_->stateNormed, impl_->stateV);
+                // Independent Q, K, V projections read stateNormed, write disjoint buffers
+                if (impl_->m2Fqkv && impl_->psoQkvFused &&
+                    lb.attn_q.type == GGMLType::IQ4_XS &&
+                    lb.attn_k.type == GGMLType::Q8_0 &&
+                    lb.attn_v.type == GGMLType::Q5_K &&
+                    (hp.n_embd % 256u) == 0u) {
+                    uint32_t tg_q = (q_dim + 15u) / 16u;
+                    uint32_t tg_k = (kv_dim + 3u) / 4u;
+                    uint32_t tg_v = (kv_dim + 3u) / 4u;
+                    FusedQkvPC qkvpc{
+                        lb.attn_q.byte_offset, lb.attn_q.row_bytes,
+                        lb.attn_k.byte_offset, lb.attn_k.row_bytes,
+                        lb.attn_v.byte_offset, lb.attn_v.row_bytes,
+                        q_dim, kv_dim, kv_dim, hp.n_embd, tg_q, tg_k
+                    };
+                    [e setComputePipelineState:impl_->psoQkvFused];
+                    [e setBuffer:lb.attn_q.buf offset:0 atIndex:0];
+                    [e setBuffer:lb.attn_k.buf offset:0 atIndex:1];
+                    [e setBuffer:lb.attn_v.buf offset:0 atIndex:2];
+                    [e setBuffer:impl_->stateNormed offset:0 atIndex:3];
+                    [e setBuffer:impl_->stateQ offset:0 atIndex:4];
+                    [e setBuffer:impl_->stateK offset:0 atIndex:5];
+                    [e setBuffer:impl_->stateV offset:0 atIndex:6];
+                    [e setBytes:&qkvpc length:sizeof(qkvpc) atIndex:7];
+                    [e dispatchThreadgroups:MTLSizeMake(tg_q + tg_k + tg_v, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    impl_->telemetryDispatches += 1;
+                } else {
+                    impl_->encodeQMatvecFast(e, lb.plan_q, lb.attn_q, impl_->stateNormed, impl_->stateQ);
+                    impl_->encodeQMatvecFast(e, lb.plan_k, lb.attn_k, impl_->stateNormed, impl_->stateK);
+                    impl_->encodeQMatvecFast(e, lb.plan_v, lb.attn_v, impl_->stateNormed, impl_->stateV);
+                }
                 barrier();
 
                 // QK norm + RoPE + KV write
@@ -5899,7 +6701,12 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                             static_cast<uint32_t>(lb.ffn_gate_exps.type),
                             static_cast<uint32_t>(lb.ffn_up_exps.type)
                         };
-                        [e setComputePipelineState:(use_moe_gu_nr2 ? impl_->psoMoeDecodeGateUpNr2 : impl_->psoMoeDecodeGateUp)];
+                        const bool use_moe_gu_2blk = impl_->m2MoeIq4 && impl_->psoMoeGateUpIQ4XS2Blk &&
+                                                     lb.ffn_gate_exps.type == GGMLType::IQ4_XS &&
+                                                     lb.ffn_up_exps.type == GGMLType::IQ4_XS &&
+                                                     (hp.n_embd % 256u) == 0u;
+                        [e setComputePipelineState:(use_moe_gu_2blk ? impl_->psoMoeGateUpIQ4XS2Blk
+                                                  : (use_moe_gu_nr2 ? impl_->psoMoeDecodeGateUpNr2 : impl_->psoMoeDecodeGateUp))];
                         [e setBuffer:lb.ffn_gate_exps.buf offset:0 atIndex:0];
                         [e setBuffer:impl_->stateNormed offset:0 atIndex:1];
                         [e setBuffer:impl_->stateMoeAct offset:0 atIndex:2];
@@ -5917,7 +6724,11 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                             lb.ffn_down_exps.byte_offset, lb.ffn_down_exps.slice_bytes, lb.ffn_down_exps.row_bytes,
                             hp.n_embd, hp.n_ff_exp, static_cast<uint32_t>(lb.ffn_down_exps.type)
                         };
-                        [e setComputePipelineState:(use_moe_d_nr2 ? impl_->psoMoeDecodeDownNr2 : impl_->psoMoeDecodeDown)];
+                        const bool use_moe_d_2blk = impl_->m2MoeIq4 && impl_->psoMoeDownIQ4XS2Blk &&
+                                                    lb.ffn_down_exps.type == GGMLType::IQ4_XS &&
+                                                    (hp.n_ff_exp % 256u) == 0u;
+                        [e setComputePipelineState:(use_moe_d_2blk ? impl_->psoMoeDownIQ4XS2Blk
+                                                  : (use_moe_d_nr2 ? impl_->psoMoeDecodeDownNr2 : impl_->psoMoeDecodeDown))];
                         [e setBuffer:lb.ffn_down_exps.buf offset:0 atIndex:0];
                         [e setBuffer:impl_->stateMoeAct offset:0 atIndex:1];
                         [e setBuffer:impl_->stateMoeOut offset:0 atIndex:2];
@@ -7228,6 +8039,11 @@ void MetalTensorOps::shutdown() {
         impl_->psoMoeReduceRmsSimd = impl_->psoMoeBatchReduceRms = nil;
         impl_->psoAttnF16Online = impl_->psoAttnF16OnlineB = impl_->psoResRmsSimd = impl_->psoResRmsSimdB = nil;
         impl_->psoQMatmulQ8_0 = impl_->psoQMatmulMma64x32 = nil;
+        impl_->psoQMatvecIQ4XS2BlkNr2 = impl_->psoQMatvecIQ4XS2BlkNr4 = nil;
+        impl_->psoMoeGateUpIQ4XS2Blk = impl_->psoMoeDownIQ4XS2Blk = nil;
+        impl_->psoQMatvecQ5K4BlkNr1 = impl_->psoQMatvecQ5K4BlkNr2 = nil;
+        impl_->psoQMatvecQ6K2BlkSg4 = impl_->psoQMatvecQ6K2BlkSg8 = nil;
+        impl_->psoQMatvecQ8_0VecNr1 = impl_->psoRouterHiOcc = impl_->psoQkvFused = nil;
 
         impl_->library = nil;
         impl_->queue   = nil;
