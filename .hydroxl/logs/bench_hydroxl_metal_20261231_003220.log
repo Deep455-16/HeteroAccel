@@ -1,0 +1,6 @@
+WARMUP run=0 backend=hydroxl_metal gpu_used=true device="Apple M5 Pro" pp_tps=109.477 tg_tps=92.0688 ttft_ms=91.3444 out_tok=256 rss=16625664000 pressure=WARNING swap_delta=320012288
+MEASURED run=1 backend=hydroxl_metal gpu_used=true device="Apple M5 Pro" pp_tps=113.994 tg_tps=95.5442 ttft_ms=87.7248 out_tok=256 rss=16625664000 pressure=WARNING swap_delta=320012288
+MEASURED run=2 backend=hydroxl_metal gpu_used=true device="Apple M5 Pro" pp_tps=124.705 tg_tps=94.4035 ttft_ms=80.1902 out_tok=256 rss=16625664000 pressure=WARNING swap_delta=320012288
+MEASURED run=3 backend=hydroxl_metal gpu_used=true device="Apple M5 Pro" pp_tps=112.994 tg_tps=95.6174 ttft_ms=88.5013 out_tok=256 rss=16625664000 pressure=WARNING swap_delta=320012288
+MEASURED run=4 backend=hydroxl_metal gpu_used=true device="Apple M5 Pro" pp_tps=113.871 tg_tps=95.6749 ttft_ms=87.8193 out_tok=256 rss=16625664000 pressure=WARNING swap_delta=320012288
+MEASURED run=5 backend=hydroxl_metal gpu_used=true device="Apple M5 Pro" pp_tps=112.964 tg_tps=95.732 ttft_ms=88.5247 out_tok=256 rss=16625664000 pressure=WARNING swap_delta=320012288

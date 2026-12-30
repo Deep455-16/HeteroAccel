@@ -8839,6 +8839,12 @@ void MetalTensorOps::shutdown() {
         impl_->psoQMatvecQ5K4BlkNr1 = impl_->psoQMatvecQ5K4BlkNr2 = nil;
         impl_->psoQMatvecQ6K2BlkSg4 = impl_->psoQMatvecQ6K2BlkSg8 = nil;
         impl_->psoQMatvecQ8_0VecNr1 = impl_->psoRouterHiOcc = impl_->psoQkvFused = nil;
+        impl_->psoArgmaxStage1 = impl_->psoArgmaxStage2 = nil;
+        impl_->psoRouterSplitKNr2 = impl_->psoQMatvecQ8_0SplitKNr2 = nil;
+        impl_->psoQMatvecQ5K4BlkNr1Sg2 = impl_->psoQMatvecQ6K2BlkNr2Sg2 = nil;
+        impl_->psoQMatvecIQ4XS2BlkNr2Sg2 = impl_->psoQMatvecIQ4XS2BlkNr4Sg2 = nil;
+        impl_->psoMoeGateUpIQ4XS2BlkSg2 = impl_->psoMoeDownIQ4XS2BlkSg2 = nil;
+        impl_->psoMoeDownIQ4XS1BlkSg2 = impl_->psoMoeDownReduceIQ4XSSg2 = nil;
 
         impl_->library = nil;
         impl_->queue   = nil;

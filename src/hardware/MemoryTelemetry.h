@@ -36,7 +36,9 @@ struct SystemMemorySnapshot {
     uint64_t swap_total_bytes = 0;
     uint64_t swap_used_bytes = 0;
     SystemMemoryPressure pressure = SystemMemoryPressure::NORMAL;
+    SystemMemoryPressure os_pressure = SystemMemoryPressure::NORMAL;
     bool os_pressure_queried = false;
+    bool pressure_from_heuristic = false;
     bool simulated_override = false;
 };
 

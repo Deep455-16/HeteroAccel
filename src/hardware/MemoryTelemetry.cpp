@@ -142,12 +142,13 @@ SystemMemorySnapshot MemoryTelemetry::captureSystem() {
     if (sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure_lvl, &plen, nullptr, 0) == 0) {
         s.os_pressure_queried = true;
         if (pressure_lvl >= 4) {
-            s.pressure = SystemMemoryPressure::CRITICAL;
+            s.os_pressure = SystemMemoryPressure::CRITICAL;
         } else if (pressure_lvl >= 2) {
-            s.pressure = SystemMemoryPressure::WARNING;
+            s.os_pressure = SystemMemoryPressure::WARNING;
         } else {
-            s.pressure = SystemMemoryPressure::NORMAL;
+            s.os_pressure = SystemMemoryPressure::NORMAL;
         }
+        s.pressure = s.os_pressure;
     }
 #else
     {
@@ -180,14 +181,19 @@ SystemMemorySnapshot MemoryTelemetry::captureSystem() {
     }
 #endif
 
-    // Apply heuristic threshold if OS didn't already elevate pressure
-    if (s.total_physical_bytes > 0) {
+    // Apply percentage-of-RAM fallback heuristic ONLY when the OS does not
+    // provide a native kernel VM pressure signal (e.g. Linux / Windows).
+    // On macOS, kern.memorystatus_vm_pressure_level is authoritative so we do
+    // not fabricate CRITICAL pressure when the kernel reports NORMAL/WARNING.
+    if (!s.os_pressure_queried && s.total_physical_bytes > 0) {
         const double avail_ratio = static_cast<double>(s.available_reclaimable_bytes) /
                                    static_cast<double>(s.total_physical_bytes);
         if (avail_ratio < 0.08 && s.pressure < SystemMemoryPressure::CRITICAL) {
             s.pressure = SystemMemoryPressure::CRITICAL;
+            s.pressure_from_heuristic = true;
         } else if (avail_ratio < 0.16 && s.pressure < SystemMemoryPressure::WARNING) {
             s.pressure = SystemMemoryPressure::WARNING;
+            s.pressure_from_heuristic = true;
         }
     }
 

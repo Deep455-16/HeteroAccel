@@ -461,6 +461,9 @@ int runDevicesCommand(const HydroXLConfig& /*cfg*/, const ParsedCommand& cmd) {
 int runMemoryCommand(const HydroXLConfig& /*cfg*/, const ParsedCommand& cmd, const SessionTelemetry& tel) {
     auto sys = agr::MemoryTelemetry::captureSystem();
     auto proc = agr::MemoryTelemetry::captureProcess();
+    const char* psrc = sys.os_pressure_queried
+                           ? "os"
+                           : (sys.pressure_from_heuristic ? "heuristic" : "unknown");
     if (cmd.json) {
         std::cout << "{\n"
                   << "  \"process_rss_bytes\": " << proc.resident_rss_bytes << ",\n"
@@ -468,8 +471,11 @@ int runMemoryCommand(const HydroXLConfig& /*cfg*/, const ParsedCommand& cmd, con
                   << "  \"process_footprint_bytes\": " << proc.phys_footprint_bytes << ",\n"
                   << "  \"sys_total_bytes\": " << sys.total_physical_bytes << ",\n"
                   << "  \"sys_available_bytes\": " << sys.available_reclaimable_bytes << ",\n"
+                  << "  \"sys_wired_bytes\": " << sys.wired_bytes << ",\n"
+                  << "  \"sys_compressed_bytes\": " << sys.compressed_bytes << ",\n"
                   << "  \"sys_swap_used_bytes\": " << sys.swap_used_bytes << ",\n"
                   << "  \"pressure\": \"" << agr::memoryPressureToString(sys.pressure) << "\",\n"
+                  << "  \"pressure_source\": \"" << psrc << "\",\n"
                   << "  \"runtime_cache_bytes\": " << tel.active_cache_bytes << "\n}\n";
         return 0;
     }
@@ -478,9 +484,16 @@ int runMemoryCommand(const HydroXLConfig& /*cfg*/, const ParsedCommand& cmd, con
               << "  Process Peak RSS : " << term::formatBytes(proc.peak_resident_rss_bytes) << "\n"
               << "  Phys Footprint   : " << term::formatBytes(proc.phys_footprint_bytes) << "\n"
               << "  System Total     : " << term::formatBytes(sys.total_physical_bytes) << "\n"
-              << "  System Available : " << term::formatBytes(sys.available_reclaimable_bytes) << "\n"
-              << "  Swap Used        : " << term::formatBytes(sys.swap_used_bytes) << "\n"
-              << "  Memory Pressure  : " << agr::memoryPressureToString(sys.pressure) << "\n"
+              << "  System Available : " << term::formatBytes(sys.available_reclaimable_bytes) << "\n";
+    if (sys.wired_bytes > 0) {
+        std::cout << "  System Wired     : " << term::formatBytes(sys.wired_bytes) << "\n";
+    }
+    if (sys.compressed_bytes > 0) {
+        std::cout << "  System Compressed: " << term::formatBytes(sys.compressed_bytes) << "\n";
+    }
+    std::cout << "  Swap Used        : " << term::formatBytes(sys.swap_used_bytes) << "\n"
+              << "  Memory Pressure  : " << agr::memoryPressureToString(sys.pressure)
+              << " (" << psrc << ")\n"
               << "  Active KV/Cache  : " << (tel.active_cache_bytes ? term::formatBytes(tel.active_cache_bytes) : "N/A (no active session)") << "\n";
     return 0;
 }

@@ -1825,6 +1825,9 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
             is_ready_ = false;
             return false;
         }
+        // M2.5 memory audit: all F32 norm/bias/router vectors are now resident
+        // in Metal GPU buffers and never read on CPU by forwardTokenGpu/forwardBatchGpu.
+        model_->releaseUploadedF32Weights();
         use_quant_gpu_ = true;
     } else {
         const uint32_t hd = (hp.n_head_dim > 0) ? hp.n_head_dim : (hp.n_embd / std::max(1u, hp.n_heads));

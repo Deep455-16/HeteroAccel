@@ -191,6 +191,11 @@ public:
     /// duplicate host-side F32 layer copies while retaining needed metadata.
     void releaseUploadedGpuWeights();
 
+    /// M2.5 memory audit: In zero-copy quantized GPU mode, release duplicate
+    /// CPU-side F32 norm/bias/router copies after Metal upload completes.
+    /// Returns the number of bytes freed from host vectors.
+    size_t releaseUploadedF32Weights();
+
 private:
     bool loadHParams(GGUFLoader& gguf);
     bool loadTensor(GGUFLoader& gguf, const std::string& name,
