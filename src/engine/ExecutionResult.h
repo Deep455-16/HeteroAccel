@@ -23,6 +23,7 @@ enum class ExecutionBackendType {
     CPU,
     VULKAN,
     CUDA,
+    METAL,
     NPU,
 };
 
@@ -31,6 +32,7 @@ inline const char* toString(ExecutionBackendType t) {
         case ExecutionBackendType::CPU:    return "CPU";
         case ExecutionBackendType::VULKAN: return "Vulkan";
         case ExecutionBackendType::CUDA:   return "CUDA";
+        case ExecutionBackendType::METAL:  return "Metal";
         case ExecutionBackendType::NPU:    return "NPU";
         default:                           return "Unknown";
     }

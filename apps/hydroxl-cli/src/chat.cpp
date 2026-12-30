@@ -1,0 +1,575 @@
+// apps/hydroxl-cli/src/chat.cpp
+// Full interactive HydroXL terminal chat session with streaming, live throughput
+// footer, multiline input, graceful Ctrl+C cancellation, conversation history
+// management, strict no-silent-fallback backend handling, and all slash commands.
+#include "chat.h"
+#include "benchmark.h"
+#include "commands.h"
+#include "terminal.h"
+#include "update.h"
+
+#include "hardware/MemoryTelemetry.h"
+#include "orchestration/EngineOrchestrator.h"
+#include "orchestration/HardwareDetector.h"
+#include "orchestration/OrchestratorInit.h"
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace hydroxl_cli {
+
+namespace {
+
+std::atomic<bool> g_sigint_requested{false};
+std::atomic<bool> g_generating{false};
+std::atomic<bool> g_cancel_active{false};
+
+void handleSigint(int) {
+    if (g_generating.load(std::memory_order_acquire)) {
+        g_cancel_active.store(true, std::memory_order_release);
+    } else {
+        g_sigint_requested.store(true, std::memory_order_release);
+    }
+}
+
+struct ChatMessage {
+    std::string role; // "user" | "assistant"
+    std::string content;
+};
+
+std::string nowTag() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tm{};
+#if defined(_WIN32)
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm);
+    return buf;
+}
+
+std::string buildPrompt(const std::vector<ChatMessage>& history,
+                        const std::string& mode,
+                        int n_ctx) {
+    // Keep conversation within approximate context budget (4 chars/token heuristic)
+    const size_t char_budget = static_cast<size_t>(std::max(256, n_ctx - 256)) * 3;
+    std::vector<size_t> keep;
+    size_t used = 0;
+    for (size_t i = history.size(); i-- > 0;) {
+        size_t cost = history[i].content.size() + 32;
+        if (!keep.empty() && used + cost > char_budget) break;
+        keep.push_back(i);
+        used += cost;
+    }
+    std::ostringstream oss;
+    if (mode == "chat") {
+        for (size_t k = keep.size(); k-- > 0;) {
+            const auto& m = history[keep[k]];
+            oss << "<|im_start|>" << m.role << "\n" << m.content << "<|im_end|>\n";
+        }
+        oss << "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    } else {
+        // Raw mode: single turn prompt directly when only 1 user message, otherwise transcript
+        if (keep.size() == 1 && history[keep[0]].role == "user") {
+            return history[keep[0]].content;
+        }
+        for (size_t k = keep.size(); k-- > 0;) {
+            const auto& m = history[keep[k]];
+            if (m.role == "user") oss << "User: " << m.content << "\n";
+            else oss << "Assistant: " << m.content << "\n";
+        }
+        oss << "Assistant:";
+    }
+    return oss.str();
+}
+
+bool readPromptInput(std::string& out) {
+    out.clear();
+    std::string line;
+    if (!std::getline(std::cin, line)) return false;
+
+    // Triple-quote multiline block
+    if (line.rfind("\"\"\"", 0) == 0) {
+        std::string buf = line.substr(3);
+        auto end_pos = buf.find("\"\"\"");
+        if (end_pos != std::string::npos) {
+            out = buf.substr(0, end_pos);
+            return true;
+        }
+        while (std::getline(std::cin, line)) {
+            end_pos = line.find("\"\"\"");
+            if (end_pos != std::string::npos) {
+                buf += "\n" + line.substr(0, end_pos);
+                break;
+            }
+            buf += "\n" + line;
+        }
+        out = buf;
+        return true;
+    }
+
+    // Backslash continuation
+    out = line;
+    while (!out.empty() && out.back() == '\\') {
+        out.pop_back();
+        std::cout << term::dim() << "... " << term::reset() << std::flush;
+        if (!std::getline(std::cin, line)) break;
+        out += "\n" + line;
+    }
+    return true;
+}
+
+bool saveHistory(const std::string& path, const std::vector<ChatMessage>& history, std::string& err) {
+    std::error_code ec;
+    fs::path p(path);
+    if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+    std::ofstream out(p);
+    if (!out) {
+        err = "Failed to open file for writing: " + path;
+        return false;
+    }
+    for (const auto& m : history) {
+        out << "[" << m.role << "]\n" << m.content << "\n<<END>>\n";
+    }
+    return out.good();
+}
+
+bool loadHistory(const std::string& path, std::vector<ChatMessage>& history, std::string& err) {
+    std::ifstream in(path);
+    if (!in) {
+        err = "Failed to open history file: " + path;
+        return false;
+    }
+    std::vector<ChatMessage> loaded;
+    std::string line, role, content;
+    bool in_msg = false;
+    while (std::getline(in, line)) {
+        if (!in_msg && (line == "[user]" || line == "[assistant]")) {
+            role = line.substr(1, line.size() - 2);
+            content.clear();
+            in_msg = true;
+        } else if (in_msg && line == "<<END>>") {
+            loaded.push_back({role, content});
+            in_msg = false;
+        } else if (in_msg) {
+            if (!content.empty()) content.push_back('\n');
+            content += line;
+        }
+    }
+    history = std::move(loaded);
+    return true;
+}
+
+std::string resolveBackendDeviceName(const std::string& bid) {
+    auto& hw = agr::orchestration::HardwareDetector::instance();
+    hw.detect();
+    if (bid == "hydroxl_metal" || bid == "metal") {
+        if (const auto* d = hw.best_metal_gpu()) return d->name;
+        return "Metal GPU";
+    }
+    if (bid == "hydroxl_vulkan") {
+        if (const auto* d = hw.best_vulkan_gpu()) return d->name;
+        return "Vulkan GPU";
+    }
+    if (bid == "cuda") {
+        if (const auto* d = hw.best_cuda_gpu()) return d->name;
+        return "CUDA GPU";
+    }
+    for (const auto& d : hw.devices()) {
+        if (d.type == agr::orchestration::DeviceInfo::Type::CPU) return d.name;
+    }
+    return "CPU";
+}
+
+struct ActiveRuntime {
+    std::shared_ptr<agr::orchestration::IInferenceEngine> engine;
+    std::string model_path;
+    std::string backend_id;
+    std::string device_name;
+    DiscoveredModel meta;
+    int n_ctx = 2048;
+
+    void unload() {
+        if (engine) {
+            engine->shutdown();
+            engine.reset();
+        }
+    }
+
+    bool load(const std::string& mpath, const std::string& requested_backend,
+              int ctx_len, std::string& err) {
+        unload();
+        std::string canonical = normalizeBackendName(requested_backend);
+        if (canonical.empty()) {
+            err = "Unsupported backend '" + requested_backend +
+                  "'. Valid options: metal, cpu, llama.cpp, vulkan, cuda.";
+            return false;
+        }
+        DiscoveredModel dm = inspectGgufModel(mpath);
+        if (!dm.accessible) {
+            err = "Model not accessible: " + mpath + " (" + dm.error + ")";
+            return false;
+        }
+        if (!dm.valid_gguf) {
+            err = "Invalid GGUF model: " + mpath + " (" + dm.error + ")";
+            return false;
+        }
+
+        auto& hw = agr::orchestration::HardwareDetector::instance();
+        hw.detect();
+        auto& orch = agr::orchestration::EngineOrchestrator::instance();
+        orch.reset();
+        agr::orchestration::register_default_backends(orch, hw);
+
+        agr::orchestration::EngineOrchestrator::SelectionRequest sreq;
+        sreq.model_path = mpath;
+        sreq.forced_backend = canonical;
+        sreq.allow_cpu_fallback = false; // Strict: never silently switch backend!
+        sreq.n_ctx = static_cast<size_t>(ctx_len);
+        sreq.context_size_override = ctx_len;
+
+        auto sel = orch.select_backend(sreq);
+        if (sel.selected_backend != canonical) {
+            err = "Backend '" + canonical + "' is unavailable (" + sel.reason +
+                  "). Use '/backend cpu' or '/backend metal' to switch explicitly.";
+            return false;
+        }
+
+        std::cout << term::dim() << "Loading " << dm.filename << " on " << canonical
+                  << "..." << term::reset() << std::flush;
+        auto eng = orch.create_engine(sel, sreq, err);
+        std::cout << "\r" << std::string(72, ' ') << "\r" << std::flush;
+        if (!eng) {
+            err = "Failed to initialize '" + canonical + "': " + err;
+            return false;
+        }
+
+        engine = std::move(eng);
+        model_path = mpath;
+        backend_id = engine->backend_id();
+        device_name = resolveBackendDeviceName(backend_id);
+        meta = std::move(dm);
+        n_ctx = ctx_len;
+        return true;
+    }
+};
+
+} // namespace
+
+int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetry& tel) {
+    std::string model_path = cfg.resolvePath(cmd.model.empty() ? cfg.default_model : cmd.model);
+    std::string backend_req = cmd.backend.empty() ? cfg.default_backend : cmd.backend;
+    int n_ctx = (cmd.n_ctx > 0) ? cmd.n_ctx : cfg.context_length;
+    int max_tokens = (cmd.max_tokens > 0) ? cmd.max_tokens : cfg.max_tokens;
+    float temperature = (cmd.temperature >= 0.0f) ? cmd.temperature : cfg.temperature;
+
+    ActiveRuntime rt;
+    std::string err;
+    if (!rt.load(model_path, backend_req, n_ctx, err)) {
+        std::cerr << term::red() << "Error: " << err << term::reset() << "\n";
+        std::cerr << "Tip: run './hydroxl models scan' or pass '--model <path>' / '--backend <name>'.\n";
+        return 1;
+    }
+
+    tel.setActive(rt.model_path, rt.backend_id, rt.device_name, rt.n_ctx, cfg.threads, 0, 0);
+
+    std::string model_label = rt.meta.filename;
+    if (rt.meta.quantization != "N/A") model_label += " (" + rt.meta.quantization + ")";
+    term::printBanner(model_label, rt.backend_id, rt.device_name, "Ready");
+    std::cout << term::dim() << "Type /help for commands, /exit to quit.\n\n" << term::reset();
+
+    auto prev_sigint = std::signal(SIGINT, handleSigint);
+    std::vector<ChatMessage> history;
+    int total_ctx_used = 0;
+
+    while (true) {
+        g_sigint_requested.store(false, std::memory_order_release);
+        std::cout << term::bold() << "You: " << term::reset() << std::flush;
+
+        std::string input;
+        if (!readPromptInput(input)) {
+            std::cout << "\n";
+            break;
+        }
+        if (g_sigint_requested.load(std::memory_order_acquire)) {
+            std::cout << "\n";
+            if (input.empty()) break;
+            continue;
+        }
+
+        // Trim leading/trailing whitespace
+        size_t s0 = input.find_first_not_of(" \t\r\n");
+        if (s0 == std::string::npos) continue;
+        size_t s1 = input.find_last_not_of(" \t\r\n");
+        input = input.substr(s0, s1 - s0 + 1);
+
+        // Slash command handling — NEVER sent to model as a prompt
+        SlashCommand sc = parseSlashCommand(input);
+        if (sc.is_slash) {
+            if (sc.name == "/exit" || sc.name == "/quit") {
+                std::cout << term::dim() << "Goodbye.\n" << term::reset();
+                break;
+            } else if (sc.name == "/help") {
+                printChatHelp();
+            } else if (sc.name == "/clear") {
+                term::clearScreen();
+            } else if (sc.name == "/reset") {
+                history.clear();
+                total_ctx_used = 0;
+                tel.active_ctx_used = 0;
+                std::cout << term::green() << "Conversation history and context reset.\n" << term::reset();
+            } else if (sc.name == "/version") {
+                std::cout << "hydroxl " << HYDROXL_CLI_VERSION
+                          << " (HeteroAccel commit " << HYDROXL_GIT_COMMIT << ")\n";
+            } else if (sc.name == "/info") {
+                std::cout << term::bold() << "Runtime Info" << term::reset() << "\n"
+                          << "  Model       : " << rt.model_path << "\n"
+                          << "  Arch / Quant: " << rt.meta.architecture << " / " << rt.meta.quantization << "\n"
+                          << "  Backend     : " << rt.backend_id << "\n"
+                          << "  Device      : " << rt.device_name << "\n"
+                          << "  Context     : " << total_ctx_used << " / " << rt.n_ctx << "\n"
+                          << "  Max Tokens  : " << max_tokens << " | Temp: " << temperature << "\n";
+            } else if (sc.name == "/status") {
+                ParsedCommand p; p.command = "memory";
+                std::cout << "Status: " << (tel.busy ? "BUSY" : "READY")
+                          << " | Backend: " << rt.backend_id
+                          << " | Device: " << rt.device_name << "\n";
+                runMemoryCommand(cfg, p, tel);
+            } else if (sc.name == "/bench") {
+                ParsedCommand bp;
+                bp.command = "bench";
+                bp.model = rt.model_path;
+                bp.backend = rt.backend_id;
+                bp.runs = 3;
+                bp.warmup = 1;
+                for (size_t i = 0; i < sc.args.size(); ++i) {
+                    if (sc.args[i] == "--runs" && i + 1 < sc.args.size()) {
+                        try { bp.runs = std::stoi(sc.args[++i]); } catch (...) {}
+                    } else if (sc.args[i] == "--warmup" && i + 1 < sc.args.size()) {
+                        try { bp.warmup = std::stoi(sc.args[++i]); } catch (...) {}
+                    }
+                }
+                // Release active model first to avoid doubling 16.46 GB on 24 GB unified RAM!
+                rt.unload();
+                runBenchCommand(cfg, bp, tel);
+                std::string rerr;
+                if (!rt.load(model_path, rt.backend_id, rt.n_ctx, rerr)) {
+                    std::cerr << term::red() << "Reload failed: " << rerr << term::reset() << "\n";
+                }
+            } else if (sc.name == "/models") {
+                ParsedCommand p; p.command = "models";
+                if (!sc.args.empty()) p.subcommand = sc.args[0];
+                runModelsCommand(cfg, p, tel);
+            } else if (sc.name == "/model") {
+                if (sc.args.empty()) {
+                    std::cout << "Active model: " << rt.model_path << "\n";
+                } else if (sc.args[0] == "inspect") {
+                    ParsedCommand p; p.command = "models"; p.subcommand = "inspect";
+                    p.positional.push_back(sc.args.size() > 1 ? cfg.resolvePath(sc.args[1]) : rt.model_path);
+                    runModelsCommand(cfg, p, tel);
+                } else {
+                    std::string target = (sc.args[0] == "switch" && sc.args.size() > 1) ? sc.args[1] : sc.raw_arg;
+                    std::string resolved = cfg.resolvePath(target);
+                    std::string lerr;
+                    if (rt.load(resolved, rt.backend_id, rt.n_ctx, lerr)) {
+                        model_path = resolved;
+                        history.clear();
+                        total_ctx_used = 0;
+                        tel.setActive(rt.model_path, rt.backend_id, rt.device_name, rt.n_ctx, cfg.threads, 0, 0);
+                        std::cout << term::green() << "Switched model to " << rt.meta.filename << term::reset() << "\n";
+                    } else {
+                        std::cerr << term::red() << lerr << term::reset() << "\n";
+                    }
+                }
+            } else if (sc.name == "/backend") {
+                if (sc.args.empty()) {
+                    std::cout << "Active backend: " << rt.backend_id << " (" << rt.device_name << ")\n";
+                } else {
+                    std::string next_b = sc.args[0];
+                    std::string prev_b = rt.backend_id;
+                    std::string lerr;
+                    if (rt.load(rt.model_path, next_b, rt.n_ctx, lerr)) {
+                        tel.setActive(rt.model_path, rt.backend_id, rt.device_name, rt.n_ctx, cfg.threads, total_ctx_used, 0);
+                        std::cout << term::green() << "Switched backend: " << prev_b << " -> " << rt.backend_id << term::reset() << "\n";
+                    } else {
+                        std::cerr << term::red() << lerr << term::reset() << "\n";
+                        // Restore previous backend cleanly if available
+                        std::string dummy;
+                        rt.load(model_path, prev_b, n_ctx, dummy);
+                    }
+                }
+            } else if (sc.name == "/history") {
+                if (history.empty()) {
+                    std::cout << "Conversation history is empty.\n";
+                } else {
+                    for (size_t i = 0; i < history.size(); ++i) {
+                        std::cout << term::bold() << "[" << (i + 1) << " " << history[i].role << "] "
+                                  << term::reset() << history[i].content << "\n";
+                    }
+                }
+            } else if (sc.name == "/save") {
+                if (sc.raw_arg.empty()) {
+                    std::cerr << "Usage: /save <filename>\n";
+                } else {
+                    std::string serr;
+                    if (saveHistory(cfg.resolvePath(sc.raw_arg), history, serr)) {
+                        std::cout << term::green() << "Saved " << history.size() << " messages to " << sc.raw_arg << term::reset() << "\n";
+                    } else {
+                        std::cerr << term::red() << serr << term::reset() << "\n";
+                    }
+                }
+            } else if (sc.name == "/load") {
+                if (sc.raw_arg.empty()) {
+                    std::cerr << "Usage: /load <filename>\n";
+                } else {
+                    std::string lerr;
+                    if (loadHistory(cfg.resolvePath(sc.raw_arg), history, lerr)) {
+                        std::cout << term::green() << "Loaded " << history.size() << " messages from " << sc.raw_arg << term::reset() << "\n";
+                    } else {
+                        std::cerr << term::red() << lerr << term::reset() << "\n";
+                    }
+                }
+            } else if (sc.name == "/speed") {
+                ParsedCommand p; p.command = "speed";
+                if (!sc.args.empty()) p.subcommand = sc.args[0];
+                runSpeedCommand(cfg, p, tel);
+            } else if (sc.name == "/perf") {
+                ParsedCommand p; p.command = "perf";
+                runPerfCommand(cfg, p, tel);
+            } else if (sc.name == "/latency") {
+                ParsedCommand p; p.command = "latency";
+                runLatencyCommand(cfg, p, tel);
+            } else if (sc.name == "/telemetry") {
+                ParsedCommand p; p.command = "telemetry";
+                runTelemetryCommand(cfg, p, tel);
+            } else if (sc.name == "/device" || sc.name == "/devices") {
+                ParsedCommand p; p.command = "devices";
+                if (!sc.args.empty()) p.subcommand = sc.args[0];
+                if (p.subcommand == "bandwidth") p.bandwidth = true;
+                else if (p.subcommand == "detail") p.detail = true;
+                else if (p.subcommand == "memory") p.memory = true;
+                else if (p.subcommand == "backends") p.backends = true;
+                runDevicesCommand(cfg, p);
+            } else if (sc.name == "/memory") {
+                ParsedCommand p; p.command = "memory";
+                if (!sc.args.empty() && sc.args[0] == "pressure") p.pressure = true;
+                runMemoryCommand(cfg, p, tel);
+            } else if (sc.name == "/cache") {
+                ParsedCommand p; p.command = "cache";
+                runCacheCommand(cfg, p, tel);
+            } else if (sc.name == "/threads") {
+                std::cout << "Configured threads: " << (cfg.threads > 0 ? std::to_string(cfg.threads) : "auto (all performance cores)") << "\n";
+            } else if (sc.name == "/context") {
+                std::cout << "Context window: " << total_ctx_used << " / " << rt.n_ctx << " tokens\n";
+            } else if (sc.name == "/queue") {
+                std::cout << "Execution queue: " << (tel.busy ? "1 active" : "0 active (idle)") << "\n";
+            } else if (sc.name == "/diagnostics") {
+                ParsedCommand p; p.command = "diagnostics";
+                runDiagnosticsCommand(cfg, p, tel);
+            } else if (sc.name == "/logs") {
+                ParsedCommand p; p.command = "logs";
+                runLogsCommand(cfg, p);
+            } else if (sc.name == "/storage") {
+                ParsedCommand p; p.command = "storage";
+                if (!sc.args.empty()) p.subcommand = sc.args[0];
+                runStorageCommand(cfg, p);
+            } else if (sc.name == "/update") {
+                bool check_only = (!sc.args.empty() && sc.args[0] == "--check");
+                runUpdate(cfg, check_only, false);
+            } else {
+                std::cerr << term::yellow() << "Unknown command '" << sc.name
+                          << "'. Type /help for available commands.\n" << term::reset();
+            }
+            std::cout << "\n";
+            continue;
+        }
+
+        // Normal prompt -> stream generation
+        history.push_back({"user", input});
+        std::string full_prompt = buildPrompt(history, cfg.chat_mode, rt.n_ctx);
+
+        agr::orchestration::InferenceRequest req;
+        req.prompt = full_prompt;
+        req.max_new_tokens = max_tokens;
+        req.temperature = temperature;
+        req.top_p = cfg.top_p;
+        req.repeat_penalty = cfg.repeat_penalty;
+        req.parse_special = (cfg.chat_mode == "chat");
+        g_cancel_active.store(false, std::memory_order_release);
+        req.cancel_flag = &g_cancel_active;
+
+        std::cout << "\n" << term::cyan() << term::bold() << "HydroXL: " << term::reset() << std::flush;
+        std::string reply;
+        g_generating.store(true, std::memory_order_release);
+        tel.busy = true;
+
+        agr::orchestration::InferenceResult res;
+        bool ok = rt.engine->run_stream(req, [&](const std::string& piece, int /*tok_id*/) -> bool {
+            if (g_cancel_active.load(std::memory_order_acquire)) return false;
+            std::cout << piece << std::flush;
+            reply += piece;
+            return true;
+        }, res);
+
+        tel.busy = false;
+        g_generating.store(false, std::memory_order_release);
+        std::cout << "\n";
+
+        if (!ok && !g_cancel_active.load(std::memory_order_acquire)) {
+            std::cerr << term::red() << "Generation error: " << res.error << term::reset() << "\n\n";
+            history.pop_back();
+            continue;
+        }
+        if (g_cancel_active.load(std::memory_order_acquire)) {
+            std::cout << term::yellow() << "[cancelled]\n" << term::reset();
+        }
+        history.push_back({"assistant", reply});
+        total_ctx_used = res.prompt_tokens + res.output_tokens;
+        auto proc = agr::MemoryTelemetry::captureProcess();
+        tel.setActive(rt.model_path, res.backend_used, rt.device_name, rt.n_ctx, cfg.threads,
+                      total_ctx_used, static_cast<uint64_t>(res.peak_memory_bytes));
+
+        double mpt = (res.tokens_per_second > 0.0f) ? (1000.0 / res.tokens_per_second) : 0.0;
+        RuntimeSpeedSample s;
+        s.timestamp = nowTag();
+        s.model_path = rt.model_path;
+        s.backend = res.backend_used;
+        s.prompt_tokens = res.prompt_tokens;
+        s.output_tokens = res.output_tokens;
+        s.prefill_tps = res.prompt_tokens_per_second;
+        s.decode_tps = res.tokens_per_second;
+        s.ttft_ms = res.ttft_ms;
+        s.ms_per_token = mpt;
+        s.generation_ms = res.generation_ms;
+        s.rss_bytes = proc.resident_rss_bytes;
+        s.live_from_session = true;
+        tel.record(s);
+
+        std::cout << term::dim() << std::fixed << std::setprecision(2)
+                  << "[" << res.backend_used
+                  << " | pp=" << res.prompt_tokens_per_second << " tok/s (" << res.prompt_tokens << " tok)"
+                  << " | tg=" << res.tokens_per_second << " tok/s (" << res.output_tokens << " tok, " << mpt << " ms/tok)"
+                  << " | ttft=" << res.ttft_ms << " ms]\n\n" << term::reset();
+    }
+
+    std::signal(SIGINT, prev_sigint);
+    rt.unload();
+    return 0;
+}
+
+} // namespace hydroxl_cli

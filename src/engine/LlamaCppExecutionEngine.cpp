@@ -200,7 +200,8 @@ ExecutionResult LlamaCppExecutionEngine::mapResult(const InferenceResult& r) con
 
     er.telemetry.backend_name   = "LlamaCppBackend";
     er.telemetry.device_name    = r.telemetry.device_name;
-    er.telemetry.gpu_used       = r.telemetry.vulkan_used || r.telemetry.gpu_layers > 0;
+    er.telemetry.gpu_used       = r.telemetry.gpu_used || r.telemetry.metal_used ||
+                                  r.telemetry.vulkan_used || r.telemetry.gpu_layers > 0;
     er.telemetry.gpu_layers     = r.telemetry.gpu_layers;
     er.telemetry.prompt_tokens  = r.telemetry.prompt_tokens;
     er.telemetry.output_tokens  = r.telemetry.output_tokens;
@@ -213,9 +214,11 @@ ExecutionResult LlamaCppExecutionEngine::mapResult(const InferenceResult& r) con
     er.telemetry.fallbacks      = r.telemetry.fallbacks;
 
     // Map backend string to enum
-    if (r.telemetry.backend == "Vulkan" || r.telemetry.vulkan_used) {
+    if (r.telemetry.backend == "Metal" || r.telemetry.metal_used) {
+        er.telemetry.backend_type = ExecutionBackendType::METAL;
+    } else if (r.telemetry.backend == "Vulkan" || r.telemetry.vulkan_used) {
         er.telemetry.backend_type = ExecutionBackendType::VULKAN;
-    } else if (r.telemetry.backend == "CUDA") {
+    } else if (r.telemetry.backend == "CUDA" || r.telemetry.cuda_used) {
         er.telemetry.backend_type = ExecutionBackendType::CUDA;
     } else {
         er.telemetry.backend_type = ExecutionBackendType::CPU;

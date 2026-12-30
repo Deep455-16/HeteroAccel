@@ -1,0 +1,60 @@
+CMD: /Users/apple/Downloads/HeteroAccel-main/build/adaptive-gpu infer --model /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf --backend hydroxl_cpu --raw --greedy --n-ctx 2048 --max-tokens 256 --prompt Explain heterogeneous Mixture-of-Experts inference.
+RC: 0
+WALL_S: 4.3109
+SWAP_DELTA_B: 0
+
+=== STDOUT ===
+=== HeteroAccel Orchestrated Inference ===
+Model:   /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf
+Arch:    qwen3moe (n_ctx=2048, quant=23)
+Format:  raw
+Backend: hydroxl_cpu
+Reason:  Forced backend override matched and verified
+Prompt:  Explain heterogeneous Mixture-of-Experts inference.
+
+Generating...
+---------------------------------------------
+ What is the difference between homogeneous and heterogeneous Mixture-of-Experts?
+
+Heterogeneous Mixture-of-Experts (MoE) inference refers to a type of machine learning architecture where multiple specialized models, or "experts," are combined to solve a problem. The key characteristic of heterogeneous MoE is that the individual experts are not all the same; they can be different types of models, such as different neural network architectures, decision trees, or other machine learning models. This contrasts with homogeneous MoE, where all the experts are of the same type.
+
+In a heterogeneous MoE setup, each expert is typically trained on a specific subset of the data or a particular aspect of the problem. The combination of these diverse experts can lead to better performance, as they can capture different patterns and features in the data. The process of combining the experts' outputs is usually done through a gating network, which determines the weight or contribution of each expert based on the input data.
+
+The main difference between homogeneous and heterogeneous MoE lies in the diversity of the experts. Homogeneous MoE uses identical or similar models, which can be easier to train and manage but may not capture the full complexity of the data. Heterogeneous MoE, on the other hand, leverages the strengths of different
+---------------------------------------------
+
+Backend:      hydroxl_cpu | gpu_used=false
+Load time:    70.12 ms
+Prompt:       10 tok (215.92 ms, 46.31 tok/s)
+TTFT:         216.11 ms
+Tokens:       256 tok (finish=max_tokens)
+Speed:        64.80 tok/s (gen=3935.16 ms)
+Footprint:    487.67 MiB
+Pipeline:     cpu_batched_prefill+q8_decode (prefill_batched=true, batch=10, residency_pin=false)
+GPU HW time:  0.00 ms (prefill=0.00 ms, decode=0.00 ms) | Host sync=0.00 ms | CBs=0 dispatches=0
+Audit counts: gpu_ops=0 cpu_ops=0 fallbacks=0 | CPU tok=0.00 ms sample_detok=0.00 ms
+Unified mem:  mmap_virt=0.00 MiB mmap_resident=0.00 MiB driver_alloc=0.00 MiB kv=0.00 MiB scratch=0.00 MiB
+Process/Sys:  rss=0.00 MiB peak_rss=0.00 MiB phys=0.00 MiB avail=0.00 GiB pressure=NORMAL swap_delta=0.00 MiB
+Total time:   4153 ms
+
+
+=== STDERR ===
+        4.30 real        57.83 user         2.63 sys
+         11198234624  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              758506  page reclaims
+                  27  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   7  voluntary context switches
+               53025  involuntary context switches
+       1179489350815  instructions retired
+        216517709623  cycles elapsed
+           511373888  peak memory footprint
+

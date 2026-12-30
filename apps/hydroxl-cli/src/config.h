@@ -1,0 +1,63 @@
+// apps/hydroxl-cli/src/config.h
+// Portable TOML configuration loader/saver for HydroXL CLI (.hydroxl/config.toml).
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace hydroxl_cli {
+
+struct HydroXLConfig {
+    // Root directory of the HeteroAccel repository
+    std::string repo_root;
+    std::string config_path;
+
+    // [model]
+    std::string default_model = "models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf";
+    std::vector<std::string> model_dirs = {"models"};
+    std::vector<std::string> external_dirs;
+
+    // [runtime]
+    std::string default_backend = "metal";
+    int context_length = 2048;
+    int max_tokens = 256;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    int top_k = 1;
+    float repeat_penalty = 1.0f;
+    uint32_t seed = 42;
+    int threads = 0; // 0 = auto
+    std::string chat_mode = "raw"; // "raw" | "chat"
+    bool think = false;
+    bool verbose = false;
+
+    // [benchmark]
+    std::string bench_prompt = "Explain heterogeneous Mixture-of-Experts inference.";
+    int bench_context_length = 2048;
+    int bench_max_tokens = 256;
+    int bench_warmup_runs = 1;
+    int bench_measured_runs = 5;
+    std::string bench_output_dir = "docs/benchmarks";
+    std::string bench_log_dir = ".hydroxl/logs";
+
+    // [paths]
+    std::string history_dir = ".hydroxl/history";
+    std::string log_dir = ".hydroxl/logs";
+    std::string cache_dir = ".hydroxl/cache";
+
+    /// Resolve a potentially relative path against repo_root.
+    std::string resolvePath(const std::string& p) const;
+
+    /// Load configuration from .hydroxl/config.toml under repo_root.
+    /// Returns true if loaded from disk, false if defaults were kept.
+    bool load(const std::string& root_dir, std::string* err_out = nullptr);
+
+    /// Save current configuration to config_path.
+    bool save(std::string* err_out = nullptr) const;
+};
+
+/// Detect repo root via HYDROXL_ROOT env var, executable location, or CWD.
+std::string detectRepoRoot();
+
+} // namespace hydroxl_cli

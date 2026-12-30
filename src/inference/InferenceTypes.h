@@ -19,6 +19,8 @@ struct GenerationOptions {
     int      n_ctx       = 2048;
     int      n_batch     = 512;
     int      n_threads   = 4;
+    int      n_gpu_layers = -1;     ///< -1 = auto/policy, 0 = CPU only, >0 = requested GPU layers
+    std::string preferred_backend;  ///< Optional explicit backend hint ("metal"|"vulkan"|"cuda"|"cpu")
 };
 
 /// Lifecycle state of a loaded model.
@@ -72,9 +74,12 @@ struct InferenceRequest {
 
 /// Telemetry for one completed inference.
 struct InferenceTelemetry {
-    std::string backend;       ///< "Vulkan" | "CPU" | "CUDA"
-    std::string device_name;   ///< e.g. "Intel Iris Xe"
+    std::string backend;       ///< "Metal" | "Vulkan" | "CUDA" | "CPU"
+    std::string device_name;   ///< e.g. "Apple M5 Pro"
     bool        vulkan_used   = false;
+    bool        metal_used    = false;
+    bool        cuda_used     = false;
+    bool        gpu_used      = false;
     int         gpu_layers    = 0;
 
     int    prompt_tokens  = 0;
@@ -87,6 +92,7 @@ struct InferenceTelemetry {
     double total_ms        = 0.0; ///< prompt_eval + generation
 
     double ttft_ms         = 0.0; ///< Time to first token ≈ prompt_eval_ms
+    double prompt_tokens_per_sec = 0.0; ///< prompt_tokens / (prompt_eval_ms / 1000)
     double tokens_per_sec  = 0.0; ///< output_tokens / (generation_ms / 1000)
 
     /// Scheduler decision info.

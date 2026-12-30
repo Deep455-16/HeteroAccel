@@ -26,6 +26,19 @@
       "max_duration_ms": 5878.41,
       "failure_count": 0,
       "regression_detected": false
+    },
+    {
+      "hardware_id": "Apple M5 Pro",
+      "backend": 1,
+      "workload_type": "llm-inference",
+      "model_name": "./models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf",
+      "sample_count": 2,
+      "ema_duration_ms": 2971.51,
+      "variance": 547.144,
+      "min_duration_ms": 2924.73,
+      "max_duration_ms": 2983.21,
+      "failure_count": 0,
+      "regression_detected": false
     }
   ]
 }

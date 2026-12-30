@@ -1,0 +1,901 @@
+{
+  "timestamp": "2026-12-30T23:28:46+0530",
+  "model": "/Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf",
+  "prompt": "Explain heterogeneous Mixture-of-Experts inference.",
+  "n_ctx": 2048,
+  "max_tokens": 256,
+  "warmup": 1,
+  "runs": 5,
+  "greedy": true,
+  "backends": {
+    "hydroxl_metal": {
+      "command": "/Users/apple/Downloads/HeteroAccel-main/build/adaptive-gpu infer --model /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf --backend hydroxl_metal --raw --greedy --n-ctx 2048 --max-tokens 256 --prompt Explain heterogeneous Mixture-of-Experts inference.",
+      "warmup": [
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1168.75,
+          "prompt_tokens": 10,
+          "prompt_ms": 108.03,
+          "prefill_tps": 92.56,
+          "ttft_ms": 108.03,
+          "output_tokens": 256,
+          "decode_tps": 76.78,
+          "gen_ms": 3321.15,
+          "ms_per_token": 13.024225058609012,
+          "gpu_hw_ms": 3292.43,
+          "prefill_gpu_hw_ms": 87.12,
+          "decode_gpu_hw_ms": 3205.31,
+          "host_sync_ms": 131.1,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 5.0634,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16533127168,
+          "peak_footprint_bytes": 418181360
+        }
+      ],
+      "samples": [
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1022.97,
+          "prompt_tokens": 10,
+          "prompt_ms": 90.8,
+          "prefill_tps": 110.14,
+          "ttft_ms": 90.8,
+          "output_tokens": 256,
+          "decode_tps": 76.78,
+          "gen_ms": 3321.32,
+          "ms_per_token": 13.024225058609012,
+          "gpu_hw_ms": 3295.31,
+          "prefill_gpu_hw_ms": 87.23,
+          "decode_gpu_hw_ms": 3208.08,
+          "host_sync_ms": 112.92,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 4.8888,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16620371968,
+          "peak_footprint_bytes": 418197720
+        },
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1023.29,
+          "prompt_tokens": 10,
+          "prompt_ms": 90.83,
+          "prefill_tps": 110.09,
+          "ttft_ms": 90.83,
+          "output_tokens": 256,
+          "decode_tps": 76.57,
+          "gen_ms": 3330.46,
+          "ms_per_token": 13.059945148230378,
+          "gpu_hw_ms": 3304.9,
+          "prefill_gpu_hw_ms": 87.13,
+          "decode_gpu_hw_ms": 3217.78,
+          "host_sync_ms": 112.38,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 4.9123,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16620175360,
+          "peak_footprint_bytes": 418115848
+        },
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1030.23,
+          "prompt_tokens": 10,
+          "prompt_ms": 91.12,
+          "prefill_tps": 109.75,
+          "ttft_ms": 91.12,
+          "output_tokens": 256,
+          "decode_tps": 76.76,
+          "gen_ms": 3322.23,
+          "ms_per_token": 13.027618551328816,
+          "gpu_hw_ms": 3296.24,
+          "prefill_gpu_hw_ms": 87.03,
+          "decode_gpu_hw_ms": 3209.2,
+          "host_sync_ms": 113.38,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 4.9125,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16621010944,
+          "peak_footprint_bytes": 418836696
+        },
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1026.82,
+          "prompt_tokens": 10,
+          "prompt_ms": 88.08,
+          "prefill_tps": 113.53,
+          "ttft_ms": 88.08,
+          "output_tokens": 256,
+          "decode_tps": 76.72,
+          "gen_ms": 3323.69,
+          "ms_per_token": 13.034410844629823,
+          "gpu_hw_ms": 3295.95,
+          "prefill_gpu_hw_ms": 84.27,
+          "decode_gpu_hw_ms": 3211.68,
+          "host_sync_ms": 112.01,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 4.8847,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16620322816,
+          "peak_footprint_bytes": 418197768
+        },
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1024.79,
+          "prompt_tokens": 10,
+          "prompt_ms": 89.79,
+          "prefill_tps": 111.37,
+          "ttft_ms": 89.79,
+          "output_tokens": 256,
+          "decode_tps": 76.83,
+          "gen_ms": 3319.04,
+          "ms_per_token": 13.015749056358194,
+          "gpu_hw_ms": 3292.73,
+          "prefill_gpu_hw_ms": 85.53,
+          "decode_gpu_hw_ms": 3207.21,
+          "host_sync_ms": 112.51,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 4.8893,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16620240896,
+          "peak_footprint_bytes": 418099440
+        }
+      ],
+      "summary": {
+        "prefill_tps": {
+          "mean": 110.976,
+          "median": 110.14,
+          "stddev": 1.5544,
+          "min": 109.75,
+          "max": 113.53
+        },
+        "decode_tps": {
+          "mean": 76.732,
+          "median": 76.76,
+          "stddev": 0.0988,
+          "min": 76.57,
+          "max": 76.83
+        },
+        "ttft_ms": {
+          "mean": 90.124,
+          "median": 90.8,
+          "stddev": 1.2487,
+          "min": 88.08,
+          "max": 91.12
+        },
+        "ms_per_token": {
+          "mean": 13.0324,
+          "median": 13.0276,
+          "stddev": 0.0168,
+          "min": 13.0157,
+          "max": 13.0599
+        },
+        "gen_ms": {
+          "mean": 3323.348,
+          "median": 3322.23,
+          "stddev": 4.3191,
+          "min": 3319.04,
+          "max": 3330.46
+        },
+        "load_ms": {
+          "mean": 1025.62,
+          "median": 1024.79,
+          "stddev": 2.993,
+          "min": 1022.97,
+          "max": 1030.23
+        },
+        "gpu_hw_ms": {
+          "mean": 3297.026,
+          "median": 3295.95,
+          "stddev": 4.6145,
+          "min": 3292.73,
+          "max": 3304.9
+        },
+        "prefill_gpu_hw_ms": {
+          "mean": 86.238,
+          "median": 87.03,
+          "stddev": 1.302,
+          "min": 84.27,
+          "max": 87.23
+        },
+        "decode_gpu_hw_ms": {
+          "mean": 3210.79,
+          "median": 3209.2,
+          "stddev": 4.2527,
+          "min": 3207.21,
+          "max": 3217.78
+        },
+        "host_sync_ms": {
+          "mean": 112.64,
+          "median": 112.51,
+          "stddev": 0.5262,
+          "min": 112.01,
+          "max": 113.38
+        },
+        "max_rss_bytes": {
+          "mean": 16620424396.8,
+          "median": 16620322816,
+          "stddev": 336450.9352,
+          "min": 16620175360,
+          "max": 16621010944
+        },
+        "peak_footprint_bytes": {
+          "mean": 418289494.4,
+          "median": 418197720,
+          "stddev": 309248.9334,
+          "min": 418099440,
+          "max": 418836696
+        },
+        "swap_delta_bytes": {
+          "mean": 0,
+          "median": 0,
+          "stddev": 0.0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "sample_text_prefix": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions"
+    },
+    "metal": {
+      "command": "/Users/apple/Downloads/HeteroAccel-main/build/adaptive-gpu infer --model /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf --backend metal --raw --greedy --n-ctx 2048 --max-tokens 256 --prompt Explain heterogeneous Mixture-of-Experts inference.",
+      "warmup": [
+        {
+          "actual_backend": "metal",
+          "gpu_used": true,
+          "load_ms": 852.37,
+          "prompt_tokens": 10,
+          "prompt_ms": 76.59,
+          "prefill_tps": 130.57,
+          "ttft_ms": 87.61,
+          "output_tokens": 256,
+          "decode_tps": 90.7,
+          "gen_ms": 2822.44,
+          "ms_per_token": 11.025358324145534,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach?\n\nHeterogeneous Mixture-of-Experts (MoE) inference is a technique in machine learning where multiple specialized models, or \"experts,\" are combined to solve a complex problem. Each expert is trained on a specific subset of the data or a particular aspect of the problem, and a gating network determines which expert to use for a given input. The key difference between heterogeneous MoE and homogeneous MoE is that the experts in a heterogeneous MoE can be different types of models, such as a combination of neural networks, decision trees, and support vector machines, rather than all being the same type of model.\n\nAdvantages of heterogeneous MoE inference include:\n\n1. Flexibility: By using different types of models, the system can leverage the strengths of each model for different parts of the problem. For example, a decision tree might be better at handling categorical data, while a neural network might be better at capturing complex patterns in high-dimensional data.\n\n2. Improved performance: Combining different models can lead to better overall performance than using a single model, as each expert can contribute its expertise to the solution.\n\n3. Adaptability: The system can be more adaptable to different types of input data, as the gating network can route",
+          "rc": 0,
+          "wall_s": 3.8842,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16765747200,
+          "peak_footprint_bytes": 349532496
+        }
+      ],
+      "samples": [
+        {
+          "actual_backend": "metal",
+          "gpu_used": true,
+          "load_ms": 871.07,
+          "prompt_tokens": 10,
+          "prompt_ms": 74.47,
+          "prefill_tps": 134.28,
+          "ttft_ms": 85.5,
+          "output_tokens": 256,
+          "decode_tps": 90.65,
+          "gen_ms": 2824.03,
+          "ms_per_token": 11.031439602868174,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach?\n\nHeterogeneous Mixture-of-Experts (MoE) inference is a technique in machine learning where multiple specialized models, or \"experts,\" are combined to solve a complex problem. Each expert is trained on a specific subset of the data or a particular aspect of the problem, and a gating network determines which expert to use for a given input. The key difference between heterogeneous MoE and homogeneous MoE is that the experts in a heterogeneous MoE can be different types of models, such as a combination of neural networks, decision trees, and support vector machines, rather than all being the same type of model.\n\nAdvantages of heterogeneous MoE inference include:\n\n1. Flexibility: By using different types of models, the system can leverage the strengths of each model for different parts of the problem. For example, a decision tree might be better at handling categorical data, while a neural network might be better at capturing complex patterns in high-dimensional data.\n\n2. Improved performance: Combining different models can lead to better overall performance than using a single model, as each expert can contribute its expertise to the solution.\n\n3. Adaptability: The system can be more adaptable to different types of input data, as the gating network can route",
+          "rc": 0,
+          "wall_s": 3.9916,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16765779968,
+          "peak_footprint_bytes": 349565264
+        },
+        {
+          "actual_backend": "metal",
+          "gpu_used": true,
+          "load_ms": 845.56,
+          "prompt_tokens": 10,
+          "prompt_ms": 74.53,
+          "prefill_tps": 134.18,
+          "ttft_ms": 85.54,
+          "output_tokens": 256,
+          "decode_tps": 90.78,
+          "gen_ms": 2820.05,
+          "ms_per_token": 11.015642211940955,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach?\n\nHeterogeneous Mixture-of-Experts (MoE) inference is a technique in machine learning where multiple specialized models, or \"experts,\" are combined to solve a complex problem. Each expert is trained on a specific subset of the data or a particular aspect of the problem, and a gating network determines which expert to use for a given input. The key difference between heterogeneous MoE and homogeneous MoE is that the experts in a heterogeneous MoE can be different types of models, such as a combination of neural networks, decision trees, and support vector machines, rather than all being the same type of model.\n\nAdvantages of heterogeneous MoE inference include:\n\n1. Flexibility: By using different types of models, the system can leverage the strengths of each model for different parts of the problem. For example, a decision tree might be better at handling categorical data, while a neural network might be better at capturing complex patterns in high-dimensional data.\n\n2. Improved performance: Combining different models can lead to better overall performance than using a single model, as each expert can contribute its expertise to the solution.\n\n3. Adaptability: The system can be more adaptable to different types of input data, as the gating network can route",
+          "rc": 0,
+          "wall_s": 3.9567,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16765779968,
+          "peak_footprint_bytes": 349581648
+        },
+        {
+          "actual_backend": "metal",
+          "gpu_used": true,
+          "load_ms": 854.8,
+          "prompt_tokens": 10,
+          "prompt_ms": 73.39,
+          "prefill_tps": 136.27,
+          "ttft_ms": 84.55,
+          "output_tokens": 256,
+          "decode_tps": 89.61,
+          "gen_ms": 2856.92,
+          "ms_per_token": 11.159468809284679,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach?\n\nHeterogeneous Mixture-of-Experts (MoE) inference is a technique in machine learning where multiple specialized models, or \"experts,\" are combined to solve a complex problem. Each expert is trained on a specific subset of the data or a particular aspect of the problem, and a gating network determines which expert to use for a given input. The key difference between heterogeneous MoE and homogeneous MoE is that the experts in a heterogeneous MoE can be different types of models, such as a combination of neural networks, decision trees, and support vector machines, rather than all being the same type of model.\n\nAdvantages of heterogeneous MoE inference include:\n\n1. Flexibility: By using different types of models, the system can leverage the strengths of each model for different parts of the problem. For example, a decision tree might be better at handling categorical data, while a neural network might be better at capturing complex patterns in high-dimensional data.\n\n2. Improved performance: Combining different models can lead to better overall performance than using a single model, as each expert can contribute its expertise to the solution.\n\n3. Adaptability: The system can be more adaptable to different types of input data, as the gating network can route",
+          "rc": 0,
+          "wall_s": 4.0084,
+          "swap_delta_bytes": -8388608,
+          "max_rss_bytes": 16766091264,
+          "peak_footprint_bytes": 349892992
+        },
+        {
+          "actual_backend": "metal",
+          "gpu_used": true,
+          "load_ms": 881.68,
+          "prompt_tokens": 10,
+          "prompt_ms": 74.86,
+          "prefill_tps": 133.59,
+          "ttft_ms": 85.95,
+          "output_tokens": 256,
+          "decode_tps": 90.17,
+          "gen_ms": 2839.01,
+          "ms_per_token": 11.090163025396473,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach?\n\nHeterogeneous Mixture-of-Experts (MoE) inference is a technique in machine learning where multiple specialized models, or \"experts,\" are combined to solve a complex problem. Each expert is trained on a specific subset of the data or a particular aspect of the problem, and a gating network determines which expert to use for a given input. The key difference between heterogeneous MoE and homogeneous MoE is that the experts in a heterogeneous MoE can be different types of models, such as a combination of neural networks, decision trees, and support vector machines, rather than all being the same type of model.\n\nAdvantages of heterogeneous MoE inference include:\n\n1. Flexibility: By using different types of models, the system can leverage the strengths of each model for different parts of the problem. For example, a decision tree might be better at handling categorical data, while a neural network might be better at capturing complex patterns in high-dimensional data.\n\n2. Improved performance: Combining different models can lead to better overall performance than using a single model, as each expert can contribute its expertise to the solution.\n\n3. Adaptability: The system can be more adaptable to different types of input data, as the gating network can route",
+          "rc": 0,
+          "wall_s": 4.0184,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16765714432,
+          "peak_footprint_bytes": 349614440
+        },
+        {
+          "actual_backend": "metal",
+          "gpu_used": true,
+          "load_ms": 920.4,
+          "prompt_tokens": 10,
+          "prompt_ms": 75.92,
+          "prefill_tps": 131.71,
+          "ttft_ms": 86.91,
+          "output_tokens": 256,
+          "decode_tps": 90.98,
+          "gen_ms": 2813.75,
+          "ms_per_token": 10.991426687183996,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "WARNING",
+          "generated_text": "What are the advantages and disadvantages of this approach?\n\nHeterogeneous Mixture-of-Experts (MoE) inference is a technique in machine learning where multiple specialized models, or \"experts,\" are combined to solve a complex problem. Each expert is trained on a specific subset of the data or a particular aspect of the problem, and a gating network determines which expert to use for a given input. The key difference between heterogeneous MoE and homogeneous MoE is that the experts in a heterogeneous MoE can be different types of models, such as a combination of neural networks, decision trees, and support vector machines, rather than all being the same type of model.\n\nAdvantages of heterogeneous MoE inference include:\n\n1. Flexibility: By using different types of models, the system can leverage the strengths of each model for different parts of the problem. For example, a decision tree might be better at handling categorical data, while a neural network might be better at capturing complex patterns in high-dimensional data.\n\n2. Improved performance: Combining different models can lead to better overall performance than using a single model, as each expert can contribute its expertise to the solution.\n\n3. Adaptability: The system can be more adaptable to different types of input data, as the gating network can route",
+          "rc": 0,
+          "wall_s": 4.034,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16765894656,
+          "peak_footprint_bytes": 349696336
+        }
+      ],
+      "summary": {
+        "prefill_tps": {
+          "mean": 134.006,
+          "median": 134.18,
+          "stddev": 1.6337,
+          "min": 131.71,
+          "max": 136.27
+        },
+        "decode_tps": {
+          "mean": 90.438,
+          "median": 90.65,
+          "stddev": 0.5507,
+          "min": 89.61,
+          "max": 90.98
+        },
+        "ttft_ms": {
+          "mean": 85.69,
+          "median": 85.54,
+          "stddev": 0.8536,
+          "min": 84.55,
+          "max": 86.91
+        },
+        "ms_per_token": {
+          "mean": 11.0576,
+          "median": 11.0314,
+          "stddev": 0.0676,
+          "min": 10.9914,
+          "max": 11.1595
+        },
+        "gen_ms": {
+          "mean": 2830.752,
+          "median": 2824.03,
+          "stddev": 17.3331,
+          "min": 2813.75,
+          "max": 2856.92
+        },
+        "load_ms": {
+          "mean": 874.702,
+          "median": 871.07,
+          "stddev": 29.1356,
+          "min": 845.56,
+          "max": 920.4
+        },
+        "gpu_hw_ms": {
+          "mean": 0.0,
+          "median": 0.0,
+          "stddev": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "prefill_gpu_hw_ms": {
+          "mean": 0.0,
+          "median": 0.0,
+          "stddev": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "decode_gpu_hw_ms": {
+          "mean": 0.0,
+          "median": 0.0,
+          "stddev": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "host_sync_ms": {
+          "mean": 0.0,
+          "median": 0.0,
+          "stddev": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max_rss_bytes": {
+          "mean": 16765852057.6,
+          "median": 16765779968,
+          "stddev": 148634.5788,
+          "min": 16765714432,
+          "max": 16766091264
+        },
+        "peak_footprint_bytes": {
+          "mean": 349670136,
+          "median": 349614440,
+          "stddev": 134426.1356,
+          "min": 349565264,
+          "max": 349892992
+        },
+        "swap_delta_bytes": {
+          "mean": -1677721.6,
+          "median": 0,
+          "stddev": 3751499.5449,
+          "min": -8388608,
+          "max": 0
+        }
+      },
+      "sample_text_prefix": "What are the advantages and disadvantages of this approach?\n\nHeterogeneous Mixture-of-Experts (MoE) inference is a technique in machine learning where multiple specialized models, or \"experts,\" are co"
+    },
+    "llama_standalone": {
+      "command": "/Users/apple/Downloads/HeteroAccel-main/build/llama-standalone/bin/llama-cli -m /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf -ngl 99 -c 2048 -n 256 --temp 0 --top-k 1 -no-cnv -st --no-display-prompt -p Explain heterogeneous Mixture-of-Experts inference.",
+      "warmup": [
+        {
+          "actual_backend": "llama_standalone",
+          "gpu_used": true,
+          "generated_text": "",
+          "rc": 0,
+          "wall_s": 4.0535,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16779739136,
+          "peak_footprint_bytes": 330445208
+        }
+      ],
+      "samples": [
+        {
+          "actual_backend": "llama_standalone",
+          "gpu_used": true,
+          "generated_text": "",
+          "rc": 0,
+          "wall_s": 4.0688,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16779657216,
+          "peak_footprint_bytes": 355250608,
+          "prefill_tps": 194.2,
+          "decode_tps": 91.8,
+          "ms_per_token": 10.8932
+        },
+        {
+          "actual_backend": "llama_standalone",
+          "gpu_used": true,
+          "generated_text": "",
+          "rc": 0,
+          "wall_s": 4.2497,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16779608064,
+          "peak_footprint_bytes": 330281368,
+          "prefill_tps": 191.1,
+          "decode_tps": 91.5,
+          "ms_per_token": 10.929
+        },
+        {
+          "actual_backend": "llama_standalone",
+          "gpu_used": true,
+          "generated_text": "",
+          "rc": 0,
+          "wall_s": 4.265,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16779526144,
+          "peak_footprint_bytes": 355316144,
+          "prefill_tps": 187.3,
+          "decode_tps": 91.2,
+          "ms_per_token": 10.9649
+        },
+        {
+          "actual_backend": "llama_standalone",
+          "gpu_used": true,
+          "generated_text": "",
+          "rc": 0,
+          "wall_s": 4.259,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16779558912,
+          "peak_footprint_bytes": 330265008,
+          "prefill_tps": 172.3,
+          "decode_tps": 92.0,
+          "ms_per_token": 10.8696
+        },
+        {
+          "actual_backend": "llama_standalone",
+          "gpu_used": true,
+          "generated_text": "",
+          "rc": 0,
+          "wall_s": 4.2556,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16779739136,
+          "peak_footprint_bytes": 330412416,
+          "prefill_tps": 191.6,
+          "decode_tps": 91.7,
+          "ms_per_token": 10.9051
+        }
+      ],
+      "summary": {
+        "prefill_tps": {
+          "mean": 187.3,
+          "median": 191.1,
+          "stddev": 8.7399,
+          "min": 172.3,
+          "max": 194.2
+        },
+        "decode_tps": {
+          "mean": 91.64,
+          "median": 91.7,
+          "stddev": 0.305,
+          "min": 91.2,
+          "max": 92.0
+        },
+        "ttft_ms": {},
+        "ms_per_token": {
+          "mean": 10.9124,
+          "median": 10.9051,
+          "stddev": 0.0364,
+          "min": 10.8696,
+          "max": 10.9649
+        },
+        "gen_ms": {},
+        "load_ms": {},
+        "gpu_hw_ms": {},
+        "prefill_gpu_hw_ms": {},
+        "decode_gpu_hw_ms": {},
+        "host_sync_ms": {},
+        "max_rss_bytes": {
+          "mean": 16779617894.4,
+          "median": 16779608064,
+          "stddev": 84022.9284,
+          "min": 16779526144,
+          "max": 16779739136
+        },
+        "peak_footprint_bytes": {
+          "mean": 340305108.8,
+          "median": 330412416,
+          "stddev": 13673363.6923,
+          "min": 330265008,
+          "max": 355316144
+        },
+        "swap_delta_bytes": {
+          "mean": 0,
+          "median": 0,
+          "stddev": 0.0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "sample_text_prefix": "",
+      "note": "llama-cli writes summary directly to /dev/tty; values extracted verbatim from task output log; uses chat template (thinking mode) by default."
+    },
+    "hydroxl_cpu": {
+      "command": "/Users/apple/Downloads/HeteroAccel-main/build/adaptive-gpu infer --model /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf --backend hydroxl_cpu --raw --greedy --n-ctx 2048 --max-tokens 256 --prompt Explain heterogeneous Mixture-of-Experts inference.",
+      "warmup": [
+        {
+          "actual_backend": "hydroxl_cpu",
+          "gpu_used": false,
+          "load_ms": 71.04,
+          "prompt_tokens": 10,
+          "prompt_ms": 197.91,
+          "prefill_tps": 50.53,
+          "ttft_ms": 200.32,
+          "output_tokens": 256,
+          "decode_tps": 60.04,
+          "gen_ms": 4247.0,
+          "ms_per_token": 16.655562958027982,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "NORMAL",
+          "generated_text": "What is the difference between homogeneous and heterogeneous Mixture-of-Experts?\n\nHeterogeneous Mixture-of-Experts (MoE) inference refers to a type of machine learning architecture where multiple specialized models, or \"experts,\" are combined to solve a problem. The key characteristic of heterogeneous MoE is that the individual experts are not all the same; they can be different types of models, such as different neural network architectures, decision trees, or other machine learning models. This contrasts with homogeneous MoE, where all the experts are of the same type.\n\nIn a heterogeneous MoE setup, each expert is typically trained on a specific subset of the data or a particular aspect of the problem. The combination of these diverse experts can lead to better performance, as they can capture different patterns and features in the data. The process of combining the experts' outputs is usually done through a gating network, which determines the weight or contribution of each expert based on the input data.\n\nThe main difference between homogeneous and heterogeneous MoE lies in the diversity of the experts. Homogeneous MoE uses identical or similar models, which can be easier to train and manage but may not capture the full complexity of the data. Heterogeneous MoE, on the other hand, leverages the strengths of different",
+          "rc": 0,
+          "wall_s": 4.6776,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 11044274176,
+          "peak_footprint_bytes": 511439424
+        }
+      ],
+      "samples": [
+        {
+          "actual_backend": "hydroxl_cpu",
+          "gpu_used": false,
+          "load_ms": 78.83,
+          "prompt_tokens": 10,
+          "prompt_ms": 293.06,
+          "prefill_tps": 34.12,
+          "ttft_ms": 293.3,
+          "output_tokens": 256,
+          "decode_tps": 64.4,
+          "gen_ms": 3959.61,
+          "ms_per_token": 15.527950310559005,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "NORMAL",
+          "generated_text": "What is the difference between homogeneous and heterogeneous Mixture-of-Experts?\n\nHeterogeneous Mixture-of-Experts (MoE) inference refers to a type of machine learning architecture where multiple specialized models, or \"experts,\" are combined to solve a problem. The key characteristic of heterogeneous MoE is that the individual experts are not all the same; they can be different types of models, such as different neural network architectures, decision trees, or other machine learning models. This contrasts with homogeneous MoE, where all the experts are of the same type.\n\nIn a heterogeneous MoE setup, each expert is typically trained on a specific subset of the data or a particular aspect of the problem. The combination of these diverse experts can lead to better performance, as they can capture different patterns and features in the data. The process of combining the experts' outputs is usually done through a gating network, which determines the weight or contribution of each expert based on the input data.\n\nThe main difference between homogeneous and heterogeneous MoE lies in the diversity of the experts. Homogeneous MoE uses identical or similar models, which can be easier to train and manage but may not capture the full complexity of the data. Heterogeneous MoE, on the other hand, leverages the strengths of different",
+          "rc": 0,
+          "wall_s": 4.4384,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 11167350784,
+          "peak_footprint_bytes": 511947112
+        },
+        {
+          "actual_backend": "hydroxl_cpu",
+          "gpu_used": false,
+          "load_ms": 69.33,
+          "prompt_tokens": 10,
+          "prompt_ms": 213.21,
+          "prefill_tps": 46.9,
+          "ttft_ms": 213.41,
+          "output_tokens": 256,
+          "decode_tps": 66.36,
+          "gen_ms": 3842.71,
+          "ms_per_token": 15.06931886678722,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "NORMAL",
+          "generated_text": "What is the difference between homogeneous and heterogeneous Mixture-of-Experts?\n\nHeterogeneous Mixture-of-Experts (MoE) inference refers to a type of machine learning architecture where multiple specialized models, or \"experts,\" are combined to solve a problem. The key characteristic of heterogeneous MoE is that the individual experts are not all the same; they can be different types of models, such as different neural network architectures, decision trees, or other machine learning models. This contrasts with homogeneous MoE, where all the experts are of the same type.\n\nIn a heterogeneous MoE setup, each expert is typically trained on a specific subset of the data or a particular aspect of the problem. The combination of these diverse experts can lead to better performance, as they can capture different patterns and features in the data. The process of combining the experts' outputs is usually done through a gating network, which determines the weight or contribution of each expert based on the input data.\n\nThe main difference between homogeneous and heterogeneous MoE lies in the diversity of the experts. Homogeneous MoE uses identical or similar models, which can be easier to train and manage but may not capture the full complexity of the data. Heterogeneous MoE, on the other hand, leverages the strengths of different",
+          "rc": 0,
+          "wall_s": 4.211,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 11198152704,
+          "peak_footprint_bytes": 511406464
+        },
+        {
+          "actual_backend": "hydroxl_cpu",
+          "gpu_used": false,
+          "load_ms": 70.12,
+          "prompt_tokens": 10,
+          "prompt_ms": 215.92,
+          "prefill_tps": 46.31,
+          "ttft_ms": 216.11,
+          "output_tokens": 256,
+          "decode_tps": 64.8,
+          "gen_ms": 3935.16,
+          "ms_per_token": 15.4320987654321,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "NORMAL",
+          "generated_text": "What is the difference between homogeneous and heterogeneous Mixture-of-Experts?\n\nHeterogeneous Mixture-of-Experts (MoE) inference refers to a type of machine learning architecture where multiple specialized models, or \"experts,\" are combined to solve a problem. The key characteristic of heterogeneous MoE is that the individual experts are not all the same; they can be different types of models, such as different neural network architectures, decision trees, or other machine learning models. This contrasts with homogeneous MoE, where all the experts are of the same type.\n\nIn a heterogeneous MoE setup, each expert is typically trained on a specific subset of the data or a particular aspect of the problem. The combination of these diverse experts can lead to better performance, as they can capture different patterns and features in the data. The process of combining the experts' outputs is usually done through a gating network, which determines the weight or contribution of each expert based on the input data.\n\nThe main difference between homogeneous and heterogeneous MoE lies in the diversity of the experts. Homogeneous MoE uses identical or similar models, which can be easier to train and manage but may not capture the full complexity of the data. Heterogeneous MoE, on the other hand, leverages the strengths of different",
+          "rc": 0,
+          "wall_s": 4.3109,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 11198234624,
+          "peak_footprint_bytes": 511373888
+        },
+        {
+          "actual_backend": "hydroxl_cpu",
+          "gpu_used": false,
+          "load_ms": 71.03,
+          "prompt_tokens": 10,
+          "prompt_ms": 264.89,
+          "prefill_tps": 37.75,
+          "ttft_ms": 265.06,
+          "output_tokens": 256,
+          "decode_tps": 66.26,
+          "gen_ms": 3848.62,
+          "ms_per_token": 15.092061575611227,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "NORMAL",
+          "generated_text": "What is the difference between homogeneous and heterogeneous Mixture-of-Experts?\n\nHeterogeneous Mixture-of-Experts (MoE) inference refers to a type of machine learning architecture where multiple specialized models, or \"experts,\" are combined to solve a problem. The key characteristic of heterogeneous MoE is that the individual experts are not all the same; they can be different types of models, such as different neural network architectures, decision trees, or other machine learning models. This contrasts with homogeneous MoE, where all the experts are of the same type.\n\nIn a heterogeneous MoE setup, each expert is typically trained on a specific subset of the data or a particular aspect of the problem. The combination of these diverse experts can lead to better performance, as they can capture different patterns and features in the data. The process of combining the experts' outputs is usually done through a gating network, which determines the weight or contribution of each expert based on the input data.\n\nThe main difference between homogeneous and heterogeneous MoE lies in the diversity of the experts. Homogeneous MoE uses identical or similar models, which can be easier to train and manage but may not capture the full complexity of the data. Heterogeneous MoE, on the other hand, leverages the strengths of different",
+          "rc": 0,
+          "wall_s": 4.2818,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 11198316544,
+          "peak_footprint_bytes": 511439424
+        },
+        {
+          "actual_backend": "hydroxl_cpu",
+          "gpu_used": false,
+          "load_ms": 74.72,
+          "prompt_tokens": 10,
+          "prompt_ms": 222.61,
+          "prefill_tps": 44.92,
+          "ttft_ms": 222.86,
+          "output_tokens": 256,
+          "decode_tps": 61.63,
+          "gen_ms": 4137.9,
+          "ms_per_token": 16.22586402725945,
+          "gpu_hw_ms": 0.0,
+          "prefill_gpu_hw_ms": 0.0,
+          "decode_gpu_hw_ms": 0.0,
+          "host_sync_ms": 0.0,
+          "pressure": "NORMAL",
+          "generated_text": "What is the difference between homogeneous and heterogeneous Mixture-of-Experts?\n\nHeterogeneous Mixture-of-Experts (MoE) inference refers to a type of machine learning architecture where multiple specialized models, or \"experts,\" are combined to solve a problem. The key characteristic of heterogeneous MoE is that the individual experts are not all the same; they can be different types of models, such as different neural network architectures, decision trees, or other machine learning models. This contrasts with homogeneous MoE, where all the experts are of the same type.\n\nIn a heterogeneous MoE setup, each expert is typically trained on a specific subset of the data or a particular aspect of the problem. The combination of these diverse experts can lead to better performance, as they can capture different patterns and features in the data. The process of combining the experts' outputs is usually done through a gating network, which determines the weight or contribution of each expert based on the input data.\n\nThe main difference between homogeneous and heterogeneous MoE lies in the diversity of the experts. Homogeneous MoE uses identical or similar models, which can be easier to train and manage but may not capture the full complexity of the data. Heterogeneous MoE, on the other hand, leverages the strengths of different",
+          "rc": 0,
+          "wall_s": 4.5293,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 11170234368,
+          "peak_footprint_bytes": 512029056
+        }
+      ],
+      "summary": {
+        "prefill_tps": {
+          "mean": 42.0,
+          "median": 44.92,
+          "stddev": 5.7286,
+          "min": 34.12,
+          "max": 46.9
+        },
+        "decode_tps": {
+          "mean": 64.69,
+          "median": 64.8,
+          "stddev": 1.9179,
+          "min": 61.63,
+          "max": 66.36
+        },
+        "ttft_ms": {
+          "mean": 242.148,
+          "median": 222.86,
+          "stddev": 35.4167,
+          "min": 213.41,
+          "max": 293.3
+        },
+        "ms_per_token": {
+          "mean": 15.4695,
+          "median": 15.4321,
+          "stddev": 0.4689,
+          "min": 15.0693,
+          "max": 16.2259
+        },
+        "gen_ms": {
+          "mean": 3944.8,
+          "median": 3935.16,
+          "stddev": 119.6587,
+          "min": 3842.71,
+          "max": 4137.9
+        },
+        "load_ms": {
+          "mean": 72.806,
+          "median": 71.03,
+          "stddev": 3.9498,
+          "min": 69.33,
+          "max": 78.83
+        },
+        "gpu_hw_ms": {
+          "mean": 0.0,
+          "median": 0.0,
+          "stddev": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "prefill_gpu_hw_ms": {
+          "mean": 0.0,
+          "median": 0.0,
+          "stddev": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "decode_gpu_hw_ms": {
+          "mean": 0.0,
+          "median": 0.0,
+          "stddev": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "host_sync_ms": {
+          "mean": 0.0,
+          "median": 0.0,
+          "stddev": 0.0,
+          "min": 0.0,
+          "max": 0.0
+        },
+        "max_rss_bytes": {
+          "mean": 11186457804.8,
+          "median": 11198152704,
+          "stddev": 16158372.2775,
+          "min": 11167350784,
+          "max": 11198316544
+        },
+        "peak_footprint_bytes": {
+          "mean": 511639188.8,
+          "median": 511439424,
+          "stddev": 320649.5178,
+          "min": 511373888,
+          "max": 512029056
+        },
+        "swap_delta_bytes": {
+          "mean": 0,
+          "median": 0,
+          "stddev": 0.0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "sample_text_prefix": "What is the difference between homogeneous and heterogeneous Mixture-of-Experts?\n\nHeterogeneous Mixture-of-Experts (MoE) inference refers to a type of machine learning architecture where multiple spec"
+    }
+  },
+  "prior_user_baselines_preserved": {
+    "hydroxl_benchmark_llm_legacy": {
+      "best_tok_s": 57.1013,
+      "runs": [
+        50.1504,
+        57.1013
+      ],
+      "note": "Bugged path ran CPU-only (ignored --gpu-layers 99)"
+    },
+    "sparecore_m5pro_default": {
+      "tok_s": 87.2
+    },
+    "sparecore_m5pro_combined_faster_kernels": {
+      "tok_s": 92.2
+    },
+    "llama_cpp_metal_user_report": {
+      "tok_s": 92.5
+    }
+  }
+}

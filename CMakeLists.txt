@@ -214,10 +214,12 @@ add_library(agr_core STATIC
 if(AGR_USE_METAL)
     target_sources(agr_core PRIVATE
         src/hardware/MetalDetector.mm
+        src/hardware/MemoryBandwidthBench.mm
         src/gpu/MetalBackend.mm
     )
     set_source_files_properties(
         src/hardware/MetalDetector.mm
+        src/hardware/MemoryBandwidthBench.mm
         src/gpu/MetalBackend.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
@@ -226,6 +228,7 @@ if(AGR_USE_METAL)
 else()
     target_sources(agr_core PRIVATE
         src/hardware/MetalDetectorStub.cpp
+        src/hardware/MemoryBandwidthBenchStub.cpp
         src/gpu/MetalBackendStub.cpp
     )
     target_compile_definitions(agr_core PUBLIC HETEROACCEL_METAL_ENABLED=0 AGR_HAVE_METAL=0)
@@ -1037,6 +1040,11 @@ add_executable(cpp_example
 )
 
 target_link_libraries(cpp_example PRIVATE agr_sdk)
+
+# =============================================================================
+# Native HydroXL CLI (apps/hydroxl-cli)
+# =============================================================================
+add_subdirectory(apps/hydroxl-cli)
 
 # =============================================================================
 # Test suite registration

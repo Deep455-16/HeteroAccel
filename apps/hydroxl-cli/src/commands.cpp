@@ -1,0 +1,278 @@
+// apps/hydroxl-cli/src/commands.cpp
+#include "commands.h"
+#include "terminal.h"
+
+#include <algorithm>
+#include <cctype>
+#include <iostream>
+#include <sstream>
+
+namespace hydroxl_cli {
+
+namespace {
+
+std::string toLower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+bool isKnownCommand(const std::string& c) {
+    static const char* const kCmds[] = {
+        "chat", "bench", "update", "help", "version",
+        "models", "speed", "perf", "latency", "telemetry",
+        "devices", "memory", "cache", "diagnostics", "logs", "storage"
+    };
+    for (const char* k : kCmds) {
+        if (c == k) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+std::string normalizeBackendName(const std::string& name) {
+    std::string low = toLower(name);
+    if (low == "metal" || low == "hydroxl_metal" || low == "hydroxl-metal") return "hydroxl_metal";
+    if (low == "cpu" || low == "hydroxl_cpu" || low == "hydroxl-cpu") return "hydroxl_cpu";
+    if (low == "llama.cpp" || low == "llamacpp" || low == "llama_metal" || low == "ggml_metal") return "metal";
+    if (low == "vulkan" || low == "hydroxl_vulkan") return "hydroxl_vulkan";
+    if (low == "cuda" || low == "ggml_cuda") return "cuda";
+    return "";
+}
+
+ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
+    ParsedCommand cmd;
+    if (args.empty()) {
+        cmd.command = "chat";
+        return cmd;
+    }
+
+    size_t i = 0;
+    if (args[0] == "--help" || args[0] == "-h") {
+        cmd.command = "help";
+        cmd.help = true;
+        return cmd;
+    }
+    if (args[0] == "--version" || args[0] == "-v" || args[0] == "-V") {
+        cmd.command = "version";
+        return cmd;
+    }
+
+    std::string first = toLower(args[0]);
+    if (isKnownCommand(first)) {
+        cmd.command = first;
+        i = 1;
+    } else if (!args[0].empty() && args[0][0] == '-') {
+        // Flags passed directly default to chat
+        cmd.command = "chat";
+    } else {
+        cmd.error = "Unknown command '" + args[0] + "'. Run './hydroxl help' for usage.";
+        return cmd;
+    }
+
+    // Optional subcommand as next non-flag token for grouped commands
+    if (i < args.size() && !args[i].empty() && args[i][0] != '-') {
+        if (cmd.command == "models" || cmd.command == "storage" || cmd.command == "devices" ||
+            cmd.command == "speed" || cmd.command == "memory" || cmd.command == "help") {
+            cmd.subcommand = toLower(args[i]);
+            ++i;
+        }
+    }
+
+    for (; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        auto needVal = [&](const char* flag) -> const std::string* {
+            if (i + 1 >= args.size()) {
+                cmd.error = std::string("Missing value for ") + flag;
+                return nullptr;
+            }
+            return &args[++i];
+        };
+
+        if (a == "--help" || a == "-h") cmd.help = true;
+        else if (a == "--json") cmd.json = true;
+        else if (a == "--all") cmd.all = true;
+        else if (a == "--check") cmd.check = true;
+        else if (a == "--verbose" || a == "-V") cmd.verbose = true;
+        else if (a == "--detail" || a == "--details") cmd.detail = true;
+        else if (a == "--memory") cmd.memory = true;
+        else if (a == "--backends") cmd.backends = true;
+        else if (a == "--detect") cmd.detect = true;
+        else if (a == "--bandwidth") cmd.bandwidth = true;
+        else if (a == "--live") cmd.live = true;
+        else if (a == "--history") cmd.history = true;
+        else if (a == "--pressure") cmd.pressure = true;
+        else if (a == "--yes" || a == "-y") cmd.yes = true;
+        else if (a == "--backend") {
+            if (auto* v = needVal("--backend")) cmd.backend = *v;
+            else return cmd;
+        } else if (a == "--model") {
+            if (auto* v = needVal("--model")) cmd.model = *v;
+            else return cmd;
+        } else if (a == "--prompt") {
+            if (auto* v = needVal("--prompt")) cmd.prompt = *v;
+            else return cmd;
+        } else if (a == "--max-tokens" || a == "-n") {
+            if (auto* v = needVal("--max-tokens")) {
+                try { cmd.max_tokens = std::stoi(*v); }
+                catch (...) { cmd.error = "Invalid integer for --max-tokens: " + *v; return cmd; }
+            } else return cmd;
+        } else if (a == "--ctx" || a == "--n-ctx" || a == "-c") {
+            if (auto* v = needVal("--n-ctx")) {
+                try { cmd.n_ctx = std::stoi(*v); }
+                catch (...) { cmd.error = "Invalid integer for --n-ctx: " + *v; return cmd; }
+            } else return cmd;
+        } else if (a == "--temp" || a == "--temperature") {
+            if (auto* v = needVal("--temp")) {
+                try { cmd.temperature = std::stof(*v); }
+                catch (...) { cmd.error = "Invalid number for --temp: " + *v; return cmd; }
+            } else return cmd;
+        } else if (a == "--warmup") {
+            if (auto* v = needVal("--warmup")) {
+                try { cmd.warmup = std::stoi(*v); }
+                catch (...) { cmd.error = "Invalid integer for --warmup: " + *v; return cmd; }
+            } else return cmd;
+        } else if (a == "--runs") {
+            if (auto* v = needVal("--runs")) {
+                try { cmd.runs = std::stoi(*v); }
+                catch (...) { cmd.error = "Invalid integer for --runs: " + *v; return cmd; }
+            } else return cmd;
+        } else if (!a.empty() && a[0] == '-') {
+            cmd.error = "Unknown option '" + a + "' for command '" + cmd.command + "'.";
+            return cmd;
+        } else {
+            cmd.positional.push_back(a);
+        }
+    }
+
+    return cmd;
+}
+
+SlashCommand parseSlashCommand(const std::string& line) {
+    SlashCommand sc;
+    size_t start = 0;
+    while (start < line.size() && std::isspace(static_cast<unsigned char>(line[start]))) ++start;
+    if (start >= line.size() || line[start] != '/') return sc;
+
+    sc.is_slash = true;
+    std::string body = line.substr(start);
+    std::istringstream iss(body);
+    std::string tok;
+    if (iss >> tok) {
+        sc.name = toLower(tok);
+    }
+    std::string rest;
+    std::getline(iss, rest);
+    size_t rstart = rest.find_first_not_of(" \t\r\n");
+    if (rstart != std::string::npos) {
+        sc.raw_arg = rest.substr(rstart);
+        size_t rend = sc.raw_arg.find_last_not_of(" \t\r\n");
+        if (rend != std::string::npos) sc.raw_arg.resize(rend + 1);
+    }
+    std::istringstream args_ss(sc.raw_arg);
+    while (args_ss >> tok) {
+        sc.args.push_back(tok);
+    }
+    return sc;
+}
+
+void printCliHelp(const std::string& topic) {
+    std::string t = toLower(topic);
+    if (t == "bench") {
+        std::cout << "Usage: ./hydroxl bench [options]\n\n"
+                  << "Run normalized inference benchmarks using the configured model.\n\n"
+                  << "Options:\n"
+                  << "  --backend <metal|cpu|llama.cpp|vulkan|cuda>  Run one verified backend\n"
+                  << "  --all                                        Run all available backends\n"
+                  << "  --model <path.gguf>                          Override model path\n"
+                  << "  --prompt <text>                              Override prompt\n"
+                  << "  --n-ctx <N>                                  Context length (default: 2048)\n"
+                  << "  --max-tokens <N>                             Output token limit (default: 256)\n"
+                  << "  --warmup <N>                                 Warmup runs (default: 1)\n"
+                  << "  --runs <N>                                   Measured runs (default: 5)\n"
+                  << "  --json                                       Emit machine-readable JSON\n"
+                  << "  --help                                       Show this help\n";
+        return;
+    }
+    if (t == "models") {
+        std::cout << "Usage: ./hydroxl models [scan|info|loaded|inspect <path>|compare <m1> <m2>] [--json]\n";
+        return;
+    }
+    if (t == "devices") {
+        std::cout << "Usage: ./hydroxl devices [--detail] [--memory] [--backends] [--detect] [--bandwidth] [--json]\n";
+        return;
+    }
+    if (t == "update") {
+        std::cout << "Usage: ./hydroxl update [--check] [--yes]\n\n"
+                  << "Safely inspect and apply upstream Git updates.\n"
+                  << "Never overwrites uncommitted changes or runs destructive Git commands.\n";
+        return;
+    }
+
+    std::cout << term::bold() << "hydroxl" << term::reset()
+              << " - Native HydroXL CLI for HeteroAccel\n\n"
+              << term::bold() << "Usage:" << term::reset() << "\n"
+              << "  ./hydroxl [command] [options]\n"
+              << "  ./hydroxl                          Launch interactive chat (default)\n\n"
+              << term::bold() << "Core Commands:" << term::reset() << "\n"
+              << "  chat [--model P] [--backend B] [--verbose]   Start interactive chat session\n"
+              << "  bench [--backend B|--all] [--json]           Run normalized benchmark suite\n"
+              << "  update [--check] [--yes]                     Safe git update & rebuild workflow\n"
+              << "  help [command]                               Show help\n"
+              << "  version | --version                          Show runtime & build version\n\n"
+              << term::bold() << "Model Discovery:" << term::reset() << "\n"
+              << "  models [scan|info|loaded] [--json]           Discover & inspect GGUF models\n"
+              << "  models inspect <path> [--json]               Inspect GGUF metadata & tensors\n"
+              << "  models compare <m1> <m2> [--json]            Compare two GGUF models\n\n"
+              << term::bold() << "Performance & Telemetry:" << term::reset() << "\n"
+              << "  speed [--live|--history] [--json]            Decode/prefill throughput summary\n"
+              << "  perf [--json]                                Latest benchmark & perf profile\n"
+              << "  latency [--json]                             TTFT & per-token latency stats\n"
+              << "  telemetry [--json]                           Full runtime telemetry snapshot\n\n"
+              << term::bold() << "Devices, Resources & Storage:" << term::reset() << "\n"
+              << "  devices [--detail|--memory|--backends|--detect|--bandwidth] [--json]\n"
+              << "  memory [--pressure] [--json]                 Process RSS, system RAM & pressure\n"
+              << "  cache [--json]                               Runtime cache & profile status\n"
+              << "  diagnostics [--json]                         Full runtime & backend diagnostics\n"
+              << "  logs [--json]                                Show recent benchmark/runtime logs\n"
+              << "  storage [scan|verify] [--json]               Verify model directories & GGUF integrity\n\n"
+              << "Backends: metal (HydroXL Metal), cpu (HydroXL CPU), llama.cpp (ggml Metal), vulkan, cuda\n"
+              << "Configuration: .hydroxl/config.toml\n";
+}
+
+void printChatHelp() {
+    std::cout << term::bold() << "Interactive Chat Commands:" << term::reset() << "\n"
+              << "  /help                                  Show this help\n"
+              << "  /exit, /quit                           Exit chat safely\n"
+              << "  /clear                                 Clear terminal (keep history)\n"
+              << "  /reset                                 Reset conversation history & context\n"
+              << "  /info                                  Show model, backend, device & runtime info\n"
+              << "  /status                                Show runtime status & memory usage\n"
+              << "  /bench [--runs N]                      Benchmark current model & backend\n"
+              << "  /models [scan|loaded|info]             List / inspect configured models\n"
+              << "  /model [inspect [path]|switch <path>]  Show or switch active model\n"
+              << "  /backend [<metal|cpu|llama.cpp|...>]   Show or switch active backend\n"
+              << "  /history                               Show conversation history\n"
+              << "  /save <file>                           Save conversation history to file\n"
+              << "  /load <file>                           Load saved conversation history\n"
+              << "  /speed [live|history]                  Show live/rolling/historical throughput\n"
+              << "  /perf                                  Show latest performance metrics\n"
+              << "  /latency                               Show TTFT & per-token latency\n"
+              << "  /telemetry                             Show runtime telemetry summary\n"
+              << "  /device [list|detail|memory|backends|bandwidth]\n"
+              << "  /memory [pressure]                     Show process/system memory & pressure\n"
+              << "  /cache                                 Show cache usage & status\n"
+              << "  /threads                               Show configured CPU thread count\n"
+              << "  /context                               Show context window utilization\n"
+              << "  /queue                                 Show active execution queue status\n"
+              << "  /diagnostics                           Run runtime diagnostics\n"
+              << "  /logs                                  Show recent runtime logs\n"
+              << "  /storage [scan|verify]                 Scan & verify model storage integrity\n"
+              << "  /update [--check]                      Check or run safe update workflow\n"
+              << "  /version                               Show runtime version\n\n"
+              << "Multiline input: end a line with '\\' or wrap with \"\"\" delimiters.\n"
+              << "Ctrl+C cancels active generation; Ctrl+C/Ctrl+D at empty prompt exits.\n";
+}
+
+} // namespace hydroxl_cli

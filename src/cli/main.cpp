@@ -342,17 +342,27 @@ int runLlmInference(const std::vector<std::string>& args) {
 // =============================================================================
 int runBenchmarkLlm(const std::vector<std::string>& args) {
     std::string model_path;
+    std::string backend_hint;
     int  n_gpu_layers  = 99;
     int  max_tokens    = 64;
+    int  n_ctx         = 2048;
+    float temp         = 0.0f;
     std::string prompt = "Explain what a GPU is in exactly one sentence.";
     bool adaptive = false;
     bool is_static = false;
 
     for (size_t i = 0; i < args.size(); ++i) {
         if (parseStringArg(args, i, "--model",      model_path))    continue;
-        if (parseIntArg(args, i,    "--gpu-layers",  n_gpu_layers))  continue;
-        if (parseIntArg(args, i,    "--max-tokens",  max_tokens))    continue;
-        if (parseStringArg(args, i, "--prompt",      prompt))        continue;
+        if (parseStringArg(args, i, "--backend",    backend_hint))  continue;
+        if (parseIntArg(args, i,    "--gpu-layers", n_gpu_layers))  continue;
+        if (parseIntArg(args, i,    "--max-tokens", max_tokens))    continue;
+        if (parseIntArg(args, i,    "--n-ctx",      n_ctx))         continue;
+        if (args[i] == "--temp" && i + 1 < args.size()) {
+            temp = std::stof(args[++i]);
+            continue;
+        }
+        if (args[i] == "--greedy") { temp = 0.0f; continue; }
+        if (parseStringArg(args, i, "--prompt",     prompt))        continue;
         if (args[i] == "--adaptive") adaptive = true;
         if (args[i] == "--static") is_static = true;
     }
@@ -365,14 +375,20 @@ int runBenchmarkLlm(const std::vector<std::string>& args) {
 
     if (model_path.empty()) {
         std::cerr << "ERROR: No model path provided.\n";
-        std::cerr << "  Usage: adaptive-gpu benchmark llm --model <path.gguf>\n";
+        std::cerr << "  Usage: adaptive-gpu benchmark llm --model <path.gguf> [--gpu-layers N] [--max-tokens N] [--n-ctx N] [--backend auto|metal|cpu]\n";
         return 1;
     }
 
     std::cout << "=== HeteroAccel LLM Benchmark (" << (adaptive ? "ADAPTIVE AUTO-TUNING" : "STATIC") << ") ===\n";
     std::cout << "Model:      " << model_path << "\n";
     std::cout << "Prompt:     " << prompt << "\n";
-    std::cout << "Max tokens: " << max_tokens << "\n\n";
+    std::cout << "Context:    " << n_ctx << "\n";
+    std::cout << "Max tokens: " << max_tokens << "\n";
+    std::cout << "GPU layers: " << n_gpu_layers << " (requested)\n";
+    if (!backend_hint.empty()) {
+        std::cout << "Backend:    " << backend_hint << " (requested)\n";
+    }
+    std::cout << "\n";
 
     agr::HeteroRuntime runtime;
     if (!runtime.initialize()) {
@@ -382,21 +398,42 @@ int runBenchmarkLlm(const std::vector<std::string>& args) {
 
     agr::GenerationOptions opts;
     opts.max_tokens = max_tokens;
+    opts.n_ctx = n_ctx;
+    opts.temperature = temp;
     opts.seed = 42;
+    opts.n_gpu_layers = n_gpu_layers;
+    opts.preferred_backend = backend_hint;
+    if (backend_hint == "cpu" || backend_hint == "hydroxl_cpu") {
+        opts.n_gpu_layers = 0;
+    }
 
     int runs = adaptive ? 5 : 2;
     for (int run = 1; run <= runs; ++run) {
         std::cout << "--- Run " << run << "/" << runs << " ---\n";
-        
+
         agr::InferenceResult res = runtime.generate(model_path, prompt, opts);
         if (!res.success) {
             std::cerr << "ERROR: " << res.error << "\n";
             return 1;
         }
 
-        std::cout << "Tokens/sec: " << res.telemetry.tokens_per_sec << "\n";
+        const auto& t = res.telemetry;
+        std::cout << "Backend used: " << t.backend
+                  << " | Device: " << (t.device_name.empty() ? "N/A" : t.device_name)
+                  << " | gpu_used=" << (t.gpu_used ? "true" : "false")
+                  << " | gpu_layers=" << t.gpu_layers << "\n";
+        if (n_gpu_layers > 0 && !t.gpu_used) {
+            std::cout << "WARNING: GPU layers requested (" << n_gpu_layers
+                      << ") but execution ran on CPU (backend=" << t.backend << ").\n";
+        }
+        std::cout << "Prefill:      " << t.prompt_tokens_per_sec << " tok/s ("
+                  << t.prompt_tokens << " tok, " << t.prompt_eval_ms << " ms)\n";
+        std::cout << "Decode:       " << t.tokens_per_sec << " tok/s ("
+                  << t.output_tokens << " tok, " << t.generation_ms << " ms)\n";
+        std::cout << "TTFT:         " << t.ttft_ms << " ms\n";
+        std::cout << "Tokens/sec:   " << t.tokens_per_sec << "\n";
         if (adaptive) {
-            std::cout << "Strategy:   " << res.telemetry.scheduler_reason << "\n";
+            std::cout << "Strategy:     " << t.scheduler_reason << "\n";
         }
         std::cout << "\n";
     }

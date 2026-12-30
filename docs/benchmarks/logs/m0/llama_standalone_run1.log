@@ -1,0 +1,28 @@
+CMD: /Users/apple/Downloads/HeteroAccel-main/build/llama-standalone/bin/llama-cli -m /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf -ngl 99 -c 2048 -n 256 --temp 0 --top-k 1 -no-cnv -st --no-display-prompt -p Explain heterogeneous Mixture-of-Experts inference.
+RC: 0
+WALL_S: 4.0688
+SWAP_DELTA_B: 0
+
+=== STDOUT ===
+
+
+=== STDERR ===
+        4.06 real         0.52 user         0.88 sys
+         16779657216  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1030406  page reclaims
+                  18  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                 276  messages sent
+                 274  messages received
+                   0  signals received
+                  12  voluntary context switches
+                4564  involuntary context switches
+         20773909504  instructions retired
+          5939947731  cycles elapsed
+           355250608  peak memory footprint
+

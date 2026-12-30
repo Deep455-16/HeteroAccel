@@ -56,17 +56,23 @@ bool HeteroRuntime::initialize() {
 }
 
 // ---------------------------------------------------------------------------
-TuningConfig HeteroRuntime::resolveAndApplyConfig(const std::string& model_path, int max_threads, WorkloadClass wclass) {
+TuningConfig HeteroRuntime::resolveAndApplyConfig(const std::string& model_path, int max_threads,
+                                                  WorkloadClass wclass, int requested_gpu_layers) {
     size_t actual_model_size = 0;
     std::error_code ec;
     if (std::filesystem::exists(model_path, ec) && !ec) {
         actual_model_size = std::filesystem::file_size(model_path, ec);
         if (ec) actual_model_size = 0;
     }
-    
+
     bool vulkan_avail = backendMgr_ && backendMgr_->isBackendAvailable(ComputeBackend::VULKAN);
     bool cuda_avail   = backendMgr_ && backendMgr_->isBackendAvailable(ComputeBackend::CUDA);
-    bool gpu_avail    = vulkan_avail || cuda_avail;
+#if defined(HETEROACCEL_METAL_ENABLED) && HETEROACCEL_METAL_ENABLED
+    bool metal_avail  = hardware_.metal.available;
+#else
+    bool metal_avail  = false;
+#endif
+    bool gpu_avail    = vulkan_avail || cuda_avail || metal_avail;
 
     ProfileKey key;
     key.hardware_id = hardware_.cpu.model_name;
@@ -75,7 +81,7 @@ TuningConfig HeteroRuntime::resolveAndApplyConfig(const std::string& model_path,
     key.model_name = model_path;
 
     int max_gpu_layers = gpu_avail ? 99 : 0;
-    
+
     if (policyEngine_) {
         PolicyInput pInput;
         pInput.model_size_bytes = actual_model_size;
@@ -83,23 +89,37 @@ TuningConfig HeteroRuntime::resolveAndApplyConfig(const std::string& model_path,
         pInput.profile_key   = key;
         pInput.wclass        = wclass;
         pInput.memory_pressure = memMgr_ ? memMgr_->statistics().gpu_pressure : PressureLevel::NORMAL;
-        if (backendMgr_) {
+        if (metal_avail && !hardware_.metal.devices.empty()) {
+            pInput.available_gpu_mem = hardware_.metal.devices[0].recommended_max_working_set_bytes;
+        } else if (backendMgr_) {
             const auto* vkDev = backendMgr_->getDevice(ComputeBackend::VULKAN);
             if (vkDev && vkDev->is_available) {
                 pInput.available_gpu_mem = vkDev->memory_available;
             }
         }
         pInput.active_workload_count = workloadRegistry_ ? static_cast<int>(workloadRegistry_->activeCount()) : 0;
-        
+
         PolicyDecision dec = policyEngine_->selectStrategy(pInput);
         max_gpu_layers = dec.n_gpu_layers;
     }
 
+    // Honor explicit caller request (e.g., --gpu-layers 99 or --gpu-layers 0)
+    // bounded by actual GPU availability.
+    if (requested_gpu_layers >= 0) {
+        if (requested_gpu_layers == 0 || !gpu_avail) {
+            max_gpu_layers = 0;
+        } else {
+            max_gpu_layers = requested_gpu_layers;
+        }
+    }
+
     key.backend = (max_gpu_layers == 0) ? ComputeBackend::CPU : ComputeBackend::VULKAN;
-    
+
     TuningConfig tcfg = autoTuner_->suggestConfiguration(key, max_gpu_layers, max_threads);
-    // Phase 9 Constraint Enforcement: final_n_gpu_layers <= policy_max_gpu_layers
-    if (tcfg.n_gpu_layers > max_gpu_layers) {
+    if (requested_gpu_layers >= 0) {
+        tcfg.n_gpu_layers = max_gpu_layers;
+    } else if (tcfg.n_gpu_layers > max_gpu_layers) {
+        // Phase 9 Constraint Enforcement: final_n_gpu_layers <= policy_max_gpu_layers
         tcfg.n_gpu_layers = max_gpu_layers;
     }
     return tcfg;
@@ -112,7 +132,7 @@ bool HeteroRuntime::loadModel(const std::string& model_path,
     if (!initialized_) return false;
 
     int max_threads = std::thread::hardware_concurrency();
-    TuningConfig tcfg = resolveAndApplyConfig(model_path, max_threads, WorkloadClass::DEFAULT);
+    TuningConfig tcfg = resolveAndApplyConfig(model_path, max_threads, WorkloadClass::DEFAULT, opts.n_gpu_layers);
 
     // Check if loaded config changed n_gpu_layers (e.g. GPU -> CPU, or layer count change)
     if (engines_.count(model_path)) {
@@ -185,7 +205,7 @@ InferenceResult HeteroRuntime::doGenerate(const std::string& model_path,
         }
 
         int max_threads = std::thread::hardware_concurrency();
-        tcfg = resolveAndApplyConfig(model_path, max_threads, wclass);
+        tcfg = resolveAndApplyConfig(model_path, max_threads, wclass, opts.n_gpu_layers);
 
         key.hardware_id   = hardware_.cpu.model_name;
         key.backend       = (tcfg.n_gpu_layers == 0) ? ComputeBackend::CPU : ComputeBackend::VULKAN;
@@ -262,6 +282,10 @@ InferenceResult HeteroRuntime::doGenerate(const std::string& model_path,
     res.telemetry.backend        = toString(er.telemetry.backend_type);
     res.telemetry.device_name    = er.telemetry.device_name;
     res.telemetry.vulkan_used    = (er.telemetry.backend_type == ExecutionBackendType::VULKAN);
+    res.telemetry.metal_used     = (er.telemetry.backend_type == ExecutionBackendType::METAL);
+    res.telemetry.cuda_used      = (er.telemetry.backend_type == ExecutionBackendType::CUDA);
+    res.telemetry.gpu_used       = er.telemetry.gpu_used || res.telemetry.metal_used ||
+                                   res.telemetry.vulkan_used || res.telemetry.cuda_used;
     res.telemetry.gpu_layers     = er.telemetry.gpu_layers;
     res.telemetry.prompt_tokens  = er.telemetry.prompt_tokens;
     res.telemetry.output_tokens  = er.telemetry.output_tokens;
@@ -270,6 +294,8 @@ InferenceResult HeteroRuntime::doGenerate(const std::string& model_path,
     res.telemetry.generation_ms  = er.telemetry.generation_ms;
     res.telemetry.total_ms       = er.telemetry.total_ms;
     res.telemetry.ttft_ms        = er.telemetry.ttft_ms;
+    res.telemetry.prompt_tokens_per_sec = (er.telemetry.prompt_eval_ms > 0.0 && er.telemetry.prompt_tokens > 0)
+        ? (static_cast<double>(er.telemetry.prompt_tokens) / (er.telemetry.prompt_eval_ms / 1000.0)) : 0.0;
     res.telemetry.tokens_per_sec = er.telemetry.tokens_per_sec;
     res.telemetry.fallbacks      = er.telemetry.fallbacks;
 

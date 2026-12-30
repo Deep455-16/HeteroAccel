@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Native HydroXL CLI launcher for HeteroAccel.
+# Resolves paths relative to this script's own location, regardless of caller CWD.
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+    DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+    SOURCE="$(readlink "$SOURCE")"
+    [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+CLI_BIN="${SCRIPT_DIR}/build/hydroxl-cli"
+if [ ! -x "$CLI_BIN" ]; then
+    echo "HydroXL CLI binary not found at: $CLI_BIN" >&2
+    echo "" >&2
+    echo "Build it from the HeteroAccel repository root:" >&2
+    echo "  cd \"$SCRIPT_DIR\"" >&2
+    echo "  cmake -B build -DCMAKE_BUILD_TYPE=Release" >&2
+    echo "  cmake --build build --target hydroxl-cli -j" >&2
+    exit 1
+fi
+
+export HYDROXL_ROOT="$SCRIPT_DIR"
+exec "$CLI_BIN" "$@"

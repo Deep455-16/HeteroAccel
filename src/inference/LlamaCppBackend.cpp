@@ -188,6 +188,9 @@ InferenceResult LlamaCppBackend::runInference(const InferenceRequest& req,
         res.telemetry.backend       = r.backend;
         res.telemetry.device_name   = r.device_name;
         res.telemetry.vulkan_used   = r.vulkan_confirmed;
+        res.telemetry.metal_used    = r.metal_confirmed;
+        res.telemetry.cuda_used     = r.cuda_confirmed;
+        res.telemetry.gpu_used      = r.vulkan_confirmed || r.metal_confirmed || r.cuda_confirmed || r.gpu_layers_actual > 0;
         res.telemetry.gpu_layers    = r.gpu_layers_actual;
         res.telemetry.prompt_tokens = r.prompt_tokens;
         res.telemetry.output_tokens = r.output_tokens;
@@ -196,6 +199,8 @@ InferenceResult LlamaCppBackend::runInference(const InferenceRequest& req,
         res.telemetry.generation_ms = r.generation_ms;
         res.telemetry.total_ms      = r.prompt_eval_ms + r.generation_ms;
         res.telemetry.ttft_ms       = r.prompt_eval_ms;
+        res.telemetry.prompt_tokens_per_sec = (r.prompt_eval_ms > 0.0 && r.prompt_tokens > 0)
+            ? (static_cast<double>(r.prompt_tokens) / (r.prompt_eval_ms / 1000.0)) : 0.0;
         res.telemetry.tokens_per_sec= r.tokens_per_sec;
         return res;
     }
@@ -250,6 +255,9 @@ InferenceResult LlamaCppBackend::runInference(const InferenceRequest& req,
     res.telemetry.backend        = r.backend;
     res.telemetry.device_name    = r.device_name;
     res.telemetry.vulkan_used    = r.vulkan_confirmed;
+    res.telemetry.metal_used     = r.metal_confirmed;
+    res.telemetry.cuda_used      = r.cuda_confirmed;
+    res.telemetry.gpu_used       = r.vulkan_confirmed || r.metal_confirmed || r.cuda_confirmed || r.gpu_layers_actual > 0;
     res.telemetry.gpu_layers     = r.gpu_layers_actual;
     res.telemetry.prompt_tokens  = r.prompt_tokens;
     res.telemetry.output_tokens  = r.output_tokens;
@@ -258,6 +266,8 @@ InferenceResult LlamaCppBackend::runInference(const InferenceRequest& req,
     res.telemetry.generation_ms  = r.generation_ms;
     res.telemetry.total_ms       = r.prompt_eval_ms + r.generation_ms;
     res.telemetry.ttft_ms        = r.prompt_eval_ms;
+    res.telemetry.prompt_tokens_per_sec = (r.prompt_eval_ms > 0.0 && r.prompt_tokens > 0)
+        ? (static_cast<double>(r.prompt_tokens) / (r.prompt_eval_ms / 1000.0)) : 0.0;
     res.telemetry.tokens_per_sec = r.tokens_per_sec;
     return res;
 }

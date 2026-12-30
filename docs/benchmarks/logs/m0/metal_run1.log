@@ -1,0 +1,65 @@
+CMD: /Users/apple/Downloads/HeteroAccel-main/build/adaptive-gpu infer --model /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf --backend metal --raw --greedy --n-ctx 2048 --max-tokens 256 --prompt Explain heterogeneous Mixture-of-Experts inference.
+RC: 0
+WALL_S: 3.9916
+SWAP_DELTA_B: 0
+
+=== STDOUT ===
+=== HeteroAccel Orchestrated Inference ===
+Model:   /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf
+Arch:    qwen3moe (n_ctx=2048, quant=23)
+Format:  raw
+Backend: metal
+Reason:  Forced backend override matched and verified
+Prompt:  Explain heterogeneous Mixture-of-Experts inference.
+
+Generating...
+---------------------------------------------
+ What are the advantages and disadvantages of this approach?
+
+Heterogeneous Mixture-of-Experts (MoE) inference is a technique in machine learning where multiple specialized models, or "experts," are combined to solve a complex problem. Each expert is trained on a specific subset of the data or a particular aspect of the problem, and a gating network determines which expert to use for a given input. The key difference between heterogeneous MoE and homogeneous MoE is that the experts in a heterogeneous MoE can be different types of models, such as a combination of neural networks, decision trees, and support vector machines, rather than all being the same type of model.
+
+Advantages of heterogeneous MoE inference include:
+
+1. Flexibility: By using different types of models, the system can leverage the strengths of each model for different parts of the problem. For example, a decision tree might be better at handling categorical data, while a neural network might be better at capturing complex patterns in high-dimensional data.
+
+2. Improved performance: Combining different models can lead to better overall performance than using a single model, as each expert can contribute its expertise to the solution.
+
+3. Adaptability: The system can be more adaptable to different types of input data, as the gating network can route
+---------------------------------------------
+
+Backend:      metal | gpu_used=true
+Load time:    871.07 ms
+Prompt:       10 tok (74.47 ms, 134.28 tok/s)
+TTFT:         85.50 ms
+Tokens:       256 tok (finish=max_tokens)
+Speed:        90.65 tok/s (gen=2824.03 ms)
+Engine mem:   15933.78 MiB
+Footprint:    333.29 MiB
+Pipeline:     llama.cpp_ggml_Metal (prefill_batched=true, batch=2048, residency_pin=false)
+GPU HW time:  0.00 ms (prefill=0.00 ms, decode=0.00 ms) | Host sync=0.00 ms | CBs=0 dispatches=0
+Audit counts: gpu_ops=49 cpu_ops=1 fallbacks=0 | CPU tok=0.00 ms sample_detok=0.00 ms
+Unified mem:  mmap_virt=0.00 MiB mmap_resident=15716.92 MiB driver_alloc=0.00 MiB kv=0.00 MiB scratch=0.00 MiB
+Process/Sys:  rss=15989.06 MiB peak_rss=15989.09 MiB phys=333.29 MiB avail=2.11 GiB pressure=WARNING swap_delta=0.00 MiB
+Total time:   2899 ms
+
+
+=== STDERR ===
+        3.98 real         0.48 user         0.88 sys
+         16765779968  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1025010  page reclaims
+                  67  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   9  voluntary context switches
+                3312  involuntary context switches
+         21476535921  instructions retired
+          6014379831  cycles elapsed
+           349565264  peak memory footprint
+

@@ -130,7 +130,8 @@ public:
 private:
     /// Determine n_gpu_layers and cpu_only based on scheduler decision, model size, and pressure.
     /// Will reload the backend if configuration changes significantly (e.g. GPU -> CPU fallback).
-    TuningConfig resolveAndApplyConfig(const std::string& model_path, int max_threads, WorkloadClass wclass);
+    TuningConfig resolveAndApplyConfig(const std::string& model_path, int max_threads,
+                                       WorkloadClass wclass, int requested_gpu_layers = -1);
 
     /// Execute inference using the loaded model.
     /// CONCURRENCY LIMITATIONS (INTENTIONAL):
