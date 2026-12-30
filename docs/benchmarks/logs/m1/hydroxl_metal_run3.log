@@ -1,0 +1,64 @@
+CMD: /Users/apple/Downloads/HeteroAccel-main/build/adaptive-gpu infer --model /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf --backend hydroxl_metal --raw --greedy --n-ctx 2048 --max-tokens 256 --prompt Explain heterogeneous Mixture-of-Experts inference.
+RC: 0
+WALL_S: 4.8263
+SWAP_DELTA_B: 0
+
+=== STDOUT ===
+=== HeteroAccel Orchestrated Inference ===
+Model:   /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf
+Arch:    qwen3moe (n_ctx=2048, quant=23)
+Format:  raw
+Backend: hydroxl_metal
+Reason:  Forced backend override matched and verified
+Prompt:  Explain heterogeneous Mixture-of-Experts inference.
+
+Generating...
+---------------------------------------------
+ What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called "experts," to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.
+
+In HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.
+
+The process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.
+
+Advantages of HMoE include:
+
+1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the
+---------------------------------------------
+
+Backend:      hydroxl_metal | gpu_used=true
+Load time:    1047.47 ms
+Prompt:       10 tok (91.26 ms, 109.58 tok/s)
+TTFT:         91.26 ms
+Tokens:       256 tok (finish=max_tokens)
+Speed:        77.92 tok/s (gen=3272.76 ms)
+Engine mem:   15946.32 MiB
+Footprint:    401.62 MiB
+Pipeline:     batched_prefill+single_cb_decode (prefill_batched=true, batch=10, residency_pin=true)
+GPU HW time:  3224.09 ms (prefill=87.23 ms, decode=3136.86 ms) | Host sync=134.58 ms | CBs=258 dispatches=160816
+Audit counts: gpu_ops=148582 cpu_ops=2 fallbacks=0 | CPU tok=0.13 ms sample_detok=0.30 ms
+Unified mem:  mmap_virt=15695.57 MiB mmap_resident=15695.57 MiB driver_alloc=16331.92 MiB kv=192.00 MiB scratch=9.94 MiB
+Process/Sys:  rss=15853.31 MiB peak_rss=15853.31 MiB phys=401.62 MiB avail=1.77 GiB pressure=CRITICAL swap_delta=0.00 MiB
+Feasibility:  loadable=YES, execution_feasible=YES, full_residency_feasible=YES, performance_feasible=YES, prefill_batch=32, anon=289.51 MiB, active_per_tok=1.74 GiB, full_ws=15.61 GiB, avail=17.55 GiB, pressure=NORMAL
+Total time:   3640 ms
+
+
+=== STDERR ===
+        4.82 real         0.13 user         1.42 sys
+         16623403008  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+             1014899  page reclaims
+                   7  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   4  voluntary context switches
+                1144  involuntary context switches
+         17119290645  instructions retired
+          6888799015  cycles elapsed
+           421130456  peak memory footprint
+

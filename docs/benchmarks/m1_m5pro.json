@@ -1,0 +1,276 @@
+{
+  "timestamp": "2026-12-30T23:34:18+0530",
+  "model": "/Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf",
+  "prompt": "Explain heterogeneous Mixture-of-Experts inference.",
+  "n_ctx": 2048,
+  "max_tokens": 256,
+  "warmup": 1,
+  "runs": 5,
+  "greedy": true,
+  "backends": {
+    "hydroxl_metal": {
+      "command": "/Users/apple/Downloads/HeteroAccel-main/build/adaptive-gpu infer --model /Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf --backend hydroxl_metal --raw --greedy --n-ctx 2048 --max-tokens 256 --prompt Explain heterogeneous Mixture-of-Experts inference.",
+      "warmup": [
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1604.99,
+          "prompt_tokens": 10,
+          "prompt_ms": 104.23,
+          "prefill_tps": 95.94,
+          "ttft_ms": 104.23,
+          "output_tokens": 256,
+          "decode_tps": 77.63,
+          "gen_ms": 3284.98,
+          "ms_per_token": 12.88161793121216,
+          "gpu_hw_ms": 3227.69,
+          "prefill_gpu_hw_ms": 86.63,
+          "decode_gpu_hw_ms": 3141.06,
+          "host_sync_ms": 149.23,
+          "pressure": "CRITICAL",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 5.4518,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 15969533952,
+          "peak_footprint_bytes": 421703896
+        }
+      ],
+      "samples": [
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1036.07,
+          "prompt_tokens": 10,
+          "prompt_ms": 91.09,
+          "prefill_tps": 109.78,
+          "ttft_ms": 91.09,
+          "output_tokens": 256,
+          "decode_tps": 78.14,
+          "gen_ms": 3263.54,
+          "ms_per_token": 12.79754287176862,
+          "gpu_hw_ms": 3216.66,
+          "prefill_gpu_hw_ms": 87.38,
+          "decode_gpu_hw_ms": 3129.28,
+          "host_sync_ms": 133.04,
+          "pressure": "CRITICAL",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 4.8483,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16623321088,
+          "peak_footprint_bytes": 421015744
+        },
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1106.3,
+          "prompt_tokens": 10,
+          "prompt_ms": 94.57,
+          "prefill_tps": 105.74,
+          "ttft_ms": 94.57,
+          "output_tokens": 256,
+          "decode_tps": 77.83,
+          "gen_ms": 3276.29,
+          "ms_per_token": 12.848515996402416,
+          "gpu_hw_ms": 3224.32,
+          "prefill_gpu_hw_ms": 87.09,
+          "decode_gpu_hw_ms": 3137.24,
+          "host_sync_ms": 141.0,
+          "pressure": "CRITICAL",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 4.9308,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16618733568,
+          "peak_footprint_bytes": 420999384
+        },
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1047.47,
+          "prompt_tokens": 10,
+          "prompt_ms": 91.26,
+          "prefill_tps": 109.58,
+          "ttft_ms": 91.26,
+          "output_tokens": 256,
+          "decode_tps": 77.92,
+          "gen_ms": 3272.76,
+          "ms_per_token": 12.833675564681725,
+          "gpu_hw_ms": 3224.09,
+          "prefill_gpu_hw_ms": 87.23,
+          "decode_gpu_hw_ms": 3136.86,
+          "host_sync_ms": 134.58,
+          "pressure": "CRITICAL",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 4.8263,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16623403008,
+          "peak_footprint_bytes": 421130456
+        },
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1046.66,
+          "prompt_tokens": 10,
+          "prompt_ms": 90.83,
+          "prefill_tps": 110.1,
+          "ttft_ms": 90.83,
+          "output_tokens": 256,
+          "decode_tps": 77.96,
+          "gen_ms": 3270.77,
+          "ms_per_token": 12.827090815802977,
+          "gpu_hw_ms": 3223.43,
+          "prefill_gpu_hw_ms": 87.15,
+          "decode_gpu_hw_ms": 3136.28,
+          "host_sync_ms": 133.09,
+          "pressure": "CRITICAL",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 4.873,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16623370240,
+          "peak_footprint_bytes": 421064920
+        },
+        {
+          "actual_backend": "hydroxl_metal",
+          "gpu_used": true,
+          "load_ms": 1039.33,
+          "prompt_tokens": 10,
+          "prompt_ms": 91.9,
+          "prefill_tps": 108.81,
+          "ttft_ms": 91.9,
+          "output_tokens": 256,
+          "decode_tps": 78.14,
+          "gen_ms": 3263.36,
+          "ms_per_token": 12.79754287176862,
+          "gpu_hw_ms": 3216.06,
+          "prefill_gpu_hw_ms": 87.49,
+          "decode_gpu_hw_ms": 3128.58,
+          "host_sync_ms": 134.23,
+          "pressure": "CRITICAL",
+          "generated_text": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions or decisions. The key idea is that different experts specialize in different parts of the input space, and the model as a whole can make better predictions by combining the strengths of each expert.\n\nIn HMoE, the experts are not necessarily of the same type. For example, some experts could be neural networks, while others could be decision trees, support vector machines, or other types of models. This heterogeneity allows the model to leverage the strengths of different types of models for different parts of the problem.\n\nThe process of HMoE typically involves two main components: a gating network and the experts. The gating network is responsible for determining which experts should be used for a given input. It takes the input and produces a set of weights or probabilities that indicate the contribution of each expert to the final prediction. The experts then process the input and produce their own predictions, which are combined according to the weights from the gating network.\n\nAdvantages of HMoE include:\n\n1. Flexibility: HMoE can incorporate a wide variety of models, allowing the system to leverage the",
+          "rc": 0,
+          "wall_s": 4.8473,
+          "swap_delta_bytes": 0,
+          "max_rss_bytes": 16624140288,
+          "peak_footprint_bytes": 421867760
+        }
+      ],
+      "summary": {
+        "prefill_tps": {
+          "mean": 108.802,
+          "median": 109.58,
+          "stddev": 1.7764,
+          "min": 105.74,
+          "max": 110.1
+        },
+        "decode_tps": {
+          "mean": 77.998,
+          "median": 77.96,
+          "stddev": 0.1379,
+          "min": 77.83,
+          "max": 78.14
+        },
+        "ttft_ms": {
+          "mean": 91.93,
+          "median": 91.26,
+          "stddev": 1.5277,
+          "min": 90.83,
+          "max": 94.57
+        },
+        "ms_per_token": {
+          "mean": 12.8209,
+          "median": 12.8271,
+          "stddev": 0.0227,
+          "min": 12.7975,
+          "max": 12.8485
+        },
+        "gen_ms": {
+          "mean": 3269.344,
+          "median": 3270.77,
+          "stddev": 5.7325,
+          "min": 3263.36,
+          "max": 3276.29
+        },
+        "load_ms": {
+          "mean": 1055.166,
+          "median": 1046.66,
+          "stddev": 28.9901,
+          "min": 1036.07,
+          "max": 1106.3
+        },
+        "gpu_hw_ms": {
+          "mean": 3220.912,
+          "median": 3223.43,
+          "stddev": 4.1736,
+          "min": 3216.06,
+          "max": 3224.32
+        },
+        "prefill_gpu_hw_ms": {
+          "mean": 87.268,
+          "median": 87.23,
+          "stddev": 0.165,
+          "min": 87.09,
+          "max": 87.49
+        },
+        "decode_gpu_hw_ms": {
+          "mean": 3133.648,
+          "median": 3136.28,
+          "stddev": 4.3276,
+          "min": 3128.58,
+          "max": 3137.24
+        },
+        "host_sync_ms": {
+          "mean": 135.188,
+          "median": 134.23,
+          "stddev": 3.3197,
+          "min": 133.04,
+          "max": 141.0
+        },
+        "max_rss_bytes": {
+          "mean": 16622593638.4,
+          "median": 16623370240,
+          "stddev": 2184012.3966,
+          "min": 16618733568,
+          "max": 16624140288
+        },
+        "peak_footprint_bytes": {
+          "mean": 421215652.8,
+          "median": 421064920,
+          "stddev": 368089.1177,
+          "min": 420999384,
+          "max": 421867760
+        },
+        "swap_delta_bytes": {
+          "mean": 0,
+          "median": 0,
+          "stddev": 0.0,
+          "min": 0,
+          "max": 0
+        }
+      },
+      "sample_text_prefix": "What are the advantages and disadvantages of this approach? Heterogeneous Mixture-of-Experts (HMoE) is a machine learning technique that combines multiple models, called \"experts,\" to make predictions"
+    }
+  },
+  "prior_user_baselines_preserved": {
+    "hydroxl_benchmark_llm_legacy": {
+      "best_tok_s": 57.1013,
+      "runs": [
+        50.1504,
+        57.1013
+      ],
+      "note": "Bugged path ran CPU-only (ignored --gpu-layers 99)"
+    },
+    "sparecore_m5pro_default": {
+      "tok_s": 87.2
+    },
+    "sparecore_m5pro_combined_faster_kernels": {
+      "tok_s": 92.2
+    },
+    "llama_cpp_metal_user_report": {
+      "tok_s": 92.5
+    }
+  }
+}

@@ -191,7 +191,9 @@ std::string resolveBackendDeviceName(const std::string& bid) {
         return "CUDA GPU";
     }
     for (const auto& d : hw.devices()) {
-        if (d.type == agr::orchestration::DeviceInfo::Type::CPU) return d.name;
+        if (d.api_support & static_cast<uint32_t>(agr::orchestration::DeviceInfo::APISupport::CPU)) {
+            return d.name;
+        }
     }
     return "CPU";
 }

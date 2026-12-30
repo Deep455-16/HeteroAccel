@@ -4260,6 +4260,18 @@ struct QuantBinding {
     bool          valid = false;
 };
 
+struct ResolvedMatvecPlan {
+    id<MTLComputePipelineState> pso = nil;
+    uint32_t    rows_per_tg = 4;
+    uint32_t    tg_threads  = 128;
+    uint32_t    n_tg        = 1;
+    uint32_t    m_rows      = 0;
+    uint32_t    k_cols      = 0;
+    uint32_t    qtype       = 0;
+    const char* kernel_name = "";
+    const char* reason      = "";
+};
+
 struct LayerBindings {
     F32Binding   attn_norm, ffn_norm, post_attn_norm, post_ffn_norm;
     F32Binding   attn_q_norm, attn_k_norm, attn_q_bias, attn_k_bias, attn_v_bias;
@@ -4267,6 +4279,11 @@ struct LayerBindings {
     QuantBinding attn_q, attn_k, attn_v, attn_output;
     QuantBinding ffn_gate, ffn_up, ffn_down;
     QuantBinding ffn_gate_exps, ffn_up_exps, ffn_down_exps;
+
+    // M1.1: Pre-resolved matvec dispatch plans (zero KernelSelector calls on hot path)
+    ResolvedMatvecPlan plan_q, plan_k, plan_v, plan_out;
+    ResolvedMatvecPlan plan_ffn_gate, plan_ffn_up, plan_ffn_down;
+    ResolvedMatvecPlan plan_router;
 };
 
 inline const char* ggmlTypeShortName(GGMLType t) {
@@ -4393,8 +4410,20 @@ struct MetalTensorOps::Impl {
     F32Binding              bindOutputNorm;
     QuantBinding            bindTokenEmbd;
     QuantBinding            bindLmHead;
+    ResolvedMatvecPlan      planLmHead;
     std::vector<LayerBindings> layerBindings;
     id<MTLBuffer>           dummyF32 = nil;
+
+    // M1.1: Lightweight fast-path decode summary counters (no heap allocs per token)
+    uint64_t fastDecodeTokens = 0;
+    uint64_t fastDecodeLayers = 0;
+    bool     fastSawWarp32 = false;
+    bool     fastSawOnlineGqa = false;
+    bool     fastSawResRms = false;
+    bool     fastSawMoeGateUpNr2 = false;
+    bool     fastSawMoeDownNr2 = false;
+    const char* fastLmHeadKernel = "";
+    const char* fastLmHeadReason = "";
 
     // Single-token (B=1) workspace buffers
     id<MTLBuffer> stateHidden       = nil;
@@ -4477,6 +4506,19 @@ struct MetalTensorOps::Impl {
     id<MTLBuffer> allocStateBuf(size_t bytes) {
         size_t sz = std::max<size_t>(16, (bytes + 15) & ~size_t(15));
         id<MTLBuffer> b = [device newBufferWithLength:sz options:MTLResourceStorageModeShared];
+        if (b) stateAllocBytes += sz;
+        return b;
+    }
+
+    // M1.2: GPU-only private buffers (zero host coherency overhead on Apple Silicon).
+    // Respects HETEROACCEL_METAL_PRIVATE=0 for clean A/B benchmarking.
+    bool usePrivateState = true;
+    bool useConcurrentEnc = true;
+
+    id<MTLBuffer> allocPrivateStateBuf(size_t bytes) {
+        size_t sz = std::max<size_t>(16, (bytes + 15) & ~size_t(15));
+        MTLResourceOptions opts = usePrivateState ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
+        id<MTLBuffer> b = [device newBufferWithLength:sz options:opts];
         if (b) stateAllocBytes += sz;
         return b;
     }
@@ -4637,6 +4679,114 @@ struct MetalTensorOps::Impl {
             case GGMLType::Q4_K:   return psoQMatmulQ4K;
             default:               return psoQMatmulGeneric;
         }
+    }
+
+    ResolvedMatvecPlan resolveMatvecPlan(const QuantBinding& qb, uint32_t m_override = 0) const {
+        ResolvedMatvecPlan plan;
+        const uint32_t m_rows = (m_override > 0) ? m_override : qb.rows;
+        KernelContext kctx;
+        kctx.backend = KernelBackend::METAL;
+        kctx.op = KernelOpKind::MATVEC_QUANT;
+        kctx.m_rows = m_rows;
+        kctx.k_cols = qb.cols;
+        kctx.batch = 1;
+        kctx.quant_type = static_cast<uint32_t>(qb.type);
+        kctx.has_metal_simdgroup_matrix = hasSimdgroupMatrix;
+        KernelDecision kd = KernelSelector::select(kctx);
+
+        uint32_t rows_per_tg = 4, tg_threads = 128;
+        id<MTLComputePipelineState> pso = psoForQMatvec(qb.type, rows_per_tg, tg_threads);
+        if (kd.kernel_name == "hydroxl_qmatvec_iq4xs_nr4_simd" && psoQMatvecIQ4XSNr4) {
+            pso = psoQMatvecIQ4XSNr4; rows_per_tg = 16; tg_threads = 128; plan.kernel_name = "hydroxl_qmatvec_iq4xs_nr4_simd";
+        } else if (kd.kernel_name == "hydroxl_qmatvec_iq4xs_nr2_simd" && psoQMatvecIQ4XSNr2) {
+            pso = psoQMatvecIQ4XSNr2; rows_per_tg = 8; tg_threads = 128; plan.kernel_name = "hydroxl_qmatvec_iq4xs_nr2_simd";
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q8_0_nr4_simd" && psoQMatvecQ8_0Nr4) {
+            pso = psoQMatvecQ8_0Nr4; rows_per_tg = 16; tg_threads = 128; plan.kernel_name = "hydroxl_qmatvec_q8_0_nr4_simd";
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q8_0_nr2_simd" && psoQMatvecQ8_0Nr2) {
+            pso = psoQMatvecQ8_0Nr2; rows_per_tg = 8; tg_threads = 128; plan.kernel_name = "hydroxl_qmatvec_q8_0_nr2_simd";
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q5k_nr4_simd" && psoQMatvecQ5KNr4) {
+            pso = psoQMatvecQ5KNr4; rows_per_tg = 16; tg_threads = 128; plan.kernel_name = "hydroxl_qmatvec_q5k_nr4_simd";
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q5k_nr2_simd" && psoQMatvecQ5KNr2) {
+            pso = psoQMatvecQ5KNr2; rows_per_tg = 8; tg_threads = 128; plan.kernel_name = "hydroxl_qmatvec_q5k_nr2_simd";
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q4k_nr4_simd" && psoQMatvecQ4KNr4) {
+            pso = psoQMatvecQ4KNr4; rows_per_tg = 16; tg_threads = 128; plan.kernel_name = "hydroxl_qmatvec_q4k_nr4_simd";
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q4k_nr2_simd" && psoQMatvecQ4KNr2) {
+            pso = psoQMatvecQ4KNr2; rows_per_tg = 8; tg_threads = 128; plan.kernel_name = "hydroxl_qmatvec_q4k_nr2_simd";
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q6k_nr2_simd" && psoQMatvecQ6KNr2) {
+            pso = psoQMatvecQ6KNr2; rows_per_tg = 16; tg_threads = 256; plan.kernel_name = "hydroxl_qmatvec_q6k_nr2_simd";
+        } else {
+            plan.kernel_name = "hydroxl_qmatvec_generic_simd";
+        }
+        plan.pso = pso;
+        plan.rows_per_tg = rows_per_tg;
+        plan.tg_threads = tg_threads;
+        plan.n_tg = std::max(1u, (m_rows + rows_per_tg - 1u) / rows_per_tg);
+        plan.m_rows = m_rows;
+        plan.k_cols = qb.cols;
+        plan.qtype = static_cast<uint32_t>(qb.type);
+        plan.reason = "Pre-resolved M1.1 dispatch plan";
+        return plan;
+    }
+
+    ResolvedMatvecPlan resolveF32MatvecPlan(uint32_t m_rows, uint32_t k_cols) const {
+        ResolvedMatvecPlan plan;
+        plan.m_rows = m_rows;
+        plan.k_cols = k_cols;
+        plan.qtype = static_cast<uint32_t>(GGMLType::F32);
+        if (psoMatvecF32Nr4 && (k_cols % 4u) == 0u) {
+            plan.pso = psoMatvecF32Nr4;
+            plan.rows_per_tg = 16;
+            plan.tg_threads = 128;
+            plan.n_tg = std::max(1u, (m_rows + 15u) / 16u);
+            plan.kernel_name = "hydroxl_matvec_f32_nr4_simd";
+            plan.reason = "Pre-resolved F32 router/dense NR0=4 plan";
+        } else {
+            plan.pso = psoQMatvecGeneric;
+            plan.rows_per_tg = 4;
+            plan.tg_threads = 128;
+            plan.n_tg = std::max(1u, (m_rows + 3u) / 4u);
+            plan.kernel_name = "hydroxl_qmatvec_dense_or_generic_simd";
+            plan.reason = "Pre-resolved generic F32 matvec fallback";
+        }
+        return plan;
+    }
+
+    inline void encodeQMatvecFast(id<MTLComputeCommandEncoder> enc,
+                                  const ResolvedMatvecPlan& plan,
+                                  const QuantBinding& qb,
+                                  id<MTLBuffer> x_buf,
+                                  id<MTLBuffer> out_buf) {
+        QMatvecPC pc{qb.byte_offset, qb.row_bytes, qb.slice_bytes, plan.m_rows,
+                     plan.k_cols, plan.qtype, 0xFFFFFFFFu};
+        [enc setComputePipelineState:plan.pso];
+        [enc setBuffer:qb.buf offset:0 atIndex:0];
+        [enc setBuffer:x_buf offset:0 atIndex:1];
+        [enc setBuffer:out_buf offset:0 atIndex:2];
+        [enc setBytes:&pc length:sizeof(pc) atIndex:3];
+        [enc setBuffer:dummyF32 offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(plan.n_tg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(plan.tg_threads, 1, 1)];
+        telemetryDispatches += 1;
+    }
+
+    inline void encodeF32MatvecFast(id<MTLComputeCommandEncoder> enc,
+                                    const ResolvedMatvecPlan& plan,
+                                    const F32Binding& fb,
+                                    id<MTLBuffer> x_buf,
+                                    id<MTLBuffer> out_buf) {
+        QMatvecPC pc{0ULL, static_cast<uint64_t>(plan.k_cols) * sizeof(float), 0ULL,
+                     plan.m_rows, plan.k_cols, plan.qtype, 0xFFFFFFFFu};
+        [enc setComputePipelineState:plan.pso];
+        [enc setBuffer:fb.buf offset:0 atIndex:0];
+        [enc setBuffer:x_buf offset:0 atIndex:1];
+        [enc setBuffer:out_buf offset:0 atIndex:2];
+        [enc setBytes:&pc length:sizeof(pc) atIndex:3];
+        if (plan.pso != psoMatvecF32Nr4) {
+            [enc setBuffer:dummyF32 offset:0 atIndex:4];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(plan.n_tg, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(plan.tg_threads, 1, 1)];
+        telemetryDispatches += 1;
     }
 
     void encodeQMatvec(id<MTLComputeCommandEncoder> enc,
@@ -5388,6 +5538,9 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
             impl_->lastErr = "Missing global Metal bindings (output_norm / token_embd / output.weight)";
             return false;
         }
+        impl_->planLmHead = impl_->resolveMatvecPlan(impl_->bindLmHead);
+        impl_->fastLmHeadKernel = impl_->planLmHead.kernel_name;
+        impl_->fastLmHeadReason = impl_->planLmHead.reason;
         impl_->layerBindings.resize(hp.n_layers);
         for (uint32_t l = 0; l < hp.n_layers; ++l) {
             auto& lb = impl_->layerBindings[l];
@@ -5420,6 +5573,7 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
                     impl_->lastErr = "Missing MoE bindings on layer " + std::to_string(l);
                     return false;
                 }
+                lb.plan_router = impl_->resolveF32MatvecPlan(hp.n_experts, hp.n_embd);
             } else {
                 lb.ffn_gate = impl_->resolveQuant(pfx + "ffn_gate");
                 lb.ffn_up   = impl_->resolveQuant(pfx + "ffn_up");
@@ -5428,66 +5582,83 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
                     impl_->lastErr = "Missing FFN bindings on layer " + std::to_string(l);
                     return false;
                 }
+                lb.plan_ffn_gate = impl_->resolveMatvecPlan(lb.ffn_gate);
+                lb.plan_ffn_up   = impl_->resolveMatvecPlan(lb.ffn_up);
+                lb.plan_ffn_down = impl_->resolveMatvecPlan(lb.ffn_down);
             }
+            lb.plan_q   = impl_->resolveMatvecPlan(lb.attn_q);
+            lb.plan_k   = impl_->resolveMatvecPlan(lb.attn_k);
+            lb.plan_v   = impl_->resolveMatvecPlan(lb.attn_v);
+            lb.plan_out = impl_->resolveMatvecPlan(lb.attn_output);
         }
 
-        // Allocate workspace + KV cache buffers
+        // M1.2 / M1.3 runtime toggles (default ON after A/B verification)
+        impl_->usePrivateState = true;
+        if (const char* p = std::getenv("HETEROACCEL_METAL_PRIVATE")) {
+            if (p[0] == '0') impl_->usePrivateState = false;
+        }
+        impl_->useConcurrentEnc = true;
+        if (const char* c = std::getenv("HETEROACCEL_METAL_CONCURRENT")) {
+            if (c[0] == '0') impl_->useConcurrentEnc = false;
+        }
+
+        // Allocate workspace + KV cache buffers (M1.2: GPU-only intermediates use Private storage)
         impl_->dummyF32 = impl_->allocStateBuf(64);
-        impl_->stateHidden       = impl_->allocStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
-        impl_->stateNormed       = impl_->allocStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
-        impl_->stateQ            = impl_->allocStateBuf(static_cast<size_t>(q_dim) * sizeof(float));
-        impl_->stateK            = impl_->allocStateBuf(static_cast<size_t>(kv_dim) * sizeof(float));
-        impl_->stateV            = impl_->allocStateBuf(static_cast<size_t>(kv_dim) * sizeof(float));
-        impl_->stateAttnOut      = impl_->allocStateBuf(static_cast<size_t>(q_dim) * sizeof(float));
-        impl_->stateAttnProj     = impl_->allocStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
-        impl_->stateScores       = impl_->allocStateBuf(per_tok_scores_bytes);
+        impl_->stateHidden       = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
+        impl_->stateNormed       = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
+        impl_->stateQ            = impl_->allocPrivateStateBuf(static_cast<size_t>(q_dim) * sizeof(float));
+        impl_->stateK            = impl_->allocPrivateStateBuf(static_cast<size_t>(kv_dim) * sizeof(float));
+        impl_->stateV            = impl_->allocPrivateStateBuf(static_cast<size_t>(kv_dim) * sizeof(float));
+        impl_->stateAttnOut      = impl_->allocPrivateStateBuf(static_cast<size_t>(q_dim) * sizeof(float));
+        impl_->stateAttnProj     = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
+        impl_->stateScores       = impl_->allocPrivateStateBuf(per_tok_scores_bytes);
         impl_->stateLogits       = impl_->allocStateBuf(static_cast<size_t>(hp.vocab_size) * sizeof(float));
         impl_->stateBestToken    = impl_->allocStateBuf(16);
 
         const size_t kv_half_bytes = static_cast<size_t>(hp.n_layers) * hp.n_kv_heads *
                                      max_seq_len * hd * sizeof(uint16_t);
-        impl_->stateKCache = impl_->allocStateBuf(kv_half_bytes);
-        impl_->stateVCache = impl_->allocStateBuf(kv_half_bytes);
+        impl_->stateKCache = impl_->allocPrivateStateBuf(kv_half_bytes);
+        impl_->stateVCache = impl_->allocPrivateStateBuf(kv_half_bytes);
         impl_->kvCacheBytes = kv_half_bytes * 2u;
 
         // Batched prefill scratch buffers
         impl_->stateBatchTokens   = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * sizeof(uint32_t));
-        impl_->stateBatchHidden   = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
-        impl_->stateBatchNormed   = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
-        impl_->stateBatchQ        = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * q_dim * sizeof(float));
-        impl_->stateBatchK        = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * kv_dim * sizeof(float));
-        impl_->stateBatchV        = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * kv_dim * sizeof(float));
-        impl_->stateBatchAttnOut  = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * q_dim * sizeof(float));
-        impl_->stateBatchAttnProj = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
-        impl_->stateBatchScores   = impl_->allocStateBuf(online_gqa_active ? 64u : (static_cast<size_t>(batch_cap) * per_tok_scores_bytes));
+        impl_->stateBatchHidden   = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
+        impl_->stateBatchNormed   = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
+        impl_->stateBatchQ        = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * q_dim * sizeof(float));
+        impl_->stateBatchK        = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * kv_dim * sizeof(float));
+        impl_->stateBatchV        = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * kv_dim * sizeof(float));
+        impl_->stateBatchAttnOut  = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * q_dim * sizeof(float));
+        impl_->stateBatchAttnProj = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
+        impl_->stateBatchScores   = impl_->allocPrivateStateBuf(online_gqa_active ? 64u : (static_cast<size_t>(batch_cap) * per_tok_scores_bytes));
 
         if (hp.is_moe) {
             const uint32_t k_used = hp.n_experts_used;
-            impl_->stateRouterLogits = impl_->allocStateBuf(static_cast<size_t>(hp.n_experts) * sizeof(float));
-            impl_->stateTopExperts   = impl_->allocStateBuf(static_cast<size_t>(k_used) * sizeof(uint32_t));
-            impl_->stateTopWeights   = impl_->allocStateBuf(static_cast<size_t>(k_used) * sizeof(float));
-            impl_->stateFfnGate      = impl_->allocStateBuf(static_cast<size_t>(ff_dim) * sizeof(float));
-            impl_->stateFfnUp        = impl_->allocStateBuf(static_cast<size_t>(ff_dim) * sizeof(float));
-            impl_->stateFfnDown      = impl_->allocStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
+            impl_->stateRouterLogits = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_experts) * sizeof(float));
+            impl_->stateTopExperts   = impl_->allocPrivateStateBuf(static_cast<size_t>(k_used) * sizeof(uint32_t));
+            impl_->stateTopWeights   = impl_->allocPrivateStateBuf(static_cast<size_t>(k_used) * sizeof(float));
+            impl_->stateFfnGate      = impl_->allocPrivateStateBuf(static_cast<size_t>(ff_dim) * sizeof(float));
+            impl_->stateFfnUp        = impl_->allocPrivateStateBuf(static_cast<size_t>(ff_dim) * sizeof(float));
+            impl_->stateFfnDown      = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
 
             const size_t total_pairs = static_cast<size_t>(batch_cap) * k_used;
-            impl_->stateBatchRouterLogits  = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * hp.n_experts * sizeof(float));
-            impl_->stateBatchTopExperts    = impl_->allocStateBuf(total_pairs * sizeof(uint32_t));
-            impl_->stateBatchTopWeights    = impl_->allocStateBuf(total_pairs * sizeof(float));
-            impl_->stateBatchExpertCounts  = impl_->allocStateBuf(static_cast<size_t>(hp.n_experts) * sizeof(uint32_t));
-            impl_->stateBatchExpertOffsets = impl_->allocStateBuf(static_cast<size_t>(hp.n_experts) * sizeof(uint32_t));
-            impl_->stateBatchActiveExperts = impl_->allocStateBuf(static_cast<size_t>(hp.n_experts + 1u) * sizeof(uint32_t));
-            impl_->stateBatchGroupedTok    = impl_->allocStateBuf(total_pairs * sizeof(uint32_t));
-            impl_->stateBatchTokPairOff    = impl_->allocStateBuf(total_pairs * sizeof(uint32_t));
-            impl_->stateMoeAct             = impl_->allocStateBuf(total_pairs * ff_dim * sizeof(float));
-            impl_->stateMoeOut             = impl_->allocStateBuf(total_pairs * hp.n_embd * sizeof(float));
+            impl_->stateBatchRouterLogits  = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * hp.n_experts * sizeof(float));
+            impl_->stateBatchTopExperts    = impl_->allocPrivateStateBuf(total_pairs * sizeof(uint32_t));
+            impl_->stateBatchTopWeights    = impl_->allocPrivateStateBuf(total_pairs * sizeof(float));
+            impl_->stateBatchExpertCounts  = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_experts) * sizeof(uint32_t));
+            impl_->stateBatchExpertOffsets = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_experts) * sizeof(uint32_t));
+            impl_->stateBatchActiveExperts = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_experts + 1u) * sizeof(uint32_t));
+            impl_->stateBatchGroupedTok    = impl_->allocPrivateStateBuf(total_pairs * sizeof(uint32_t));
+            impl_->stateBatchTokPairOff    = impl_->allocPrivateStateBuf(total_pairs * sizeof(uint32_t));
+            impl_->stateMoeAct             = impl_->allocPrivateStateBuf(total_pairs * ff_dim * sizeof(float));
+            impl_->stateMoeOut             = impl_->allocPrivateStateBuf(total_pairs * hp.n_embd * sizeof(float));
         } else {
-            impl_->stateFfnGate      = impl_->allocStateBuf(static_cast<size_t>(ff_dim) * sizeof(float));
-            impl_->stateFfnUp        = impl_->allocStateBuf(static_cast<size_t>(ff_dim) * sizeof(float));
-            impl_->stateFfnDown      = impl_->allocStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
-            impl_->stateBatchFfnGate = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * ff_dim * sizeof(float));
-            impl_->stateBatchFfnUp   = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * ff_dim * sizeof(float));
-            impl_->stateBatchFfnDown = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
+            impl_->stateFfnGate      = impl_->allocPrivateStateBuf(static_cast<size_t>(ff_dim) * sizeof(float));
+            impl_->stateFfnUp        = impl_->allocPrivateStateBuf(static_cast<size_t>(ff_dim) * sizeof(float));
+            impl_->stateFfnDown      = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
+            impl_->stateBatchFfnGate = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * ff_dim * sizeof(float));
+            impl_->stateBatchFfnUp   = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * ff_dim * sizeof(float));
+            impl_->stateBatchFfnDown = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
         }
 
         if (!impl_->stateKCache || !impl_->stateVCache || !impl_->stateLogits || !impl_->stateBatchScores) {
@@ -5554,6 +5725,284 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
 
         // When opTraceEnabled is active and single CB mode is NOT requested, each logical op commits separately for per-op hardware GPU timing
         const bool per_op_trace = impl_->opTraceEnabled || !batched;
+        const bool want_head = compute_logits && (logits_out != nullptr || greedy_token_out != nullptr);
+
+        // =====================================================================
+        // M1.1 / M1.3 / M1.4: Zero-Alloc Concurrent Fast Decode Path
+        //   - Zero std::string / unordered_map / KernelSelector::select() calls
+        //   - Pre-resolved LayerDispatchPlan PSOs
+        //   - MTLDispatchTypeConcurrent + exact RAW/WAW MTLBarrierScopeBuffers
+        //   - Concurrent Q/K/V and concurrent dense gate/up projections
+        // =====================================================================
+        if (!per_op_trace && (!hp.is_moe || hp.ffn_activation == FFNActivation::SWIGLU)) {
+            const bool conc = impl_->useConcurrentEnc;
+            id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+            id<MTLComputeCommandEncoder> e = conc
+                ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                : [cb computeCommandEncoder];
+            auto barrier = [&]() {
+                if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            };
+            auto t_enc0 = std::chrono::steady_clock::now();
+
+            const bool use_online_gqa = (impl_->psoAttnF16Online != nil && hd <= 256u && (hd % 4u) == 0u);
+            const bool use_warp32     = (impl_->psoMoeRouteWarp32 != nil && hp.n_experts <= 512u && hp.n_experts_used <= 16u);
+            const bool use_res_rms    = (impl_->psoResRmsSimd != nil);
+            const bool use_moe_gu_nr2 = (impl_->psoMoeDecodeGateUpNr2 != nil);
+            const bool use_moe_d_nr2  = (impl_->psoMoeDecodeDownNr2 != nil);
+
+            // 1. Token embedding lookup
+            {
+                EmbedPC epc{impl_->bindTokenEmbd.byte_offset, impl_->bindTokenEmbd.row_bytes,
+                            token_id, hp.n_embd, static_cast<uint32_t>(impl_->bindTokenEmbd.type),
+                            hp.embedding_scale};
+                [e setComputePipelineState:impl_->psoEmbed];
+                [e setBuffer:impl_->bindTokenEmbd.buf offset:0 atIndex:0];
+                [e setBuffer:impl_->stateHidden offset:0 atIndex:1];
+                [e setBytes:&epc length:sizeof(epc) atIndex:2];
+                [e dispatchThreads:MTLSizeMake(hp.n_embd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                impl_->telemetryDispatches += 1;
+            }
+            barrier();
+
+            const uint32_t moe_gu_gx = std::max(1u, (hp.n_ff_exp + (use_moe_gu_nr2 ? 7u : 3u)) / (use_moe_gu_nr2 ? 8u : 4u));
+            const uint32_t moe_d_gx  = std::max(1u, (hp.n_embd   + (use_moe_d_nr2  ? 7u : 3u)) / (use_moe_d_nr2  ? 8u : 4u));
+
+            // 2. Transformer layers (zero heap allocations inside loop)
+            for (uint32_t l = 0; l < hp.n_layers; ++l) {
+                const auto& lb = impl_->layerBindings[l];
+
+                impl_->encodeRmsSingle(e, impl_->stateHidden, lb.attn_norm.buf, impl_->stateNormed,
+                                       hp.n_embd, hp.rms_norm_eps);
+                barrier();
+
+                // Independent Q, K, V projections read stateNormed, write disjoint buffers -> concurrent!
+                impl_->encodeQMatvecFast(e, lb.plan_q, lb.attn_q, impl_->stateNormed, impl_->stateQ);
+                impl_->encodeQMatvecFast(e, lb.plan_k, lb.attn_k, impl_->stateNormed, impl_->stateK);
+                impl_->encodeQMatvecFast(e, lb.plan_v, lb.attn_v, impl_->stateNormed, impl_->stateV);
+                barrier();
+
+                // QK norm + RoPE + KV write
+                {
+                    QkNormRopeKVPC qpc{
+                        hp.n_heads, hp.n_kv_heads, hd, hp.n_rope_dim, impl_->stateMaxSeq, pos,
+                        neox ? 1u : 0u,
+                        lb.attn_q_norm.valid ? 1u : 0u,
+                        lb.attn_k_norm.valid ? 1u : 0u,
+                        lb.attn_q_bias.valid ? 1u : 0u,
+                        lb.attn_k_bias.valid ? 1u : 0u,
+                        lb.attn_v_bias.valid ? 1u : 0u,
+                        hp.rms_norm_eps, hp.rope_freq_base, hp.rope_freq_scale, l
+                    };
+                    [e setComputePipelineState:impl_->psoQkNormRopeKV];
+                    [e setBuffer:impl_->stateQ offset:0 atIndex:0];
+                    [e setBuffer:impl_->stateK offset:0 atIndex:1];
+                    [e setBuffer:impl_->stateV offset:0 atIndex:2];
+                    [e setBuffer:(lb.attn_q_norm.valid ? lb.attn_q_norm.buf : impl_->dummyF32) offset:0 atIndex:3];
+                    [e setBuffer:(lb.attn_k_norm.valid ? lb.attn_k_norm.buf : impl_->dummyF32) offset:0 atIndex:4];
+                    [e setBuffer:(lb.attn_q_bias.valid ? lb.attn_q_bias.buf : impl_->dummyF32) offset:0 atIndex:5];
+                    [e setBuffer:(lb.attn_k_bias.valid ? lb.attn_k_bias.buf : impl_->dummyF32) offset:0 atIndex:6];
+                    [e setBuffer:(lb.attn_v_bias.valid ? lb.attn_v_bias.buf : impl_->dummyF32) offset:0 atIndex:7];
+                    [e setBuffer:impl_->stateKCache offset:0 atIndex:8];
+                    [e setBuffer:impl_->stateVCache offset:0 atIndex:9];
+                    [e setBytes:&qpc length:sizeof(qpc) atIndex:10];
+                    [e dispatchThreadgroups:MTLSizeMake(hp.n_heads + hp.n_kv_heads, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    impl_->telemetryDispatches += 1;
+                }
+                barrier();
+
+                // GQA attention
+                {
+                    AttnF16PC apc{seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
+                                  l, attn_scale, hp.attn_logit_softcap};
+                    if (use_online_gqa) {
+                        [e setComputePipelineState:impl_->psoAttnF16Online];
+                        [e setBuffer:impl_->stateQ offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
+                        [e setBuffer:impl_->stateAttnOut offset:0 atIndex:3];
+                        [e setBytes:&apc length:sizeof(apc) atIndex:4];
+                    } else {
+                        [e setComputePipelineState:impl_->psoAttnF16];
+                        [e setBuffer:impl_->stateQ offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
+                        [e setBuffer:impl_->stateAttnOut offset:0 atIndex:3];
+                        [e setBuffer:impl_->stateScores offset:0 atIndex:4];
+                        [e setBytes:&apc length:sizeof(apc) atIndex:5];
+                    }
+                    [e dispatchThreadgroups:MTLSizeMake(hp.n_heads, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    impl_->telemetryDispatches += 1;
+                }
+                barrier();
+
+                // Attention output projection
+                impl_->encodeQMatvecFast(e, lb.plan_out, lb.attn_output, impl_->stateAttnOut, impl_->stateAttnProj);
+                barrier();
+
+                // Post-attention norm + residual + FFN RMSNorm
+                if (lb.post_attn_norm.valid) {
+                    impl_->encodeRmsSingle(e, impl_->stateAttnProj, lb.post_attn_norm.buf, impl_->stateAttnProj,
+                                           hp.n_embd, hp.rms_norm_eps);
+                    barrier();
+                    impl_->encodeElemwise(e, impl_->stateHidden, impl_->stateAttnProj, impl_->stateHidden, hp.n_embd, 0u);
+                    barrier();
+                    impl_->encodeRmsSingle(e, impl_->stateHidden, lb.ffn_norm.buf, impl_->stateNormed,
+                                           hp.n_embd, hp.rms_norm_eps);
+                    barrier();
+                } else if (use_res_rms) {
+                    RmsPC rpc{hp.n_embd, hp.rms_norm_eps};
+                    [e setComputePipelineState:impl_->psoResRmsSimd];
+                    [e setBuffer:impl_->stateHidden offset:0 atIndex:0];
+                    [e setBuffer:impl_->stateAttnProj offset:0 atIndex:1];
+                    [e setBuffer:lb.ffn_norm.buf offset:0 atIndex:2];
+                    [e setBuffer:impl_->stateNormed offset:0 atIndex:3];
+                    [e setBytes:&rpc length:sizeof(rpc) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    impl_->telemetryDispatches += 1;
+                    barrier();
+                } else {
+                    impl_->encodeElemwise(e, impl_->stateHidden, impl_->stateAttnProj, impl_->stateHidden, hp.n_embd, 0u);
+                    barrier();
+                    impl_->encodeRmsSingle(e, impl_->stateHidden, lb.ffn_norm.buf, impl_->stateNormed,
+                                           hp.n_embd, hp.rms_norm_eps);
+                    barrier();
+                }
+
+                // FFN / MoE
+                if (hp.is_moe) {
+                    impl_->encodeF32MatvecFast(e, lb.plan_router, lb.ffn_gate_inp,
+                                               impl_->stateNormed, impl_->stateRouterLogits);
+                    barrier();
+
+                    {
+                        RouteTopKPC rpc{hp.n_experts, hp.n_experts_used,
+                                        hp.norm_expert_weights ? 1u : 0u, hp.expert_weights_scale};
+                        [e setComputePipelineState:(use_warp32 ? impl_->psoMoeRouteWarp32 : impl_->psoMoeRoute)];
+                        [e setBuffer:impl_->stateRouterLogits offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateTopExperts offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateTopWeights offset:0 atIndex:2];
+                        [e setBytes:&rpc length:sizeof(rpc) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(use_warp32 ? 32 : 128, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                    }
+                    barrier();
+
+                    {
+                        MoeDecodeFusedPC mpc{
+                            lb.ffn_gate_exps.byte_offset, lb.ffn_up_exps.byte_offset,
+                            lb.ffn_gate_exps.slice_bytes, lb.ffn_gate_exps.row_bytes, lb.ffn_up_exps.row_bytes,
+                            hp.n_ff_exp, hp.n_embd,
+                            static_cast<uint32_t>(lb.ffn_gate_exps.type),
+                            static_cast<uint32_t>(lb.ffn_up_exps.type)
+                        };
+                        [e setComputePipelineState:(use_moe_gu_nr2 ? impl_->psoMoeDecodeGateUpNr2 : impl_->psoMoeDecodeGateUp)];
+                        [e setBuffer:lb.ffn_gate_exps.buf offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateNormed offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateMoeAct offset:0 atIndex:2];
+                        [e setBuffer:impl_->stateTopExperts offset:0 atIndex:3];
+                        [e setBytes:&mpc length:sizeof(mpc) atIndex:4];
+                        [e setBuffer:lb.ffn_up_exps.buf offset:0 atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake(moe_gu_gx, hp.n_experts_used, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                    }
+                    barrier();
+
+                    {
+                        MoeGroupedDownPC dpc{
+                            lb.ffn_down_exps.byte_offset, lb.ffn_down_exps.slice_bytes, lb.ffn_down_exps.row_bytes,
+                            hp.n_embd, hp.n_ff_exp, static_cast<uint32_t>(lb.ffn_down_exps.type)
+                        };
+                        [e setComputePipelineState:(use_moe_d_nr2 ? impl_->psoMoeDecodeDownNr2 : impl_->psoMoeDecodeDown)];
+                        [e setBuffer:lb.ffn_down_exps.buf offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateMoeAct offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateMoeOut offset:0 atIndex:2];
+                        [e setBuffer:impl_->stateTopExperts offset:0 atIndex:3];
+                        [e setBytes:&dpc length:sizeof(dpc) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(moe_d_gx, hp.n_experts_used, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                    }
+                    barrier();
+
+                    {
+                        MoeDecodeReducePC rpc{hp.n_embd, hp.n_experts_used};
+                        [e setComputePipelineState:impl_->psoMoeDecodeReduce];
+                        [e setBuffer:impl_->stateHidden offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateMoeOut offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateTopWeights offset:0 atIndex:2];
+                        [e setBytes:&rpc length:sizeof(rpc) atIndex:3];
+                        [e dispatchThreads:MTLSizeMake(hp.n_embd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                    }
+                    barrier();
+                } else {
+                    // Dense FFN: gate and up read stateNormed and write disjoint buffers -> concurrent!
+                    impl_->encodeQMatvecFast(e, lb.plan_ffn_gate, lb.ffn_gate, impl_->stateNormed, impl_->stateFfnGate);
+                    impl_->encodeQMatvecFast(e, lb.plan_ffn_up,   lb.ffn_up,   impl_->stateNormed, impl_->stateFfnUp);
+                    barrier();
+                    impl_->encodeElemwise(e, impl_->stateFfnGate, impl_->stateFfnUp, impl_->stateFfnGate, hp.n_ff, act_op);
+                    barrier();
+                    impl_->encodeQMatvecFast(e, lb.plan_ffn_down, lb.ffn_down, impl_->stateFfnGate, impl_->stateFfnDown);
+                    barrier();
+                    if (lb.post_ffn_norm.valid) {
+                        impl_->encodeRmsSingle(e, impl_->stateFfnDown, lb.post_ffn_norm.buf, impl_->stateFfnDown,
+                                               hp.n_embd, hp.rms_norm_eps);
+                        barrier();
+                    }
+                    impl_->encodeElemwise(e, impl_->stateHidden, impl_->stateFfnDown, impl_->stateHidden, hp.n_embd, 0u);
+                    barrier();
+                }
+            }
+
+            // 3. Final output RMSNorm + optional LM head + optional greedy argmax
+            if (want_head) {
+                impl_->encodeRmsSingle(e, impl_->stateHidden, impl_->bindOutputNorm.buf, impl_->stateNormed,
+                                       hp.n_embd, hp.rms_norm_eps);
+                barrier();
+                impl_->encodeQMatvecFast(e, impl_->planLmHead, impl_->bindLmHead, impl_->stateNormed, impl_->stateLogits);
+                if (greedy_token_out != nullptr) {
+                    barrier();
+                    ArgmaxPC apc{hp.vocab_size};
+                    [e setComputePipelineState:impl_->psoArgmaxF32];
+                    [e setBuffer:impl_->stateLogits offset:0 atIndex:0];
+                    [e setBuffer:impl_->stateBestToken offset:0 atIndex:1];
+                    [e setBytes:&apc length:sizeof(apc) atIndex:2];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    impl_->telemetryDispatches += 1;
+                }
+            }
+
+            [e endEncoding];
+            auto t_enc1 = std::chrono::steady_clock::now();
+            double enc_ms = std::chrono::duration<double, std::milli>(t_enc1 - t_enc0).count();
+            if (!impl_->commitAndWait(cb, false, enc_ms)) return false;
+
+            impl_->fastDecodeTokens += 1;
+            impl_->fastDecodeLayers += hp.n_layers;
+            impl_->telemetryGpuOpCalls += (1u + static_cast<uint64_t>(hp.n_layers) * 12u + (want_head ? 3u : 0u));
+            if (use_online_gqa) impl_->fastSawOnlineGqa = true;
+            if (use_warp32)     impl_->fastSawWarp32 = true;
+            if (use_res_rms)    impl_->fastSawResRms = true;
+            if (use_moe_gu_nr2) impl_->fastSawMoeGateUpNr2 = true;
+            if (use_moe_d_nr2)  impl_->fastSawMoeDownNr2 = true;
+
+            if (want_head) {
+                if (greedy_token_out != nullptr) {
+                    *greedy_token_out = *static_cast<const uint32_t*>([impl_->stateBestToken contents]);
+                }
+                if (logits_out != nullptr) {
+                    std::memcpy(logits_out, [impl_->stateLogits contents],
+                                static_cast<size_t>(hp.vocab_size) * sizeof(float));
+                }
+            }
+            return true;
+        }
+
         id<MTLCommandBuffer> cb = per_op_trace ? nil : [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = per_op_trace ? nil : [cb computeCommandEncoder];
         auto t_enc0 = std::chrono::steady_clock::now();
@@ -5600,7 +6049,6 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
         })) return false;
 
         // 2. Transformer layers
-        const bool want_head = compute_logits && (logits_out != nullptr || greedy_token_out != nullptr);
         bool next_attn_norm_done = false;
         bool output_norm_done = false;
         for (uint32_t l = 0; l < hp.n_layers; ++l) {
@@ -6630,9 +7078,49 @@ void MetalTensorOps::resetTelemetry() {
     impl_->telemetryHostSyncMs = 0.0;
     impl_->telemetryPrefillBatched = false;
     impl_->telemetryPrefillBatchUsed = 1;
+    impl_->fastDecodeTokens = 0;
+    impl_->fastDecodeLayers = 0;
+    impl_->fastSawWarp32 = false;
+    impl_->fastSawOnlineGqa = false;
+    impl_->fastSawResRms = false;
+    impl_->fastSawMoeGateUpNr2 = false;
+    impl_->fastSawMoeDownNr2 = false;
 }
 
 void MetalTensorOps::consumeTelemetry(ExecutionTransparencyReport& report_out) {
+    // M1.1: Materialize lightweight fast-path decode summary records once per generation
+    if (!impl_->opTraceEnabled && impl_->fastDecodeTokens > 0) {
+        if (impl_->fastSawOnlineGqa) {
+            impl_->recordOp("gqa_attention_f16kv", "decode", "[Q]", "[Q]", "F16",
+                            impl_->fastDecodeLayers, 0.0, 0.0,
+                            "hydroxl_gqa_attention_f16kv_online", "Coalesced half4 online-softmax GQA");
+        }
+        if (impl_->fastSawWarp32) {
+            impl_->recordOp("moe_topk_route", "decode", "[E]", "[k]", "F32",
+                            impl_->fastDecodeLayers, 0.0, 0.0,
+                            "hydroxl_moe_route_topk_warp32", "Barrier-free 32-lane SIMD top-k");
+        }
+        if (impl_->fastSawResRms) {
+            impl_->recordOp("residual_add_ffn_rmsnorm", "decode", "[H]", "[H]", "F32",
+                            impl_->fastDecodeLayers, 0.0, 0.0,
+                            "hydroxl_residual_rmsnorm_simd", "Fused attn residual add + FFN RMSNorm");
+        }
+        if (impl_->fastSawMoeGateUpNr2) {
+            impl_->recordOp("moe_decode_gate_up_swiglu", "decode", "[k,H]", "[k,FF]", "QUANT",
+                            impl_->fastDecodeLayers, 0.0, 0.0,
+                            "hydroxl_moe_decode_gate_up_swiglu_nr2", "NR0=2 fused MoE gate+up+SwiGLU");
+        }
+        if (impl_->fastSawMoeDownNr2) {
+            impl_->recordOp("moe_decode_down", "decode", "[k,FF]", "[k,H]", "QUANT",
+                            impl_->fastDecodeLayers, 0.0, 0.0,
+                            "hydroxl_moe_decode_down_nr2", "NR0=2 specialized MoE down");
+        }
+        if (impl_->fastLmHeadKernel && impl_->fastLmHeadKernel[0] != '\0') {
+            impl_->recordOp("lm_head", "decode", "[H]", "[vocab]", "QUANT",
+                            impl_->fastDecodeTokens, 0.0, 0.0,
+                            impl_->fastLmHeadKernel, impl_->fastLmHeadReason);
+        }
+    }
     report_out.command_buffers_submitted += impl_->telemetryCmdBuffers;
     report_out.gpu_kernel_dispatches += impl_->telemetryDispatches;
     report_out.gpu_op_calls += impl_->telemetryGpuOpCalls;
