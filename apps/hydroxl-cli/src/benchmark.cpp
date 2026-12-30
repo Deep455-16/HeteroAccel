@@ -140,9 +140,22 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
             continue;
         }
 
+        std::string device_name = "CPU";
+        if (bid == "hydroxl_metal" || bid == "metal") {
+            if (const auto* dev = hw.best_metal_gpu()) {
+                device_name = dev->name;
+            }
+        } else if (bid == "hydroxl_vulkan") {
+            device_name = "Vulkan";
+        } else if (bid == "cuda") {
+            device_name = "CUDA";
+        }
+
+        const auto sys_before = agr::MemoryTelemetry::captureSystem();
         if (!cmd.json) {
             std::cout << term::bold() << "\n=== HydroXL Benchmark: " << bid << " ===" << term::reset() << "\n"
                       << "  Model   : " << fs::path(model_path).filename().string() << "\n"
+                      << "  Device  : " << device_name << "\n"
                       << "  Config  : n_ctx=" << n_ctx << ", max_tokens=" << max_tokens
                       << ", greedy, warmup=" << warmup << ", runs=" << runs << "\n";
         }
@@ -151,6 +164,9 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         std::ofstream logf(raw_log);
         std::vector<double> pp_tps, tg_tps, ttfts, ms_tok;
         uint64_t peak_rss = 0;
+        int64_t max_swap_delta = 0;
+        std::string last_pressure = "UNKNOWN";
+        bool gpu_used_flag = false;
 
         for (int r = 0; r < warmup + runs; ++r) {
             agr::orchestration::InferenceRequest ireq;
@@ -176,30 +192,43 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
                 engine->shutdown();
                 return 1;
             }
+            gpu_used_flag = res.gpu_used;
             double mpt = (res.tokens_per_second > 0.0f) ? (1000.0 / res.tokens_per_second) : 0.0;
             auto proc = agr::MemoryTelemetry::captureProcess();
+            auto sys_after = agr::MemoryTelemetry::captureSystem();
+            int64_t swap_delta = static_cast<int64_t>(sys_after.swap_used_bytes) -
+                                 static_cast<int64_t>(sys_before.swap_used_bytes);
+            std::string pressure = agr::memoryPressureToString(sys_after.pressure);
             peak_rss = std::max(peak_rss, proc.peak_resident_rss_bytes);
             if (logf) {
                 logf << (is_warm ? "MEASURED" : "WARMUP") << " run=" << r
                      << " backend=" << res.backend_used
+                     << " gpu_used=" << (res.gpu_used ? "true" : "false")
+                     << " device=\"" << device_name << "\""
                      << " pp_tps=" << res.prompt_tokens_per_second
                      << " tg_tps=" << res.tokens_per_second
                      << " ttft_ms=" << res.ttft_ms
                      << " out_tok=" << res.output_tokens
-                     << " rss=" << proc.peak_resident_rss_bytes << "\n";
+                     << " rss=" << proc.peak_resident_rss_bytes
+                     << " pressure=" << pressure
+                     << " swap_delta=" << swap_delta << "\n";
             }
             if (!cmd.json) {
                 std::cout << "  [" << (is_warm ? ("run " + std::to_string(r - warmup + 1)) : "warmup")
                           << "] prefill=" << std::fixed << std::setprecision(2) << res.prompt_tokens_per_second
                           << " tok/s | decode=" << res.tokens_per_second
                           << " tok/s | ttft=" << res.ttft_ms << " ms"
-                          << " | " << res.output_tokens << " tok\n";
+                          << " | " << res.output_tokens << " tok"
+                          << " | swap_d=" << (static_cast<double>(swap_delta) / (1024.0 * 1024.0)) << " MiB"
+                          << " | pressure=" << pressure << "\n";
             }
             if (is_warm) {
                 pp_tps.push_back(res.prompt_tokens_per_second);
                 tg_tps.push_back(res.tokens_per_second);
                 ttfts.push_back(res.ttft_ms);
                 ms_tok.push_back(mpt);
+                if (pp_tps.size() == 1 || swap_delta > max_swap_delta) max_swap_delta = swap_delta;
+                last_pressure = pressure;
                 RuntimeSpeedSample s;
                 s.timestamp = tag;
                 s.model_path = model_path;
@@ -229,6 +258,8 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         first_json = false;
         json_out << "    {\n"
                  << "      \"backend\": \"" << bid << "\",\n"
+                 << "      \"device_name\": \"" << term::jsonEscape(device_name) << "\",\n"
+                 << "      \"gpu_used\": " << (gpu_used_flag ? "true" : "false") << ",\n"
                  << "      \"prefill_tps_median\": " << pp_s.median << ",\n"
                  << "      \"prefill_tps_mean\": " << pp_s.mean << ",\n"
                  << "      \"decode_tps_median\": " << tg_s.median << ",\n"
@@ -239,16 +270,24 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
                  << "      \"ttft_ms_median\": " << tt_s.median << ",\n"
                  << "      \"ms_per_token_median\": " << mp_s.median << ",\n"
                  << "      \"peak_rss_bytes\": " << peak_rss << ",\n"
+                 << "      \"memory_pressure\": \"" << last_pressure << "\",\n"
+                 << "      \"swap_delta_bytes\": " << max_swap_delta << ",\n"
                  << "      \"raw_log\": \"" << term::jsonEscape(raw_log.string()) << "\"\n"
                  << "    }";
 
         if (!cmd.json) {
             std::cout << term::green() << std::fixed << std::setprecision(2)
-                      << "  Summary (" << bid << "): decode median=" << tg_s.median
+                      << "  Summary (" << bid << " | " << device_name
+                      << " | gpu_used=" << (gpu_used_flag ? "true" : "false") << "): "
+                      << "decode median=" << tg_s.median
                       << " tok/s (mean=" << tg_s.mean << " ± " << tg_s.stddev
                       << ", min=" << tg_s.min << ", max=" << tg_s.max << ")"
                       << " | prefill median=" << pp_s.median << " tok/s"
-                      << " | peak RSS=" << term::formatBytes(peak_rss) << term::reset() << "\n"
+                      << " | ttft median=" << tt_s.median << " ms"
+                      << " | peak RSS=" << term::formatBytes(peak_rss)
+                      << " | pressure=" << last_pressure
+                      << " | swap_d=" << (static_cast<double>(max_swap_delta) / (1024.0 * 1024.0)) << " MiB"
+                      << term::reset() << "\n"
                       << "  Raw log: " << raw_log.string() << "\n";
         }
     }

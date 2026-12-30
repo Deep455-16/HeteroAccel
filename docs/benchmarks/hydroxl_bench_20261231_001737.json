@@ -1,0 +1,29 @@
+{
+  "timestamp": "20261231_001737",
+  "model": "/Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf",
+  "prompt": "Explain heterogeneous Mixture-of-Experts inference.",
+  "n_ctx": 2048,
+  "max_tokens": 256,
+  "warmup_runs": 1,
+  "measured_runs": 5,
+  "results": [
+    {
+      "backend": "hydroxl_metal",
+      "device_name": "Apple M5 Pro",
+      "gpu_used": true,
+      "prefill_tps_median": 113.0705,
+      "prefill_tps_mean": 113.0926,
+      "decode_tps_median": 95.5546,
+      "decode_tps_mean": 95.2260,
+      "decode_tps_stddev": 0.6201,
+      "decode_tps_min": 94.1993,
+      "decode_tps_max": 95.6604,
+      "ttft_ms_median": 88.4407,
+      "ms_per_token_median": 10.4652,
+      "peak_rss_bytes": 16625631232,
+      "memory_pressure": "WARNING",
+      "swap_delta_bytes": 0,
+      "raw_log": "/Users/apple/Downloads/HeteroAccel-main/.hydroxl/logs/bench_hydroxl_metal_20261231_001737.log"
+    }
+  ]
+}

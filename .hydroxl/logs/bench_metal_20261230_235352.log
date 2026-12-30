@@ -1,0 +1,6 @@
+WARMUP run=0 backend=metal pp_tps=122.646 tg_tps=90.7657 ttft_ms=92.5529 out_tok=256 rss=16517906432
+MEASURED run=1 backend=metal pp_tps=162.864 tg_tps=91.0846 ttft_ms=72.3797 out_tok=256 rss=16517906432
+MEASURED run=2 backend=metal pp_tps=161.904 tg_tps=90.7964 ttft_ms=72.7787 out_tok=256 rss=16517906432
+MEASURED run=3 backend=metal pp_tps=161.355 tg_tps=91.0459 ttft_ms=72.9588 out_tok=256 rss=16517906432
+MEASURED run=4 backend=metal pp_tps=162.342 tg_tps=90.1688 ttft_ms=72.6887 out_tok=256 rss=16517906432
+MEASURED run=5 backend=metal pp_tps=161.482 tg_tps=90.0525 ttft_ms=73.0309 out_tok=256 rss=16517906432

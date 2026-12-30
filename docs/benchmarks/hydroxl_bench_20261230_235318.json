@@ -1,0 +1,25 @@
+{
+  "timestamp": "20261230_235318",
+  "model": "/Users/apple/Downloads/HeteroAccel-main/models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf",
+  "prompt": "Explain heterogeneous Mixture-of-Experts inference.",
+  "n_ctx": 2048,
+  "max_tokens": 256,
+  "warmup_runs": 1,
+  "measured_runs": 5,
+  "results": [
+    {
+      "backend": "hydroxl_metal",
+      "prefill_tps_median": 112.2730,
+      "prefill_tps_mean": 113.1124,
+      "decode_tps_median": 81.3256,
+      "decode_tps_mean": 81.3066,
+      "decode_tps_stddev": 0.0842,
+      "decode_tps_min": 81.1635,
+      "decode_tps_max": 81.3685,
+      "ttft_ms_median": 89.0691,
+      "ms_per_token_median": 12.2963,
+      "peak_rss_bytes": 15481339904,
+      "raw_log": "/Users/apple/Downloads/HeteroAccel-main/.hydroxl/logs/bench_hydroxl_metal_20261230_235318.log"
+    }
+  ]
+}

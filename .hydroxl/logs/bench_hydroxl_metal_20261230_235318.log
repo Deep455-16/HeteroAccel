@@ -1,0 +1,6 @@
+WARMUP run=0 backend=hydroxl_metal pp_tps=93.2702 tg_tps=80.7794 ttft_ms=107.218 out_tok=256 rss=15481339904
+MEASURED run=1 backend=hydroxl_metal pp_tps=112.806 tg_tps=81.3082 ttft_ms=88.6486 out_tok=256 rss=15481339904
+MEASURED run=2 backend=hydroxl_metal pp_tps=112.273 tg_tps=81.1635 ttft_ms=89.0691 out_tok=256 rss=15481339904
+MEASURED run=3 backend=hydroxl_metal pp_tps=111.929 tg_tps=81.3672 ttft_ms=89.3427 out_tok=256 rss=15481339904
+MEASURED run=4 backend=hydroxl_metal pp_tps=112.053 tg_tps=81.3256 ttft_ms=89.2444 out_tok=256 rss=15481339904
+MEASURED run=5 backend=hydroxl_metal pp_tps=116.501 tg_tps=81.3685 ttft_ms=85.8364 out_tok=256 rss=15481339904

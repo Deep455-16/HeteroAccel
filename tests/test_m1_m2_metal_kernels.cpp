@@ -187,16 +187,34 @@ void testM2MetalParity() {
     fs::path tmp = fs::temp_directory_path() / "hydroxl_m2_synth_qwen3moe.gguf";
     writeSynthQwen3MoE(tmp.string());
 
-    auto runLogits = [&](bool enable_all_m2, bool conc, bool priv) -> std::vector<float> {
-        setEnvVar("HETEROACCEL_METAL_CONCURRENT", conc ? "1" : "0");
-        setEnvVar("HETEROACCEL_METAL_PRIVATE",    priv ? "1" : "0");
-        setEnvVar("HETEROACCEL_METAL_M2_IQ4XS",   enable_all_m2 ? "1" : "0");
-        setEnvVar("HETEROACCEL_METAL_M2_MOE",     enable_all_m2 ? "1" : "0");
-        setEnvVar("HETEROACCEL_METAL_M2_Q5K",     enable_all_m2 ? "1" : "0");
-        setEnvVar("HETEROACCEL_METAL_M2_Q6K",     enable_all_m2 ? "1" : "0");
-        setEnvVar("HETEROACCEL_METAL_M2_Q8",      enable_all_m2 ? "1" : "0");
-        setEnvVar("HETEROACCEL_METAL_M2_ROUTER",  enable_all_m2 ? "1" : "0");
-        setEnvVar("HETEROACCEL_METAL_M2_FQKV",    enable_all_m2 ? "1" : "0");
+    auto runLogits = [&](int mode) -> std::vector<float> {
+        // mode: 0 = serial ref, 1 = M1 (conc+priv), 2 = M2 (all M2 kernels), 3 = M2.5 (all new kernels)
+        const bool conc = (mode >= 1);
+        const bool priv = (mode >= 1);
+        const bool enable_m2  = (mode == 2);
+        const bool enable_m25 = (mode == 3);
+        setEnvVar("HETEROACCEL_METAL_CONCURRENT",       conc ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_PRIVATE",          priv ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_IQ4XS",         enable_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_MOE",           (enable_m2 || enable_m25) ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_Q5K",           enable_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_Q6K",           enable_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_Q8",            enable_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_ROUTER",        enable_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M2_FQKV",          enable_m2 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_UNRETAINED",       enable_m25 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_SPLIT_CB",         enable_m25 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_SPLIT_LAYER",      "1");
+        setEnvVar("HETEROACCEL_METAL_FUSE_MOE_RMS",     "0");
+        setEnvVar("HETEROACCEL_METAL_PAR_ARGMAX",       enable_m25 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M25_ROUTER",       enable_m25 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M25_Q8",           enable_m25 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M25_Q5K",          enable_m25 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M25_Q6K",          enable_m25 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M25_IQ4XS",        enable_m25 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M25_MOE_SG2",      enable_m25 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M25_MOE_DOWN_NB3", enable_m25 ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_M25_MOE_DOWN_RED", "0");
 
         HydroXLModel model;
         std::string aerr;
@@ -250,20 +268,34 @@ void testM2MetalParity() {
         return logits;
     };
 
-    auto ref = runLogits(false, false, false);
-    auto m1  = runLogits(false, true,  true);
-    auto m2  = runLogits(true,  true,  true);
+    auto ref = runLogits(0);
+    auto m1  = runLogits(1);
+    auto m2  = runLogits(2);
+    auto m25 = runLogits(3);
 
     // Clear overrides
-    setEnvVar("HETEROACCEL_METAL_CONCURRENT", nullptr);
-    setEnvVar("HETEROACCEL_METAL_PRIVATE",    nullptr);
-    setEnvVar("HETEROACCEL_METAL_M2_IQ4XS",   nullptr);
-    setEnvVar("HETEROACCEL_METAL_M2_MOE",     nullptr);
-    setEnvVar("HETEROACCEL_METAL_M2_Q5K",     nullptr);
-    setEnvVar("HETEROACCEL_METAL_M2_Q6K",     nullptr);
-    setEnvVar("HETEROACCEL_METAL_M2_Q8",      nullptr);
-    setEnvVar("HETEROACCEL_METAL_M2_ROUTER",  nullptr);
-    setEnvVar("HETEROACCEL_METAL_M2_FQKV",    nullptr);
+    setEnvVar("HETEROACCEL_METAL_CONCURRENT",       nullptr);
+    setEnvVar("HETEROACCEL_METAL_PRIVATE",          nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_IQ4XS",         nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_MOE",           nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_Q5K",           nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_Q6K",           nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_Q8",            nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_ROUTER",        nullptr);
+    setEnvVar("HETEROACCEL_METAL_M2_FQKV",          nullptr);
+    setEnvVar("HETEROACCEL_METAL_UNRETAINED",       nullptr);
+    setEnvVar("HETEROACCEL_METAL_SPLIT_CB",         nullptr);
+    setEnvVar("HETEROACCEL_METAL_SPLIT_LAYER",      nullptr);
+    setEnvVar("HETEROACCEL_METAL_FUSE_MOE_RMS",     nullptr);
+    setEnvVar("HETEROACCEL_METAL_PAR_ARGMAX",       nullptr);
+    setEnvVar("HETEROACCEL_METAL_M25_ROUTER",       nullptr);
+    setEnvVar("HETEROACCEL_METAL_M25_Q8",           nullptr);
+    setEnvVar("HETEROACCEL_METAL_M25_Q5K",          nullptr);
+    setEnvVar("HETEROACCEL_METAL_M25_Q6K",          nullptr);
+    setEnvVar("HETEROACCEL_METAL_M25_IQ4XS",        nullptr);
+    setEnvVar("HETEROACCEL_METAL_M25_MOE_SG2",      nullptr);
+    setEnvVar("HETEROACCEL_METAL_M25_MOE_DOWN_NB3", nullptr);
+    setEnvVar("HETEROACCEL_METAL_M25_MOE_DOWN_RED", nullptr);
 
     auto maxDiff = [](const std::vector<float>& a, const std::vector<float>& b) {
         if (a.size() != b.size() || a.empty()) return 1e9f;
@@ -271,12 +303,15 @@ void testM2MetalParity() {
         for (size_t i = 0; i < a.size(); ++i) md = std::max(md, std::fabs(a[i] - b[i]));
         return md;
     };
-    float d_m1 = maxDiff(ref, m1);
-    float d_m2 = maxDiff(ref, m2);
-    std::cout << "  M1 vs Serial max|d| = " << d_m1 << "\n";
-    std::cout << "  M2 vs Serial max|d| = " << d_m2 << "\n";
-    CHECK(d_m1 < 1e-3f, "M1 concurrent+private max logit diff < 1e-3");
-    CHECK(d_m2 < 1e-3f, "M2 all multi-block+fused QKV kernels max logit diff < 1e-3");
+    float d_m1  = maxDiff(ref, m1);
+    float d_m2  = maxDiff(ref, m2);
+    float d_m25 = maxDiff(ref, m25);
+    std::cout << "  M1   vs Serial max|d| = " << d_m1 << "\n";
+    std::cout << "  M2   vs Serial max|d| = " << d_m2 << "\n";
+    std::cout << "  M2.5 vs Serial max|d| = " << d_m25 << "\n";
+    CHECK(d_m1  < 1e-3f, "M1 concurrent+private max logit diff < 1e-3");
+    CHECK(d_m2  < 1e-3f, "M2 all multi-block+fused QKV kernels max logit diff < 1e-3");
+    CHECK(d_m25 < 1e-3f, "M2.5 split-K + NSG=2 + 2-CB + par-argmax max logit diff < 1e-3");
 
     std::error_code ec;
     fs::remove(tmp, ec);
