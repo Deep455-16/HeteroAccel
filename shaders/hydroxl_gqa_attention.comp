@@ -1,0 +1,79 @@
+#version 450
+// HydroXL Phase 39 — Device-Resident Online-Softmax GQA Attention
+// Zero global scores buffer. Grid: (n_heads, 1, 1), local_size_x = 128.
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufQ      { float q[]; };
+layout(set = 0, binding = 1) readonly  buffer BufKCache { float k_cache[]; };
+layout(set = 0, binding = 2) readonly  buffer BufVCache { float v_cache[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut    { float out_v[]; };
+
+layout(push_constant) uniform PC {
+    uint  seq_len;
+    uint  start_t;
+    uint  n_heads;
+    uint  n_kv_heads;
+    uint  head_dim;
+    uint  max_seq_len;
+    float scale;
+    float softcap;
+} pc;
+
+shared float q_sh[256];
+shared float red[128];
+shared float score_sh;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.n_heads) return;
+
+    uint hd = pc.head_dim;
+    uint kv_h = h / (pc.n_heads / pc.n_kv_heads);
+    uint q_base = h * hd;
+    uint kv_base = kv_h * pc.max_seq_len * hd;
+
+    for (uint d = tid; d < hd; d += 128u) q_sh[d] = q[q_base + d];
+    barrier();
+
+    float m = -1e30;
+    float l = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    uint d0 = tid;
+    uint d1 = tid + 128u;
+
+    for (uint t = pc.start_t; t < pc.seq_len; ++t) {
+        uint row = kv_base + t * hd;
+        float p_dot = 0.0;
+        for (uint d = tid; d < hd; d += 128u) {
+            p_dot += q_sh[d] * k_cache[row + d];
+        }
+        red[tid] = p_dot;
+        barrier();
+        for (uint stride = 64u; stride > 0u; stride >>= 1) {
+            if (tid < stride) red[tid] += red[tid + stride];
+            barrier();
+        }
+        if (tid == 0u) {
+            float s = red[0] * pc.scale;
+            if (pc.softcap > 0.0) s = tanh(s / pc.softcap) * pc.softcap;
+            score_sh = s;
+        }
+        barrier();
+        float s = score_sh;
+        float nm = max(m, s);
+        float alpha = (l > 0.0) ? exp(m - nm) : 0.0;
+        float p = exp(s - nm);
+        l = l * alpha + p;
+        if (d0 < hd) acc0 = acc0 * alpha + p * v_cache[row + d0];
+        if (d1 < hd) acc1 = acc1 * alpha + p * v_cache[row + d1];
+        m = nm;
+        barrier();
+    }
+
+    float inv = (l > 0.0) ? (1.0 / l) : 0.0;
+    if (d0 < hd) out_v[q_base + d0] = acc0 * inv;
+    if (d1 < hd) out_v[q_base + d1] = acc1 * inv;
+}

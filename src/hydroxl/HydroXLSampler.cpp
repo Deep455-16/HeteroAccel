@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
 #include <numeric>
+#include <unordered_set>
 #include <vector>
 
 namespace agr {
@@ -32,17 +34,34 @@ TokenID HydroXLSampler::sample(const float* logits, uint32_t vocab_size,
                                 const std::vector<TokenID>& past_tokens) {
     if (!logits || vocab_size == 0) return TOKEN_INVALID;
 
-    // ---- Make a mutable copy (reusing scratch buffer) ----
-    scores_.assign(logits, logits + vocab_size);
+    // ---- Make a mutable copy (reusing scratch buffer) & sanitize NaN ----
+    scores_.resize(vocab_size);
+    bool any_valid = false;
+    for (uint32_t i = 0; i < vocab_size; ++i) {
+        const float v = logits[i];
+        if (std::isnan(v)) {
+            scores_[i] = -std::numeric_limits<float>::infinity();
+        } else {
+            scores_[i] = v;
+            if (!std::isinf(v) || v > 0.0f) any_valid = true;
+        }
+    }
+    if (!any_valid) {
+        return 0;
+    }
     std::vector<float>& scores = scores_;
 
-    // ---- Repetition penalty ----
+    // ---- Repetition penalty (deduplicated: each unique token penalized at most once) ----
     if (params_.repeat_penalty != 1.0f && !past_tokens.empty()) {
+        std::unordered_set<TokenID> seen;
+        seen.reserve(past_tokens.size());
         for (TokenID t : past_tokens) {
-            if (t >= 0 && static_cast<uint32_t>(t) < vocab_size) {
+            if (t >= 0 && static_cast<uint32_t>(t) < vocab_size && seen.insert(t).second) {
                 float& s = scores[static_cast<uint32_t>(t)];
-                if (s > 0.0f) s /= params_.repeat_penalty;
-                else          s *= params_.repeat_penalty;
+                if (std::isfinite(s)) {
+                    if (s > 0.0f) s /= params_.repeat_penalty;
+                    else          s *= params_.repeat_penalty;
+                }
             }
         }
     }
@@ -61,7 +80,15 @@ TokenID HydroXLSampler::sample(const float* logits, uint32_t vocab_size,
     // ---- Softmax ----
     float max_s = *std::max_element(scores.begin(), scores.end());
     float sum = 0.0f;
-    for (auto& s : scores) { s = std::exp(s - max_s); sum += s; }
+    for (auto& s : scores) {
+        s = std::isfinite(s) ? std::exp(s - max_s) : 0.0f;
+        sum += s;
+    }
+    if (sum <= 0.0f || !std::isfinite(sum)) {
+        return static_cast<TokenID>(
+            std::distance(scores.begin(),
+                          std::max_element(scores.begin(), scores.end())));
+    }
     for (auto& s : scores) s /= sum;
 
     // ---- Top-K filtering ----

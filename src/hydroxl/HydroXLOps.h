@@ -41,6 +41,45 @@ bool matvec_quant(GGMLType type, const uint8_t* raw_rows,
                   uint32_t m_rows, uint32_t k_cols,
                   uint64_t row_bytes = 0) noexcept;
 
+/// Phase 39: Batched F32 matrix multiply:
+/// out[b, m] = sum_k A[m, k] * X[b, k], where A is [m_rows x k_cols],
+/// X is [batch x k_cols], out is [batch x m_rows].
+bool matmul(const float* A, const float* X, float* out,
+            uint32_t batch, uint32_t m_rows, uint32_t k_cols) noexcept;
+
+/// Phase 39: Batched quantized matrix multiply:
+/// out[b, m] = dot(dequant(A_row[m]), X[b]), pre-quantizing X to Q8_K/Q8_0 once
+/// and reusing each weight row across up to 4 tokens per pass.
+bool matmul_quant(GGMLType type, const uint8_t* raw_rows,
+                  const float* X, float* out,
+                  uint32_t batch, uint32_t m_rows, uint32_t k_cols,
+                  uint64_t row_bytes = 0) noexcept;
+
+/// Phase 39: Dispatch `total` independent work items across HydroXL's tuned worker pool.
+/// Returns true if dispatched across worker threads (or executed inline when pool is busy).
+void hydroxl_parallel_for(uint32_t total, uint32_t chunk,
+                          void (*fn)(uint32_t begin, uint32_t end, void* ctx),
+                          void* ctx) noexcept;
+
+/// Phase 39: Active thread count (including calling thread) used by HydroXL's CPU pool.
+uint32_t hydroxl_cpu_thread_count() noexcept;
+
+/// Phase 39: Batched causal GQA attention for `batch` consecutive positions starting at `pos_start`.
+/// Q is [batch, n_heads * head_dim], out is [batch, n_heads * head_dim].
+bool causal_attention_batch(const float* q_batch,
+                            const float* k_cache,
+                            const float* v_cache,
+                            float* out_batch,
+                            uint32_t pos_start,
+                            uint32_t batch,
+                            uint32_t n_heads,
+                            uint32_t n_kv_heads,
+                            uint32_t head_dim,
+                            uint32_t max_seq_len,
+                            float scale,
+                            float attn_logit_softcap = 0.0f,
+                            uint32_t sliding_window = 0) noexcept;
+
 /// Per-head RMSNorm (Qwen3 / Qwen3-MoE): applies RMSNorm of size head_dim
 /// to each of n_heads contiguous slices in x using shared weight[0..head_dim).
 bool per_head_rms_norm(float* x, const float* weight,

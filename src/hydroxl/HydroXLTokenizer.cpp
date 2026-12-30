@@ -2,6 +2,7 @@
 // Phase 19 / Phase 27: Universal BPE tokenizer (GPT-2 byte-level + SentencePiece llama).
 
 #include "hydroxl/HydroXLTokenizer.h"
+#include "hydroxl/HydroXLUnicodeTables.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -55,16 +56,10 @@ void encodeUtf8(uint32_t cp, std::string& out) {
     }
 }
 
-bool cpIsSpace(uint32_t cp) {
-    return cp == ' ' || cp == '\t' || cp == '\n' ||
-           cp == '\v' || cp == '\f' || cp == '\r';
-}
+bool cpIsSpace(uint32_t cp)   { return unicode_tables::isWhitespace(cp); }
 bool cpIsNewline(uint32_t cp) { return cp == '\r' || cp == '\n'; }
-bool cpIsDigit(uint32_t cp)   { return cp >= '0' && cp <= '9'; }
-bool cpIsLetter(uint32_t cp) {
-    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) return true;
-    return cp >= 0x80;
-}
+bool cpIsDigit(uint32_t cp)   { return unicode_tables::isNumber(cp); }
+bool cpIsLetter(uint32_t cp)  { return unicode_tables::isLetter(cp); }
 bool cpIsOther(uint32_t cp) {
     return !cpIsSpace(cp) && !cpIsDigit(cp) && !cpIsLetter(cp);
 }
@@ -207,9 +202,40 @@ bool HydroXLTokenizer::loadFromGGUF(GGUFLoader& gguf) {
         }
     }
 
+    std::string arch = gguf.kvString("general.architecture", "");
+    pre_tokenizer_name_ = gguf.kvString("tokenizer.ggml.pre", "");
+    chat_template_      = gguf.kvString("tokenizer.chat_template", "");
+    ignore_merges_      = false;
+    if (pre_tokenizer_name_ == "qwen2" || pre_tokenizer_name_ == "qwen35" ||
+        pre_tokenizer_name_ == "deepseek-r1-qwen" || pre_tokenizer_name_ == "stablelm2" ||
+        pre_tokenizer_name_ == "megrez" || pre_tokenizer_name_ == "kormo" ||
+        pre_tokenizer_name_ == "f2llmv2" || pre_tokenizer_name_ == "hunyuan" ||
+        pre_tokenizer_name_ == "solar-open") {
+        pre_tok_type_ = PreTokenizerType::QWEN2;
+    } else if (pre_tokenizer_name_ == "gpt-2" || pre_tokenizer_name_ == "gpt2" ||
+               pre_tokenizer_name_ == "mpt" || pre_tokenizer_name_ == "olmo" ||
+               pre_tokenizer_name_ == "jais" || pre_tokenizer_name_ == "roberta-bpe" ||
+               pre_tokenizer_name_ == "exaone4" || pre_tokenizer_name_ == "trillion") {
+        pre_tok_type_ = PreTokenizerType::GPT2;
+    } else if (pre_tokenizer_name_.empty() &&
+               (arch == "qwen2" || arch == "qwen2_vl" || arch == "qwen3" || arch == "qwen3moe")) {
+        pre_tok_type_ = PreTokenizerType::QWEN2;
+    } else {
+        pre_tok_type_ = PreTokenizerType::LLAMA3_DEFAULT;
+        if (pre_tokenizer_name_ == "llama3" || pre_tokenizer_name_ == "llama-v3" ||
+            pre_tokenizer_name_ == "llama-bpe" || pre_tokenizer_name_ == "falcon3" ||
+            pre_tokenizer_name_ == "falcon-h1" || pre_tokenizer_name_ == "pixtral" ||
+            pre_tokenizer_name_ == "midm-2.0" || pre_tokenizer_name_ == "lfm2" ||
+            pre_tokenizer_name_ == "jina-v5-nano" || pre_tokenizer_name_ == "minicpm5") {
+            ignore_merges_ = true;
+        }
+    }
+
     bos_id_ = static_cast<TokenID>(gguf.kvUInt32("tokenizer.ggml.bos_token_id",
                                                  static_cast<uint32_t>(TOKEN_INVALID)));
     eos_id_ = static_cast<TokenID>(gguf.kvUInt32("tokenizer.ggml.eos_token_id",
+                                                 static_cast<uint32_t>(TOKEN_INVALID)));
+    eot_id_ = static_cast<TokenID>(gguf.kvUInt32("tokenizer.ggml.eot_token_id",
                                                  static_cast<uint32_t>(TOKEN_INVALID)));
     unk_id_ = static_cast<TokenID>(gguf.kvUInt32("tokenizer.ggml.unknown_token_id",
                                                  static_cast<uint32_t>(TOKEN_INVALID)));
@@ -227,7 +253,10 @@ void HydroXLTokenizer::buildSpecialTables() {
     eog_ids_.clear();
     static const char* const kEogTexts[] = {
         "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>", "</s>",
-        "<|end|>", "<|eom_id|>"
+        "<|end|>", "<|eom_id|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"
+    };
+    static const char* const kEogOverrideTexts[] = {
+        "</s>", "<|endoftext|>", "<|im_end|>", "<|eot_id|>", "<end_of_turn>"
     };
     for (size_t i = 0; i < vocab_.size(); ++i) {
         const std::string& t = vocab_[i];
@@ -236,13 +265,29 @@ void HydroXLTokenizer::buildSpecialTables() {
         if ((type == 3 || type == 4) && is_marker) {
             special_pieces_.emplace_back(t, static_cast<TokenID>(i));
         }
-        for (const char* e : kEogTexts) {
-            if (t == e && (type == 3 || type == 4)) {
-                eog_ids_.insert(static_cast<TokenID>(i));
+        bool added_eog = false;
+        if (type == 3 || type == 4) {
+            for (const char* e : kEogTexts) {
+                if (t == e) {
+                    eog_ids_.insert(static_cast<TokenID>(i));
+                    added_eog = true;
+                    break;
+                }
+            }
+        }
+        // Match llama.cpp override for control-looking EOG tokens mis-tagged as normal
+        // (e.g. Qwen3 128247 '</s>' has token_type=1 in GGUF).
+        if (!added_eog && is_marker) {
+            for (const char* e : kEogOverrideTexts) {
+                if (t == e) {
+                    eog_ids_.insert(static_cast<TokenID>(i));
+                    break;
+                }
             }
         }
     }
     if (eos_id_ != TOKEN_INVALID) eog_ids_.insert(eos_id_);
+    if (eot_id_ != TOKEN_INVALID) eog_ids_.insert(eot_id_);
     std::stable_sort(special_pieces_.begin(), special_pieces_.end(),
                      [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 }
@@ -252,12 +297,100 @@ bool HydroXLTokenizer::isEndOfGeneration(TokenID id) const {
 }
 
 // ---------------------------------------------------------------------------
-// Pre-tokenization (GPT-2 / Qwen2 split rules)
+// Pre-tokenization (GPT-2 / Qwen2 / Llama-3 split rules)
 // ---------------------------------------------------------------------------
 std::vector<std::string> HydroXLTokenizer::preTokenize(const std::string& text) const {
     std::vector<std::string> pieces;
     size_t i = 0;
     const size_t n = text.size();
+
+    if (pre_tok_type_ == PreTokenizerType::GPT2) {
+        // GPT-2 regex: 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+        while (i < n) {
+            size_t l0 = 1, l1 = 1, l2 = 1;
+            uint32_t c0 = decodeUtf8(text, i, l0);
+            uint32_t c1 = (i + l0 < n) ? decodeUtf8(text, i + l0, l1) : 0;
+            uint32_t c2 = (i + l0 + (c1 ? l1 : 0) < n)
+                              ? decodeUtf8(text, i + l0 + (c1 ? l1 : 0), l2) : 0;
+
+            if (c0 == '\'' && c1 > 0 && c1 < 0x80) {
+                const uint32_t a = c1;
+                size_t take = 0;
+                if (a == 's' || a == 't' || a == 'm' || a == 'd') take = l0 + l1;
+                else if (c2 > 0 && c2 < 0x80) {
+                    if ((a == 'r' && c2 == 'e') || (a == 'v' && c2 == 'e') ||
+                        (a == 'l' && c2 == 'l')) take = l0 + l1 + l2;
+                }
+                if (take > 0) {
+                    pieces.push_back(text.substr(i, take));
+                    i += take;
+                    continue;
+                }
+            }
+
+            const bool lead_sp = (c0 == ' ' && c1 != 0);
+            const uint32_t f2 = lead_sp ? c1 : c0;
+            const size_t start2 = lead_sp ? (i + l0) : i;
+            if (cpIsLetter(f2)) {
+                size_t j = start2;
+                while (j < n) {
+                    size_t cl; uint32_t c = decodeUtf8(text, j, cl);
+                    if (!cpIsLetter(c)) break;
+                    j += cl;
+                }
+                pieces.push_back(text.substr(i, j - i));
+                i = j;
+                continue;
+            }
+            if (cpIsDigit(f2)) {
+                size_t j = start2;
+                while (j < n) {
+                    size_t cl; uint32_t c = decodeUtf8(text, j, cl);
+                    if (!cpIsDigit(c)) break;
+                    j += cl;
+                }
+                pieces.push_back(text.substr(i, j - i));
+                i = j;
+                continue;
+            }
+            if (cpIsOther(f2)) {
+                size_t j = start2;
+                while (j < n) {
+                    size_t cl; uint32_t c = decodeUtf8(text, j, cl);
+                    if (!cpIsOther(c)) break;
+                    j += cl;
+                }
+                pieces.push_back(text.substr(i, j - i));
+                i = j;
+                continue;
+            }
+            if (cpIsSpace(c0)) {
+                size_t j = i;
+                size_t ws_cnt = 0;
+                size_t prev_end = i;
+                while (j < n) {
+                    size_t cl; uint32_t c = decodeUtf8(text, j, cl);
+                    if (!cpIsSpace(c)) break;
+                    prev_end = j;
+                    j += cl;
+                    ++ws_cnt;
+                }
+                if (ws_cnt > 1 && j < n) {
+                    pieces.push_back(text.substr(i, prev_end - i));
+                    i = prev_end;
+                } else {
+                    pieces.push_back(text.substr(i, j - i));
+                    i = j;
+                }
+                continue;
+            }
+            pieces.push_back(text.substr(i, l0));
+            i += l0;
+        }
+        return pieces;
+    }
+
+    const int max_digit_group = (pre_tok_type_ == PreTokenizerType::QWEN2) ? 1 : 3;
 
     while (i < n) {
         size_t l0 = 1, l1 = 1, l2 = 1;
@@ -266,12 +399,12 @@ std::vector<std::string> HydroXLTokenizer::preTokenize(const std::string& text) 
         uint32_t c2 = (i + l0 + (c1 ? l1 : 0) < n)
                           ? decodeUtf8(text, i + l0 + (c1 ? l1 : 0), l2) : 0;
 
-        // Rule 1: case-insensitive contractions 's 't 're 've 'm 'll 'd
-        if (c0 == '\'' && c1 != 0) {
+        // Rule 1: case-insensitive ASCII contractions 's 't 're 've 'm 'll 'd
+        if (c0 == '\'' && c1 > 0 && c1 < 0x80) {
             char a = asciiLower(static_cast<char>(c1));
             size_t take = 0;
             if (a == 's' || a == 't' || a == 'm' || a == 'd') take = l0 + l1;
-            else if (c2 != 0) {
+            else if (c2 > 0 && c2 < 0x80) {
                 char b2 = asciiLower(static_cast<char>(c2));
                 if ((a == 'r' && b2 == 'e') || (a == 'v' && b2 == 'e') ||
                     (a == 'l' && b2 == 'l')) take = l0 + l1 + l2;
@@ -307,11 +440,11 @@ std::vector<std::string> HydroXLTokenizer::preTokenize(const std::string& text) 
             continue;
         }
 
-        // Rule 3: digits in groups of up to three
+        // Rule 3: \p{N} (qwen2) or \p{N}{1,3} (llama3/default)
         if (cpIsDigit(c0)) {
             size_t j = i + l0;
             int cnt = 1;
-            while (j < n && cnt < 3) {
+            while (j < n && cnt < max_digit_group) {
                 size_t cl; uint32_t c = decodeUtf8(text, j, cl);
                 if (!cpIsDigit(c)) break;
                 j += cl;
@@ -391,6 +524,18 @@ std::vector<std::string> HydroXLTokenizer::preTokenize(const std::string& text) 
 // GPT-2 BPE on a single pre-token piece
 // ---------------------------------------------------------------------------
 std::vector<TokenID> HydroXLTokenizer::bpe(const std::string& piece) const {
+    if (ignore_merges_) {
+        std::string mapped;
+        mapped.reserve(piece.size() * 2);
+        for (unsigned char b : piece) {
+            mapped.append(byte_to_unicode_[b]);
+        }
+        const TokenID direct = tokenToId(mapped);
+        if (direct != TOKEN_INVALID) {
+            return {direct};
+        }
+    }
+
     std::vector<std::string> symbols;
     symbols.reserve(piece.size());
     for (unsigned char b : piece) {

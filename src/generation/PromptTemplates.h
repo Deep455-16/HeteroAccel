@@ -100,5 +100,32 @@ std::string sanitizeControlTokens(const std::string& text, int* removed = nullpt
 /// Conservative token estimate (UTF-8 bytes / 3, rounded up).
 int estimateTokens(const std::string& text) noexcept;
 
+/// Phase 39.1: Result of formatting a raw user prompt using model GGUF metadata.
+struct FormattedChatPrompt {
+    std::string text;
+    std::string format_name;          ///< "raw", "passthrough", "chatml", "llama3", "gemma", "phi3", "mistral"
+    bool        parse_special = false;
+    bool        applied_template = false;
+    std::vector<std::string> stop_sequences;
+};
+
+/// Formats a single user prompt strictly according to the pretrained model's
+/// embedded GGUF `tokenizer.chat_template` (with architecture fallback only when
+/// `force_chat == true`). Never fabricates answers or assistant personas.
+///
+/// - If `force_raw` is true, returns `raw_prompt` verbatim (parse_special=false).
+/// - If `raw_prompt` already contains chat-control markers (<|im_start|>,
+///   <|start_header_id|>, <start_of_turn>, <|user|>, [INST]), returns it
+///   unwrapped with parse_special=true to prevent double-wrapping.
+/// - If `force_chat` is false and `gguf_chat_template` is empty, returns
+///   `raw_prompt` verbatim (base/completion model safe default).
+FormattedChatPrompt formatModelChatPrompt(const std::string& raw_prompt,
+                                          const std::string& system_prompt,
+                                          const std::string& arch,
+                                          const std::string& gguf_chat_template,
+                                          bool force_chat,
+                                          bool force_raw,
+                                          bool no_think);
+
 } // namespace generation
 } // namespace agr

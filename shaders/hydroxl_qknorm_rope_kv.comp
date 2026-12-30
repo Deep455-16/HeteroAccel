@@ -1,0 +1,95 @@
+#version 450
+// HydroXL Phase 39 — Fused Per-Head QK-Norm + RoPE + KV Cache Write
+// Grid: (n_heads + n_kv_heads, 1, 1), local_size_x = 128.
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) buffer BufQ      { float q[]; };
+layout(set = 0, binding = 1) buffer BufK      { float k[]; };
+layout(set = 0, binding = 2) readonly buffer BufV      { float v[]; };
+layout(set = 0, binding = 3) readonly buffer BufQNorm  { float q_norm[]; };
+layout(set = 0, binding = 4) readonly buffer BufKNorm  { float k_norm[]; };
+layout(set = 0, binding = 5) writeonly buffer BufKCache { float k_cache[]; };
+layout(set = 0, binding = 6) writeonly buffer BufVCache { float v_cache[]; };
+
+layout(push_constant) uniform PC {
+    uint  n_heads;
+    uint  n_kv_heads;
+    uint  head_dim;
+    uint  rope_dim;
+    uint  max_seq_len;
+    uint  pos;
+    uint  neox;
+    uint  has_q_norm;
+    uint  has_k_norm;
+    float eps;
+    float rope_base;
+    float rope_scale;
+} pc;
+
+shared float sh[256];
+shared float red[128];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint hd = pc.head_dim;
+    uint rdim = (pc.rope_dim > 0u) ? pc.rope_dim : hd;
+    uint half_r = rdim >> 1;
+
+    bool is_q = (h < pc.n_heads);
+    uint local_h = is_q ? h : (h - pc.n_heads);
+    if (!is_q && local_h >= pc.n_kv_heads) return;
+
+    uint base = local_h * hd;
+    float ss = 0.0;
+    for (uint d = tid; d < hd; d += 128u) {
+        float val = is_q ? q[base + d] : k[base + d];
+        sh[d] = val;
+        ss += val * val;
+    }
+    red[tid] = ss;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    if ((is_q && pc.has_q_norm != 0u) || (!is_q && pc.has_k_norm != 0u)) {
+        float inv = inversesqrt(red[0] / float(hd) + pc.eps);
+        for (uint d = tid; d < hd; d += 128u) {
+            float w = is_q ? q_norm[d] : k_norm[d];
+            sh[d] *= inv * w;
+        }
+    }
+    barrier();
+
+    for (uint i = tid; i < half_r; i += 128u) {
+        float theta = pc.rope_scale / pow(pc.rope_base, float(2u * i) / float(rdim));
+        float angle = float(pc.pos) * theta;
+        float ca = cos(angle);
+        float sa = sin(angle);
+        if (pc.neox != 0u) {
+            float v0 = sh[i];
+            float v1 = sh[i + half_r];
+            sh[i]          = v0 * ca - v1 * sa;
+            sh[i + half_r] = v0 * sa + v1 * ca;
+        } else {
+            float v0 = sh[2u * i];
+            float v1 = sh[2u * i + 1u];
+            sh[2u * i]      = v0 * ca - v1 * sa;
+            sh[2u * i + 1u] = v0 * sa + v1 * ca;
+        }
+    }
+    barrier();
+
+    if (is_q) {
+        for (uint d = tid; d < hd; d += 128u) q[base + d] = sh[d];
+    } else {
+        uint dst = (local_h * pc.max_seq_len + pc.pos) * hd;
+        for (uint d = tid; d < hd; d += 128u) {
+            k[base + d] = sh[d];
+            k_cache[dst + d] = sh[d];
+            v_cache[dst + d] = v[base + d];
+        }
+    }
+}

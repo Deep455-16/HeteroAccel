@@ -2,6 +2,7 @@
 
 #if AGR_HAVE_VULKAN
 
+#include "core/HardwareInfo.h"
 #include "gpu/ShaderLocator.h"
 
 #include <chrono>
@@ -86,6 +87,8 @@ bool VulkanBackend::selectPhysicalDevice() {
     VkPhysicalDevice bestDevice = VK_NULL_HANDLE;
     uint32_t bestQueueFamily = 0;
     std::string bestName;
+    std::string bestType;
+    VkPhysicalDeviceType bestVkType = VK_PHYSICAL_DEVICE_TYPE_OTHER;
 
     for (VkPhysicalDevice dev : devices) {
         uint32_t familyCount = 0;
@@ -114,6 +117,14 @@ bool VulkanBackend::selectPhysicalDevice() {
             bestDevice = dev;
             bestQueueFamily = static_cast<uint32_t>(chosenFamily);
             bestName = props.deviceName;
+            bestVkType = props.deviceType;
+            switch (props.deviceType) {
+                case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   bestType = "Discrete GPU"; break;
+                case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: bestType = "Integrated GPU"; break;
+                case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    bestType = "Virtual GPU"; break;
+                case VK_PHYSICAL_DEVICE_TYPE_CPU:            bestType = "CPU"; break;
+                default:                                     bestType = "Other"; break;
+            }
         }
     }
 
@@ -125,6 +136,9 @@ bool VulkanBackend::selectPhysicalDevice() {
     physicalDevice_ = bestDevice;
     computeQueueFamilyIndex_ = bestQueueFamily;
     deviceName_ = bestName;
+    deviceType_ = bestType;
+    isSoftwareDevice_ = (bestVkType == VK_PHYSICAL_DEVICE_TYPE_CPU) ||
+                        isSoftwareVulkanDevice(deviceType_, deviceName_);
     return true;
 }
 

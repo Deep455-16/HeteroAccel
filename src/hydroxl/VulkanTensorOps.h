@@ -27,6 +27,16 @@ struct VkTensorBuffer {
     bool valid = false;
 };
 
+struct VkQuantBuffer {
+    GPUBackend::Buffer buf;
+    size_t   n_bytes   = 0;
+    uint32_t qtype     = 0;
+    uint32_t row_bytes = 0;
+    uint32_t rows      = 0;
+    uint32_t cols      = 0;
+    bool     valid     = false;
+};
+
 // Provides Vulkan compute pipelines for HydroXL tensor operations.
 // All operations validate inputs and return false on error.
 class VulkanTensorOps {
@@ -39,14 +49,57 @@ public:
     bool initialize(std::string& error_out);
 
     bool isReady() const { return ready_; }
+    bool isSoftwareDevice() const { return is_software_device_; }
     std::string lastError() const { return last_error_; }
     const std::string& deviceName() const { return device_name_; }
+
+    // Phase 39: Command-buffer batching (1 vkQueueSubmit + vkWaitForFences per batch)
+    bool beginBatch();
+    bool endBatchAndSubmit();
+    bool hasQuantShaders() const { return p_qmatvec_.valid; }
 
     // Upload a float32 tensor to a named device buffer (reuse if same size).
     bool uploadTensor(const std::string& name, const float* data, uint32_t n_elements);
 
     // Download a named device buffer back to host float32.
     bool downloadTensor(const std::string& name, float* dst, uint32_t n_elements);
+
+    // Upload a raw quantized tensor (padded to 4-byte multiple for uint[] SSBO access).
+    bool uploadQuantTensor(const std::string& name, const void* raw_data, size_t n_bytes,
+                           uint32_t qtype, uint32_t row_bytes, uint32_t rows, uint32_t cols);
+    bool hasQuantTensor(const std::string& name) const;
+    static bool supportsQuantType(uint32_t qtype) noexcept {
+        return qtype == 0u || qtype == 1u || qtype == 2u || qtype == 7u ||
+               qtype == 8u || qtype == 20u || qtype == 23u;
+    }
+
+    // Device-resident quantized / fused / MoE / argmax compute dispatches (Phase 39)
+    bool qmatvecDevice(const std::string& W_name, const GPUBackend::Buffer& x_buf,
+                       GPUBackend::Buffer& out_buf, uint32_t m_rows, uint32_t k_cols);
+    bool qmatvecHost(const std::string& W_name, const float* x_host, float* out_host,
+                     uint32_t m_rows, uint32_t k_cols);
+    bool qmatmulDevice(const std::string& W_name, const GPUBackend::Buffer& X_buf,
+                       GPUBackend::Buffer& out_buf, uint32_t m_rows, uint32_t k_cols, uint32_t batch_n);
+    bool rmsnormDevice(const GPUBackend::Buffer& x_buf, const std::string& weight_name,
+                       GPUBackend::Buffer& out_buf, uint32_t n, float eps);
+    bool elemwiseDevice(const GPUBackend::Buffer& a_buf, const GPUBackend::Buffer& b_buf,
+                        GPUBackend::Buffer& out_buf, uint32_t n, uint32_t op_type);
+    bool qkNormRopeKvDevice(GPUBackend::Buffer& q_buf, GPUBackend::Buffer& k_buf,
+                            const GPUBackend::Buffer& v_buf,
+                            const GPUBackend::Buffer& q_norm_buf, const GPUBackend::Buffer& k_norm_buf,
+                            GPUBackend::Buffer& k_cache_buf, GPUBackend::Buffer& v_cache_buf,
+                            uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t rope_dim,
+                            uint32_t max_seq_len, uint32_t pos, uint32_t neox,
+                            uint32_t has_q_norm, uint32_t has_k_norm,
+                            float eps, float rope_base, float rope_scale);
+    bool gqaAttentionDevice(const GPUBackend::Buffer& q_buf, const GPUBackend::Buffer& k_cache_buf,
+                            const GPUBackend::Buffer& v_cache_buf, GPUBackend::Buffer& out_buf,
+                            uint32_t seq_len, uint32_t start_t, uint32_t n_heads, uint32_t n_kv_heads,
+                            uint32_t head_dim, uint32_t max_seq_len, float scale, float softcap);
+    bool moeTopKDevice(const GPUBackend::Buffer& logits_buf, GPUBackend::Buffer& top_experts_buf,
+                       GPUBackend::Buffer& top_weights_buf, uint32_t batch_n,
+                       uint32_t n_experts, uint32_t k_used, uint32_t norm_weights, float weight_scale);
+    bool argmaxDevice(const GPUBackend::Buffer& logits_buf, GPUBackend::Buffer& best_token_buf, uint32_t n);
 
     // Allocate a transient device buffer (not named, caller manages lifetime).
     // Returns buffer id (handle), 0 on failure.
@@ -96,10 +149,13 @@ private:
 
     VulkanBackend vk_;
     bool ready_ = false;
+    bool is_software_device_ = false;
+    bool in_batch_ = false;
     std::string last_error_;
     std::string device_name_;
 
     std::unordered_map<std::string, VkTensorBuffer> tensors_;
+    std::unordered_map<std::string, VkQuantBuffer>  quant_tensors_;
 
     // Per-operation pipelines
     struct Pipeline {
@@ -112,12 +168,22 @@ private:
     Pipeline p_rmsnorm_;
     Pipeline p_elemwise_;
     Pipeline p_softmax_;
+    // Phase 39 optional compute pipelines (loaded if .spv exists)
+    Pipeline p_qmatvec_;
+    Pipeline p_qmatmul_;
+    Pipeline p_qknorm_rope_kv_;
+    Pipeline p_gqa_attn_;
+    Pipeline p_moe_topk_;
+    Pipeline p_argmax_;
 
-    // Shared descriptor pool (sized for all operations)
-    VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
-    VkCommandPool   cmd_pool_  = VK_NULL_HANDLE;
-    VkDevice        device_    = VK_NULL_HANDLE;
-    VkQueue         queue_     = VK_NULL_HANDLE;
+    // Shared descriptor pool, pipeline cache, and persistent command/fence objects
+    VkDescriptorPool desc_pool_      = VK_NULL_HANDLE;
+    VkCommandPool    cmd_pool_       = VK_NULL_HANDLE;
+    VkCommandBuffer  cmd_buf_        = VK_NULL_HANDLE;
+    VkFence          submit_fence_   = VK_NULL_HANDLE;
+    VkPipelineCache  pipeline_cache_ = VK_NULL_HANDLE;
+    VkDevice         device_         = VK_NULL_HANDLE;
+    VkQueue          queue_          = VK_NULL_HANDLE;
 
     // Transient buffers for host-roundtrip operations
     GPUBackend::Buffer tmp_x_;
@@ -135,10 +201,36 @@ class VulkanTensorOps {
 public:
     bool initialize(std::string& e) { e = "Built without Vulkan"; return false; }
     bool isReady() const { return false; }
+    bool isSoftwareDevice() const { return false; }
+    bool beginBatch() { return false; }
+    bool endBatchAndSubmit() { return false; }
+    bool hasQuantShaders() const { return false; }
     std::string lastError() const { return "No Vulkan"; }
     const std::string& deviceName() const { static std::string s; return s; }
     bool uploadTensor(const std::string&, const float*, uint32_t) { return false; }
     bool downloadTensor(const std::string&, float*, uint32_t) { return false; }
+    bool uploadQuantTensor(const std::string&, const void*, size_t, uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
+    bool hasQuantTensor(const std::string&) const { return false; }
+    static bool supportsQuantType(uint32_t qtype) noexcept {
+        return qtype == 0u || qtype == 1u || qtype == 2u || qtype == 7u ||
+               qtype == 8u || qtype == 20u || qtype == 23u;
+    }
+    bool qmatvecDevice(const std::string&, const GPUBackend::Buffer&, GPUBackend::Buffer&, uint32_t, uint32_t) { return false; }
+    bool qmatvecHost(const std::string&, const float*, float*, uint32_t, uint32_t) { return false; }
+    bool qmatmulDevice(const std::string&, const GPUBackend::Buffer&, GPUBackend::Buffer&, uint32_t, uint32_t, uint32_t) { return false; }
+    bool rmsnormDevice(const GPUBackend::Buffer&, const std::string&, GPUBackend::Buffer&, uint32_t, float) { return false; }
+    bool elemwiseDevice(const GPUBackend::Buffer&, const GPUBackend::Buffer&, GPUBackend::Buffer&, uint32_t, uint32_t) { return false; }
+    bool qkNormRopeKvDevice(GPUBackend::Buffer&, GPUBackend::Buffer&, const GPUBackend::Buffer&,
+                            const GPUBackend::Buffer&, const GPUBackend::Buffer&,
+                            GPUBackend::Buffer&, GPUBackend::Buffer&,
+                            uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                            uint32_t, uint32_t, float, float, float) { return false; }
+    bool gqaAttentionDevice(const GPUBackend::Buffer&, const GPUBackend::Buffer&,
+                            const GPUBackend::Buffer&, GPUBackend::Buffer&,
+                            uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float) { return false; }
+    bool moeTopKDevice(const GPUBackend::Buffer&, GPUBackend::Buffer&, GPUBackend::Buffer&,
+                       uint32_t, uint32_t, uint32_t, uint32_t, float) { return false; }
+    bool argmaxDevice(const GPUBackend::Buffer&, GPUBackend::Buffer&, uint32_t) { return false; }
     GPUBackend::Buffer allocTransient(uint32_t) { return GPUBackend::Buffer{}; }
     void freeTransient(GPUBackend::Buffer&) {}
     bool matvec(const std::string&, const GPUBackend::Buffer&, GPUBackend::Buffer&, uint32_t, uint32_t) { return false; }

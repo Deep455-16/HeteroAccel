@@ -447,15 +447,9 @@ HaResult ha_infer(HaSession session, const HaInferParams* params) {
         }
         if (params->token_ids && params->n_token_ids > 0) {
             req.prompt_token_ids.assign(params->token_ids, params->token_ids + params->n_token_ids);
-        } else if (params->prompt && params->prompt[0] != '\0') {
-            if (session->model && session->model->tokenizer && session->model->tokenizer->isLoaded()) {
-                auto ids = session->model->tokenizer->encode(params->prompt, session->model->tokenizer->addsBos());
-                req.prompt_token_ids.reserve(ids.size());
-                for (auto id : ids) {
-                    req.prompt_token_ids.push_back(static_cast<int>(id));
-                }
-            }
         }
+        // Leave req.prompt_token_ids empty when caller passes raw text so the
+        // selected backend tokenizes with its own exact tokenizer settings.
 
         agr::orchestration::InferenceResult inf_res = session->engine->run(req);
 
@@ -564,15 +558,9 @@ HaError ha_infer_stream(HaSession session, const HaInferParams* params,
         }
         if (params->token_ids && params->n_token_ids > 0) {
             req.prompt_token_ids.assign(params->token_ids, params->token_ids + params->n_token_ids);
-        } else if (params->prompt && params->prompt[0] != '\0') {
-            if (session->model && session->model->tokenizer && session->model->tokenizer->isLoaded()) {
-                auto ids = session->model->tokenizer->encode(params->prompt, session->model->tokenizer->addsBos());
-                req.prompt_token_ids.reserve(ids.size());
-                for (auto id : ids) {
-                    req.prompt_token_ids.push_back(static_cast<int>(id));
-                }
-            }
         }
+        // Leave req.prompt_token_ids empty when caller passes raw text so the
+        // selected backend tokenizes with its own exact tokenizer settings.
 
         // Native incremental token streaming
         if (session->engine->supports_streaming()) {

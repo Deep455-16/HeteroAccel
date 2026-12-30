@@ -115,6 +115,46 @@ bool dequant_row(GGMLType type, const void* raw_row,
 float dot_quant_row(GGMLType type, const void* raw_row,
                     const float* x, uint32_t n_cols) noexcept;
 
+// ---------------------------------------------------------------------------
+// Phase 39: Pre-quantized activation formats (Q8_0 / Q8_K) for SIMD integer
+// dot products across ARM64 NEON+DotProd, x86_64 AVX2+FMA, and scalar fallback.
+// ---------------------------------------------------------------------------
+struct alignas(32) BlockQ8_0 {
+    float   d = 0.0f;
+    int8_t  qs[32]{};
+};
+
+struct alignas(32) BlockQ8_K {
+    float   d = 0.0f;
+    int8_t  qs[256]{};
+    int16_t bsums[16]{}; // 16-element sub-sums matching ggml block_q8_K
+};
+
+/// Returns true if `type` has an accelerated Q8 activation dot-product path.
+bool quant_supports_q8_dot(GGMLType type) noexcept;
+
+/// Returns true if `type` uses Q8_K (256-elem super-blocks) rather than Q8_0 (32-elem).
+bool quant_uses_q8_k_dot(GGMLType type) noexcept;
+
+/// Quantize a float32 activation vector into Q8_0 blocks (n_cols % 32 == 0).
+void quantize_row_q8_0(const float* x, BlockQ8_0* y, uint32_t n_cols) noexcept;
+
+/// Quantize a float32 activation vector into Q8_K super-blocks (n_cols % 256 == 0).
+void quantize_row_q8_K(const float* x, BlockQ8_K* y, uint32_t n_cols) noexcept;
+
+/// Dot product between one quantized weight row and one pre-quantized activation row.
+float dot_quant_row_q8(GGMLType type, const void* raw_row,
+                       const void* q8_act, uint32_t n_cols) noexcept;
+
+/// Batched dot product: computes out[t] = dot(dequant(raw_row), q8_acts[t]) for t in [0, n_tok)
+/// with 1 <= n_tok <= 4, reusing the weight row unpack across all n_tok tokens.
+void dot_quant_row_q8_batch4(GGMLType type, const void* raw_row,
+                             const void* const* q8_acts, uint32_t n_tok,
+                             uint32_t n_cols, float* out) noexcept;
+
+/// Returns true if runtime CPU supports AVX2+FMA (x86_64) or NEON+DotProd (arm64).
+bool dequant_cpu_has_fast_int_dot() noexcept;
+
 /// Unified dispatcher for any supported GGMLType.
 /// Validates block-size divisibility and non-null pointers.
 bool dequantize_tensor(GGMLType type, const void* raw_data,

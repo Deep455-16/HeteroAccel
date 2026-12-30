@@ -48,6 +48,12 @@ set(AGR_ALL_SHADERS
     hydroxl_rmsnorm.comp
     hydroxl_elemwise.comp
     hydroxl_softmax.comp
+    hydroxl_qmatvec.comp
+    hydroxl_qmatmul.comp
+    hydroxl_qknorm_rope_kv.comp
+    hydroxl_gqa_attention.comp
+    hydroxl_moe_topk.comp
+    hydroxl_argmax.comp
 )
 
 set(AGR_ALL_SHADER_SPVS "")
@@ -457,8 +463,10 @@ add_library(agr_hydroxl STATIC
     src/hydroxl/HydroXLSampler.cpp
     src/hydroxl/HydroXLTokenizer.cpp
     src/hydroxl/HydroXLModel.cpp
+    src/hydroxl/HydroXLDebugTrace.cpp
     src/hydroxl/HydroXLForwardPass.cpp
     src/hydroxl/HydroXLEngine.cpp
+    src/hydroxl/KernelSelector.cpp
     src/hydroxl/VulkanTensorOps.cpp
 )
 
@@ -478,6 +486,34 @@ target_link_libraries(agr_hydroxl PUBLIC
     agr_core
     agr_generation
 )
+
+if(APPLE AND (CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64"))
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-march=armv8.2-a+dotprod+fp16" AGR_HAVE_ARM_DOTPROD_FP16)
+    if(AGR_HAVE_ARM_DOTPROD_FP16)
+        target_compile_options(agr_hydroxl PRIVATE -march=armv8.2-a+dotprod+fp16)
+    endif()
+endif()
+if(APPLE)
+    find_library(ACCELERATE_FRAMEWORK Accelerate)
+    if(ACCELERATE_FRAMEWORK)
+        target_link_libraries(agr_hydroxl PRIVATE ${ACCELERATE_FRAMEWORK})
+        target_compile_definitions(agr_hydroxl PRIVATE AGR_HAVE_ACCELERATE=1)
+    endif()
+endif()
+option(HETEROACCEL_ENABLE_BLAS "Use system CBLAS (OpenBLAS/MKL) on Linux/Windows when available" ON)
+if(NOT APPLE AND HETEROACCEL_ENABLE_BLAS)
+    find_package(BLAS QUIET)
+    if(BLAS_FOUND)
+        include(CheckIncludeFileCXX)
+        check_include_file_cxx("cblas.h" AGR_HAVE_CBLAS_H)
+        if(AGR_HAVE_CBLAS_H)
+            target_link_libraries(agr_hydroxl PRIVATE ${BLAS_LIBRARIES})
+            target_compile_definitions(agr_hydroxl PRIVATE AGR_HAVE_CBLAS=1)
+            message(STATUS "System CBLAS found for HydroXL CPU GEMM: ${BLAS_LIBRARIES}")
+        endif()
+    endif()
+endif()
 
 add_dependencies(agr_hydroxl agr_shaders)
 
@@ -635,28 +671,16 @@ target_link_libraries(adaptive-gpu PRIVATE
 
 add_dependencies(adaptive-gpu agr_shaders)
 
-# Copy compiled shaders beside the executable when a shader compiler is present.
+# Copy all compiled shaders beside the executable when a shader compiler is present.
 if(AGR_HAVE_SHADER_COMPILER)
     add_custom_command(
         TARGET adaptive-gpu
         POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E make_directory
             "$<TARGET_FILE_DIR:adaptive-gpu>/shaders"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_BINARY_DIR}/shaders/vector_add.comp.spv"
-            "$<TARGET_FILE_DIR:adaptive-gpu>/shaders/vector_add.comp.spv"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_BINARY_DIR}/shaders/hydroxl_matvec.comp.spv"
-            "$<TARGET_FILE_DIR:adaptive-gpu>/shaders/hydroxl_matvec.comp.spv"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_BINARY_DIR}/shaders/hydroxl_rmsnorm.comp.spv"
-            "$<TARGET_FILE_DIR:adaptive-gpu>/shaders/hydroxl_rmsnorm.comp.spv"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_BINARY_DIR}/shaders/hydroxl_elemwise.comp.spv"
-            "$<TARGET_FILE_DIR:adaptive-gpu>/shaders/hydroxl_elemwise.comp.spv"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_BINARY_DIR}/shaders/hydroxl_softmax.comp.spv"
-            "$<TARGET_FILE_DIR:adaptive-gpu>/shaders/hydroxl_softmax.comp.spv"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_BINARY_DIR}/shaders"
+            "$<TARGET_FILE_DIR:adaptive-gpu>/shaders"
         COMMENT "Copying compiled shaders beside adaptive-gpu"
         VERBATIM
     )

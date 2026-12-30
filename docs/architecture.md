@@ -2,150 +2,106 @@
 
 ## Project Purpose
 
-HeteroAccel is a heterogeneous CPU/GPU inference runtime for quantized LLM models. It provides adaptive backend selection, memory management, scheduling, and a native inference engine (HydroXL) that runs Qwen2 transformer models directly from GGUF files without requiring llama.cpp at runtime.
+HeteroAccel is a heterogeneous CPU/GPU inference runtime for quantized LLM models. It provides hardware-aware backend selection, unified/discrete memory management, scheduling, execution telemetry, and a native inference engine (**HydroXL**) capable of running transformer and MoE models directly from GGUF files without requiring `llama.cpp` at runtime, alongside optional `llama.cpp` backends (`metal`, `cuda`).
 
 ## Subsystem Map
 
 ```
-adaptive-gpu-runtime/
+HeteroAccel/
+├── shaders/           Vulkan GLSL #version 450 compute shaders (11 total; 6 added in Phase 39)
+├── tests/             144 CTest suites (incl. test_p35_runtime_audit, test_p38, test_p39_perf_intelligence)
 └── src/
-    ├── core/          Shared types, JSON serialization
-    ├── hardware/      Phase 1: CPU, GPU, CUDA, Vulkan device detection
-    ├── gpu/           Phase 2: VulkanBackend — compute buffers, dispatch, shaders
-    ├── llm/           Phase 3: LlamaCppEngine — wraps llama.cpp for CPU/Vulkan inference
-    ├── mem/           Phase 4: MemoryManager — CPU/GPU pools, LRU eviction, priorities
-    ├── backend/       Phase 4: BackendManager, DeviceSelector — backend enumeration
-    ├── scheduler/     Phase 5/8/9: Adaptive heterogeneous scheduler, cost model,
-    │                             feedback loop, auto-tuner, strategy selection
-    ├── model/         Phase 6/14: LayerManager, residency tracking, GGUFRegionExtractor,
-    │                              streaming model I/O
-    ├── inference/     Phase 7: HeteroRuntime — orchestrates engine + memory + scheduler
-    ├── profiler/      Phase 8: PerformanceHistory, AutoTuner persistence
-    ├── engine/        Phase 11: IExecutionEngine interface, ExecutionEngineRegistry,
-    │                            LlamaCppExecutionEngine adapter
-    ├── analysis/      Phase 12: GGUFInspector (llama.cpp-based), CapabilityAnalyzer
-    ├── planner/       Phase 13: ExecutionPlanner — chooses engine/backend for a request
-    ├── execution/     Phase 15: ExecutionGraph — DAG of TensorComputeNodes
-    ├── primitives/    Phase 16: Tensor, HostBuffer, CpuOps (native linear algebra)
-    ├── hydroxl/       Phase 17-20: HydroXL native inference engine (see below)
-    ├── plugin/        Phase 18-19: Dynamic engine plugin loader
-    ├── orchestration/ Phase 21: Universal hardware-aware engine orchestration (see below)
-    └── cli/           Command-line interface (main.cpp)
+    ├── core/          Shared types, HardwareInfo (ISA flags, perf cores, cache line), JSON serialization
+    ├── hardware/      CPUDetector (macOS/Linux/Windows ISA & topology), GPU, CUDA, Vulkan, Metal detection
+    ├── gpu/           VulkanBackend (incl. software-ICD detection), Metal helpers
+    ├── llm/           LlamaCppEngine — wraps llama.cpp (commit 47c786924) for Metal/CUDA inference
+    ├── mem/           MemoryManager — CPU/GPU pools, LRU eviction, MemoryTelemetry & pressure assessment
+    ├── backend/       BackendManager, DeviceSelector — backend enumeration
+    ├── scheduler/     Adaptive heterogeneous scheduler, cost model, feedback loop, auto-tuner
+    ├── model/         LayerManager, residency tracking, GGUFRegionExtractor, streaming model I/O
+    ├── inference/     HeteroRuntime — orchestrates engine + memory + scheduler
+    ├── profiler/      PerformanceHistory, AutoTuner persistence
+    ├── engine/        IExecutionEngine interface, ExecutionEngineRegistry, adapters
+    ├── analysis/      GGUFInspector, CapabilityAnalyzer, CapabilityRegistry
+    ├── planner/       ExecutionPlanner — chooses engine/backend for a request
+    ├── execution/     ExecutionGraph — DAG of TensorComputeNodes
+    ├── primitives/    Tensor, HostBuffer, CpuOps
+    ├── hydroxl/       HydroXL native inference engine (Phases 17–39, see below)
+    ├── plugin/        Dynamic engine plugin loader
+    ├── orchestration/ Universal hardware-aware engine orchestration (Phase 21–39, see below)
+    └── cli/           Command-line interface (adaptive-gpu)
 ```
 
-## HydroXL Inference Engine (`src/hydroxl/`)
+## HydroXL Native Inference Engine (`src/hydroxl/`)
 
-HydroXL is a self-contained, native Qwen2 transformer inference engine. It reads GGUF files directly using its own parser and performs all computation on the CPU without any llama.cpp dependency at inference time.
+HydroXL parses GGUF v2/v3 files directly and executes full transformer and sparse MoE forward passes natively across CPU, Apple Metal, and Vulkan.
 
-### Files
+### Core Files
 
 | File | Purpose |
 |------|---------|
-| `HydroXLTypes.h` | GGMLType enum (correct GGML type IDs), GGUFTensorDesc, Qwen2HParams, block-size constants |
+| `HydroXLTypes.h` | `GGMLType` enum, `GGUFTensorDesc`, model hparams, block-size constants |
 | `GGUFLoader.h/.cpp` | GGUF v2/v3 binary parser — metadata, tensor descriptors, alignment, data reads |
-| `HydroXLDequant.h/.cpp` | Dequantization: Q4_K, Q3_K, Q5_0, Q5_1, Q6_K, Q8_0, F16 → float32 |
-| `HydroXLOps.h/.cpp` | Transformer operators: RMSNorm, matmul, embed_lookup, RoPE, SiLU, SwiGLU, softmax, GQA attention |
-| `HydroXLKVCache.h/.cpp` | Incremental key-value cache for autoregressive generation |
-| `HydroXLSampler.h/.cpp` | Temperature, top-k, top-p, repetition penalty with LCG RNG |
-| `HydroXLTokenizer.h/.cpp` | GPT-2 byte-level BPE tokenizer (Qwen2 compatible) |
-| `HydroXLModel.h/.cpp` | GGUF weight loader — reads and dequantizes all Qwen2 layer tensors |
-| `HydroXLForwardPass.h/.cpp` | Full Qwen2 forward pass: embed → N layers → norm → lm_head → logits |
-| `HydroXLEngine.h/.cpp` | `IExecutionEngine` adapter; registers as `"hydroxl"` in ExecutionEngineRegistry |
+| `HydroXLDequant.h/.cpp` | 15 quant formats (`F32`, `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`–`Q8_K`, `IQ4_NL`, `IQ4_XS`); Phase 39 `alignas(32)` `BlockQ8_0`/`BlockQ8_K`, vectorized row quantization, NEON+DotProd (`vqtbl1q_s8`+`vdotq_s32`) & runtime-gated AVX2+FMA `dot_quant_row_q8{_batch4}` |
+| `HydroXLOps.h/.cpp` | Phase 39 `ParallelPool` (`performance_cores`, `QOS_CLASS_USER_INTERACTIVE` on macOS, `alignas(128)` atomics, ~250 µs spin-yield), `cblas_sgemm` (Accelerate), `matmul_quant`, NEON `rms_norm`/`residual_add`/`causal_attention`, parallel `causal_attention_batch` |
+| `HydroXLKVCache.h/.cpp` | Incremental KV cache for autoregressive generation |
+| `HydroXLSampler.h/.cpp` | Greedy, temperature, top-k, top-p, repetition penalty |
+| `HydroXLTokenizer.h/.cpp` | Byte-level BPE tokenizer (Qwen2 / Qwen3 compatible) |
+| `HydroXLModel.h/.cpp` | GGUF weight loader with quantized mmap mode (`mmap_.reset()` when `!use_quant_mmap`) |
+| `HydroXLForwardPass.h/.cpp` | Decode + `forwardBatch` prefill, 2-dispatch parallel CPU MoE decode sharing one `Q8_K`/`Q8_0` quantization, expert-grouped CPU MoE prefill |
+| `KernelSelector.h/.cpp` | Phase 39 deterministic kernel selector (backend, ISA, `SystemMemoryPressure`, dims, quant type, batch size, EMA measured bandwidth) with human-readable selection reason |
+| `MetalExecutionTelemetry.h` | Per-op GPU/CPU execution audit (`OpExecutionRecord` incl. `selected_kernel`, `kernel_reason`, GPU HW timestamps, fallback count, unified memory breakdown) |
+| `MetalTensorOps.mm` | Native Metal backend: zero-copy quantized mmap views (`384 MiB` overlap), single-CB decode, batched prefill (`batch_cap = 64` under `NORMAL` pressure), Phase 39 `NR0=2/4` decode matvecs, `threadgroup` LUTs, warp-32 MoE top-k routing, `NR0=2` fused MoE decode & `IQ4_XS` down kernel, 128-thread expert group builder, `tc8` grouped MoE prefill, coalesced online-softmax `half4` GQA, fused `residual_rmsnorm`, `Q8_0` tiled matmul, and `simdgroup_matrix` `64×32` `qmatmul` MMA (`batch >= 16`) |
+| `VulkanTensorOps.h/.cpp` | Vulkan compute ops: `VkPipelineCache`, persistent `VkFence` & primary `VkCommandBuffer` (`beginBatch`/`endBatchAndSubmit`), `isSoftwareDevice()`, optional loading of 6 Phase 39 `.spv` pipelines |
+| `HydroXLEngine.h/.cpp` | `IExecutionEngine` adapter registered as `"hydroxl"` in `ExecutionEngineRegistry` |
 
-### Inference Path
+### Supported Architectures & Quantizations (Phase 39)
 
-```
-HydroXLEngine::execute(ctx)
-  └── HydroXLTokenizer::encode(prompt)
-  └── for each token position:
-        HydroXLForwardPass::forward(tokens, pos, kv_cache)
-          └── embed_lookup → token embedding
-          └── for each layer:
-                RMSNorm(attn_norm)
-                QKV matmul + RoPE
-                GQA attention (KV cache read/write)
-                residual_add
-                RMSNorm(ffn_norm)
-                SwiGLU FFN (gate × up → SiLU → down)
-                residual_add
-          └── final RMSNorm
-          └── lm_head matmul → logits
-  └── HydroXLSampler::sample(logits, temperature, top_k, top_p)
-  └── HydroXLTokenizer::decode(output_ids)
-```
+- **Architectures (`OrchestratorInit.cpp`):** `llama`, `qwen2`, `qwen2_vl`, `qwen3`, `qwen3moe` (validated end-to-end on `Qwen3-30B-A3B` 128-expert top-8), `mistral`, `mistral3`, `phi2`, `phi3`, `gemma`, `gemma2`.
+- **HydroXL CPU / Metal Quant IDs:** `{0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 20, 23}` (`F32`, `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ4_NL`, `IQ4_XS`).
+- **HydroXL Vulkan Default Quant Gate:** `{0, 1, 7, 8}` (`F32`, `F16`, `Q5_1`, `Q8_0`); see `docs/COMPATIBILITY_MATRIX.md`.
+- **Vulkan Shaders (`shaders/*.comp`):** `hydroxl_matvec`, `hydroxl_rmsnorm`, `hydroxl_elemwise`, `hydroxl_softmax`, `vector_add`, plus Phase 39 `hydroxl_qmatvec`, `hydroxl_qmatmul`, `hydroxl_qknorm_rope_kv`, `hydroxl_gqa_attention`, `hydroxl_moe_topk`, `hydroxl_argmax`.
 
-### Supported Models (Phase 19)
+## Orchestration Layer (`src/orchestration/`)
 
-- Architecture: `qwen2` (Qwen2, Qwen2.5)
-- Quantization: Q4_K_M, Q4_K_S, Q3_K_M, Q6_K (mixed), Q8_0, F16, F32
-- Tokenizer: `tokenizer.ggml.model == "gpt2"` (byte-level BPE)
+`OrchestratorInit.cpp` registers default backends based on compile flags and detected hardware:
+- `hydroxl_cpu` — sole CPU backend (`--backend cpu` resolves here; no `llama.cpp` CPU backend is registered).
+- `hydroxl_vulkan` — when Vulkan is available; `HydroXLVulkanEngineAdapter` detects software ICDs (`llvmpipe`/`lavapipe`/`SwiftShader`) and reports `SOFTWARE_ICD` transparently (`gpu_used = !is_sw`, `fallback_occurred = is_sw`).
+- `hydroxl_metal` — native HydroXL Metal backend (compiled with `HETEROACCEL_ENABLE_METAL=ON`).
+- `metal` — `llama.cpp` `GGML_METAL` backend (compiled with `HETEROACCEL_ENABLE_METAL=ON`).
+- `cuda` — `llama.cpp` `GGML_CUDA` backend (compiled with `HETEROACCEL_ENABLE_CUDA=ON`).
 
-## Plugin System (`src/plugin/`)
-
-The dynamic plugin system (`PluginLoader.h/.cpp`) allows native DLL plugins to provide additional inference engines. Plugins implement the C-linkage ABI in `PluginAbis.h`. Discovery, ABI verification, lifecycle management, and concurrent access are handled by the host loader.
-
-Plugins are **not** automatically registered as `IExecutionEngine` instances in the registry. They are invoked through `plugin_execute()`. Factory integration (`pluginCreateEngine → IExecutionEngine`) is defined in the ABI but not yet wired to the execution engine registry.
-
-## Key Interfaces
-
-### `IExecutionEngine` (`src/engine/IExecutionEngine.h`)
-```cpp
-virtual EngineIdentity     identity() const = 0;
-virtual EngineCapabilitySet capabilities() const = 0;
-virtual bool               initialize() = 0;
-virtual void               shutdown() = 0;
-virtual bool               loadModel(const ModelDescriptor&) = 0;
-virtual void               unloadModel() = 0;
-virtual ExecutionResult    execute(const ExecutionContext&) = 0;
-virtual ExecutionResult    executeStreaming(const ExecutionContext&, TokenCallback) = 0;
-virtual EngineError        lastEngineError() const = 0;
-```
-
-### `GGMLType` enum (real GGML type IDs — verified against `ggml.h`)
-```
-F32=0  F16=1  Q4_0=2  Q4_1=3  Q5_0=6  Q5_1=7  Q8_0=8  Q8_1=9
-Q2_K=10  Q3_K=11  Q4_K=12  Q5_K=13  Q6_K=14  Q8_K=15
-```
-
-## Build System
-
-- **Generator:** Visual Studio / MSVC
-- **C++ standard:** C++17
-- **Dependencies:** Vulkan SDK, llama.cpp (FetchContent), GGML (bundled with llama.cpp)
-- **Primary build:** `cmake --build build --config Release`
-- **Tests:** `ctest --test-dir build -C Release`
-- **Real-model tests:** Set `HETEROACCEL_MODEL_PATH` env var to a `.gguf` file path
-
-## Orchestration Layer (`src/orchestration/`) — Phase 21
-
-The orchestration layer selects and creates the best compatible inference backend at runtime based on hardware capabilities, model requirements, and observed performance history.
-
-### Key Files
-
-| File | Purpose |
-|------|---------|
-| `HardwareDetector.h/.cpp` | Detects CPU, Vulkan GPUs, CUDA devices, system/VRAM; mock support for tests |
-| `BackendCapabilities.h` | Backend descriptor: quant types, arch, hardware gates, throughput heuristics |
-| `EngineOrchestrator.h/.cpp` | Thread-safe selection, scoring, fallback, and performance recording |
-| `IInferenceEngine.h` | Abstract inference interface (`initialize`, `run`, `shutdown`) |
-| `HydroXLEngineAdapter.h/.cpp` | `IInferenceEngine` adapters for HydroXL CPU (working) and Vulkan (stub) |
-| `OrchestratorInit.h/.cpp` | Registers default backends (`hydroxl_cpu`, `hydroxl_vulkan`, `cuda`) at startup |
-
-### Selection Algorithm
+### Backend Selection Algorithm
 
 ```
 select_backend(req):
   1. forced_backend override (if set)
   2. filter: is_available(hw) && supports_quant && supports_arch && RAM/VRAM headroom
-  3. score = (throughput × ram_headroom) / init_cost_factor + priority × 0.001
-     - throughput: perf_history if available, else relative_throughput heuristic
-     - init_cost_factor doubled if prefer_latency=true
-  4. pick highest score → return SelectionResult with reason + rejected list
+  3. score = (throughput * ram_headroom) / init_cost_factor + priority * 0.001
+  4. pick highest score -> SelectionResult with reason + rejected list
   5. fallback to hydroxl_cpu if allow_cpu_fallback and no candidate passed
 ```
 
-See `docs/phase21-universal-orchestration.md` for full documentation.
+## Portable Core vs. Isolated Hardware Backends
+
+HeteroAccel enforces a strict separation between **hardware-independent orchestration/core logic** and **conditionally compiled backend execution**:
+
+| Layer | Components | Portability Guarantee |
+|---|---|---|
+| **Portable Core (C++17)** | HydroXL types/loader/forward pass/KV/sampler/tokenizer, `KernelSelector`, `Tensor`/`HostBuffer`, Colibri / `CapabilityRegistry`, `MemoryManager` / `CollaborativeResourceManager`, `WorkloadPartitioner`, `ExecutionGraph` DAG scheduler, `CollaborativeExecutionOrchestrator` / `EngineOrchestrator`, `ResultFusionEngine` | Zero Apple/NVIDIA/AMD/Vulkan-only headers or assumptions; compiles identically on macOS, Linux, and Windows. |
+| **CPU Backend (Portable + ISA-gated)** | `HydroXLDequant.cpp`, `HydroXLOps.cpp`, `CPUDetector.cpp` | Runtime ISA detection (`NEON`, `DotProd`, `I8MM`, `FP16`, `AVX2`, `FMA`, `AVX-512F/BW/VNNI`, Apple Accelerate, optional `AGR_HAVE_CBLAS` OpenBLAS/MKL) with strictly `noinline` x86 SIMD helpers and portable scalar fallbacks. |
+| **Apple Metal Backend** | `MetalTensorOps.mm`, `MetalExecutionTelemetry.h` (`#ifdef AGR_HAVE_METAL`) | Zero-copy quantized mmap, single-CB decode, batched prefill (`batch_cap = 64`), `simdgroup_matrix` MMA (`batch >= 16`), `MTLGPUFamilyApple7` check. Cleanly disabled via `HETEROACCEL_ENABLE_METAL=OFF`. |
+| **Vulkan Backend** | `VulkanBackend.cpp`, `VulkanTensorOps.cpp`, 11 GLSL `#version 450` shaders (`#ifdef AGR_HAVE_VULKAN`) | `VkPipelineCache`, persistent CB/fence batching, quantized upload/dispatch, `Q5_1`, 128-thread parallel GQA reduction, explicit `SOFTWARE_ICD` tagging (`llvmpipe`/`lavapipe`/`SwiftShader`). |
+| **CUDA Backend** | `LlamaCppEngine.cpp` (`GGML_CUDA`), `CudaRuntime` (`#ifdef AGR_HAVE_CUDA`) | Isolated optional NVIDIA backend; physical validation gated on NVIDIA runners. |
+| **ROCm / Future Accelerators** | Extension point via `IExecutionEngine` / `ExecutionEngineRegistry` | Not yet implemented natively; AMD GPUs currently route via Vulkan or CPU. |
+
+## Build System (Cross-Platform CMake + C++17)
+
+- **macOS (Apple Silicon):** Ninja/Make, Apple clang, `HETEROACCEL_ENABLE_METAL=ON` (links Metal & Accelerate, enables `-march=armv8.2-a+dotprod+fp16` on `arm64`) or `HETEROACCEL_ENABLE_METAL=OFF`.
+- **Linux / Windows:** CPU-only (with optional `HETEROACCEL_ENABLE_BLAS` for system CBLAS / OpenBLAS / MKL), Vulkan (optional Vulkan SDK + `glslc`; `copy_directory` copies all 11 `.spv` shaders on multi-config builds), and CUDA (`HETEROACCEL_ENABLE_CUDA=ON`).
+- **Build & Test:** `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build --output-on-failure`.
+- **Phase 39 Status, Benchmarks & Matrix:** See [PHASE39_IMPLEMENTATION_REPORT.md](file:///Users/apple/Downloads/HeteroAccel-main/docs/phases/PHASE39_IMPLEMENTATION_REPORT.md), [PHASE39_BENCHMARK_REPORT.md](file:///Users/apple/Downloads/HeteroAccel-main/docs/phases/PHASE39_BENCHMARK_REPORT.md), and [PHASE39_CROSS_PLATFORM_MATRIX.md](file:///Users/apple/Downloads/HeteroAccel-main/docs/phases/PHASE39_CROSS_PLATFORM_MATRIX.md).
 
 ## Research Archive
 
-`HeteroAccel-Research/` contains the original research prototype (separate source tree, not compiled as part of the main build). Phase 2 verification logs exist in both `phase2_verification_logs/` (root) and `HeteroAccel-Research/phase2_verification_logs/` — they are identical copies.
+`HeteroAccel-Research/` contains the original research prototype (separate source tree, not compiled as part of the main build).

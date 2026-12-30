@@ -428,3 +428,26 @@ target_include_directories(test_p38_metal_audit_perf_and_sdk PRIVATE
 )
 set_tests_properties(test_p38_metal_audit_perf_and_sdk PROPERTIES TIMEOUT 240)
 
+# Phase 39 - Inference Engine Performance Intelligence & Optimization
+agr_add_test(test_p39_perf_intelligence test_p39_perf_intelligence.cpp)
+target_link_libraries(test_p39_perf_intelligence PRIVATE agr_sdk agr_compat llama ggml)
+target_include_directories(test_p39_perf_intelligence PRIVATE
+    ${llama_cpp_SOURCE_DIR}/include
+    ${llama_cpp_SOURCE_DIR}/ggml/include
+    ${llama_cpp_SOURCE_DIR}/ggml/src
+)
+target_compile_definitions(test_p39_perf_intelligence PRIVATE
+    AGR_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_p39_perf_intelligence PROPERTIES TIMEOUT 300)
+
+# Phase 39.1 - Model Inference Correctness, Numerical Validation & Reference Parity
+agr_add_test(test_p39_1_inference_correctness test_p39_1_inference_correctness.cpp)
+target_link_libraries(test_p39_1_inference_correctness PRIVATE agr_sdk agr_compat llama ggml)
+target_include_directories(test_p39_1_inference_correctness PRIVATE
+    ${llama_cpp_SOURCE_DIR}/include
+    ${llama_cpp_SOURCE_DIR}/ggml/include
+    ${llama_cpp_SOURCE_DIR}/ggml/src
+)
+set_tests_properties(test_p39_1_inference_correctness PROPERTIES TIMEOUT 300)
+

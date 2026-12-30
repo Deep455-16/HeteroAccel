@@ -82,6 +82,9 @@ bool HydroXLKVCache::writeKV(uint32_t layer, uint32_t pos,
         std::memcpy(k_data_[layer].data() + dst_off, k_vec + src_off, head_dim_ * sizeof(float));
         std::memcpy(v_data_[layer].data() + dst_off, v_vec + src_off, head_dim_ * sizeof(float));
     }
+    if (pos + 1u > seq_len_) {
+        seq_len_ = pos + 1u;
+    }
     return true;
 }
 

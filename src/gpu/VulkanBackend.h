@@ -26,6 +26,8 @@ public:
     bool initialize() override;
     bool isAvailable() const override { return available_; }
     std::string deviceName() const override { return deviceName_; }
+    std::string deviceType() const { return deviceType_; }
+    bool isSoftwareDevice() const { return isSoftwareDevice_; }
     std::string lastError() const override { return lastError_; }
     std::string backendName() const override { return "Vulkan"; }
 
@@ -97,7 +99,9 @@ private:
     uint64_t nextBufferId_ = 1;
 
     bool available_ = false;
+    bool isSoftwareDevice_ = false;
     std::string deviceName_;
+    std::string deviceType_;
     std::string lastError_;
     std::string shaderPath_;
 };
@@ -112,6 +116,8 @@ public:
     bool initialize() override { return false; }
     bool isAvailable() const override { return false; }
     std::string deviceName() const override { return ""; }
+    std::string deviceType() const { return ""; }
+    bool isSoftwareDevice() const { return false; }
     std::string lastError() const override { return "Built without Vulkan loader/headers (AGR_HAVE_VULKAN=0)"; }
     std::string backendName() const override { return "Vulkan"; }
     Buffer createBuffer(size_t) override { return Buffer{}; }

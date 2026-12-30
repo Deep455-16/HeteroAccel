@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace agr {
 
@@ -37,7 +38,9 @@ struct ExecutionContext {
     // ---------------------------------------------------------------
     // Prompt / input
     // ---------------------------------------------------------------
-    std::string prompt;         ///< Input text prompt
+    std::string prompt;                        ///< Input text prompt
+    bool parse_special = false;                ///< Parse special/control markers in prompt
+    std::vector<std::string> stop_sequences;   ///< Optional stop strings
 
     // ---------------------------------------------------------------
     // Generation constraints

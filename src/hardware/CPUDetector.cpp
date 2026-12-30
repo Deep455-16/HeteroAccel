@@ -1,9 +1,12 @@
 #include "hardware/CPUDetector.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <sstream>
+#include <vector>
 
 #if defined(_WIN32)
     #define AGR_PLATFORM_WINDOWS 1
@@ -18,6 +21,9 @@
     #if defined(__APPLE__)
         #include <sys/sysctl.h>
         #include <sys/types.h>
+    #elif defined(__linux__) && (defined(__aarch64__) || defined(__arm__))
+        #include <sys/auxv.h>
+        #include <asm/hwcap.h>
     #endif
 #endif
 
@@ -25,7 +31,7 @@ namespace agr {
 
 namespace {
 
-std::string trim(const std::string& s) {
+[[maybe_unused]] std::string trim(const std::string& s) {
     size_t start = s.find_first_not_of(" \t\r\n");
     size_t end = s.find_last_not_of(" \t\r\n");
     if (start == std::string::npos) return "";
@@ -175,6 +181,41 @@ CPUInfo CPUDetector::detect() {
         // Graceful degradation: could not resolve physical topology.
         info.physical_cores = info.logical_processors;
     }
+    info.performance_cores = info.physical_cores;
+    info.cache_line_bytes = 64;
+#if defined(_M_X64) || defined(_M_IX86)
+    {
+        int regs[4] = {0, 0, 0, 0};
+        __cpuid(regs, 0);
+        int max_leaf = regs[0];
+        if (max_leaf >= 1) {
+            __cpuid(regs, 1);
+            const bool osxsave = (regs[2] & (1 << 27)) != 0;
+            const bool avx_hw  = (regs[2] & (1 << 28)) != 0;
+            info.has_fma  = (regs[2] & (1 << 12)) != 0;
+            info.has_f16c = (regs[2] & (1 << 29)) != 0;
+            bool ymm_os = false;
+            bool zmm_os = false;
+            if (osxsave) {
+                unsigned long long xcr0 = _xgetbv(0);
+                ymm_os = (xcr0 & 0x6ULL) == 0x6ULL;
+                zmm_os = (xcr0 & 0xE6ULL) == 0xE6ULL;
+            }
+            info.has_avx = avx_hw && ymm_os;
+            if (max_leaf >= 7) {
+                __cpuidex(regs, 7, 0);
+                info.has_avx2    = info.has_avx && ((regs[1] & (1 << 5)) != 0);
+                info.has_avx512f = info.has_avx2 && zmm_os && ((regs[1] & (1 << 16)) != 0);
+                info.has_avx512bw   = info.has_avx512f && ((regs[1] & (1 << 30)) != 0);
+                info.has_avx512vnni = info.has_avx512f && ((regs[2] & (1 << 11)) != 0);
+            }
+        }
+    }
+#elif defined(_M_ARM64)
+    info.has_neon = true;
+    info.has_fp16 = true;
+    info.cache_line_bytes = 64;
+#endif
 #elif defined(__APPLE__)
     auto sysctlStr = [](const char* name) {
         size_t len = 0;
@@ -185,6 +226,11 @@ CPUInfo CPUDetector::detect() {
         return s;
     };
     auto sysctlInt = [](const char* name) {
+        int64_t v64 = 0;
+        size_t len64 = sizeof(v64);
+        if (sysctlbyname(name, &v64, &len64, nullptr, 0) == 0 && len64 == sizeof(v64)) {
+            return (v64 < 0) ? 0 : static_cast<int>(v64);
+        }
         int v = 0;
         size_t len = sizeof(v);
         if (sysctlbyname(name, &v, &len, nullptr, 0) != 0 || v < 0) return 0;
@@ -198,6 +244,43 @@ CPUInfo CPUDetector::detect() {
     info.logical_processors = static_cast<uint32_t>(sysctlInt("hw.logicalcpu"));
     info.physical_cores = static_cast<uint32_t>(sysctlInt("hw.physicalcpu"));
     if (info.physical_cores == 0) info.physical_cores = info.logical_processors;
+
+    int cl = sysctlInt("hw.cachelinesize");
+    if (cl > 0) info.cache_line_bytes = static_cast<uint32_t>(cl);
+
+    // Count Apple Silicon "Super" + "Performance" cores; exclude "Efficiency" cores.
+    int nperf = sysctlInt("hw.nperflevels");
+    uint32_t perf_sum = 0;
+    for (int lvl = 0; lvl < nperf; ++lvl) {
+        char name_key[64];
+        char cnt_key[64];
+        std::snprintf(name_key, sizeof(name_key), "hw.perflevel%d.name", lvl);
+        std::snprintf(cnt_key, sizeof(cnt_key), "hw.perflevel%d.physicalcpu", lvl);
+        std::string lvl_name = sysctlStr(name_key);
+        int cnt = sysctlInt(cnt_key);
+        if (cnt > 0 && (lvl_name.find("Super") != std::string::npos ||
+                        lvl_name.find("Performance") != std::string::npos)) {
+            perf_sum += static_cast<uint32_t>(cnt);
+        }
+    }
+    info.performance_cores = (perf_sum > 0) ? perf_sum : info.physical_cores;
+    info.has_apple_accelerate = true;
+#if defined(__aarch64__) || defined(__arm64__)
+    info.has_neon = true;
+    info.has_arm_dotprod = (sysctlInt("hw.optional.arm.FEAT_DotProd") > 0) ||
+                           (sysctlInt("hw.optional.armv8_2_dotprod") > 0);
+    info.has_arm_i8mm = (sysctlInt("hw.optional.arm.FEAT_I8MM") > 0);
+    info.has_fp16 = (sysctlInt("hw.optional.arm.FEAT_FP16") > 0) ||
+                    (sysctlInt("hw.optional.neon_fp16") > 0);
+#elif defined(__x86_64__)
+    info.has_avx = (sysctlInt("hw.optional.avx1_0") > 0);
+    info.has_avx2 = (sysctlInt("hw.optional.avx2_0") > 0);
+    info.has_fma = (sysctlInt("hw.optional.fma") > 0);
+    info.has_f16c = (sysctlInt("hw.optional.f16c") > 0);
+    info.has_avx512f = (sysctlInt("hw.optional.avx512f") > 0);
+    info.has_avx512bw = (sysctlInt("hw.optional.avx512bw") > 0);
+    info.has_avx512vnni = (sysctlInt("hw.optional.avx512vnni") > 0);
+#endif
 #else
     ProcCpuInfo proc = readProcCpuInfo();
     info.vendor = proc.vendor.empty() ? "Unknown" : proc.vendor;
@@ -208,6 +291,58 @@ CPUInfo CPUDetector::detect() {
 
     uint32_t uniqueCores = static_cast<uint32_t>(proc.physicalCoreIds.size());
     info.physical_cores = uniqueCores > 0 ? uniqueCores : info.logical_processors;
+    info.performance_cores = info.physical_cores;
+#if defined(_SC_LEVEL1_DCACHE_LINESIZE)
+    long cl = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
+    if (cl > 0) info.cache_line_bytes = static_cast<uint32_t>(cl);
+#endif
+#if defined(__linux__) && (defined(__aarch64__) || defined(__arm__))
+    unsigned long hwcap = getauxval(AT_HWCAP);
+#if defined(__aarch64__)
+    info.has_neon = true;
+#ifdef HWCAP_FPHP
+    info.has_fp16 = (hwcap & HWCAP_FPHP) != 0;
+#endif
+#ifdef HWCAP_ASIMDDP
+    info.has_arm_dotprod = (hwcap & HWCAP_ASIMDDP) != 0;
+#endif
+#ifdef HWCAP2_I8MM
+    unsigned long hwcap2 = getauxval(AT_HWCAP2);
+    info.has_arm_i8mm = (hwcap2 & HWCAP2_I8MM) != 0;
+#endif
+#else
+    (void)hwcap;
+#endif
+#elif defined(__x86_64__) || defined(__i386__)
+    {
+        std::ifstream f("/proc/cpuinfo");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("flags", 0) == 0) {
+                auto hasFlag = [&](const char* fl) -> bool {
+                    std::string needle = std::string(" ") + fl;
+                    size_t pos = line.find(needle);
+                    while (pos != std::string::npos) {
+                        size_t end = pos + needle.size();
+                        if (end == line.size() || line[end] == ' ' || line[end] == '\t' || line[end] == '\r') {
+                            return true;
+                        }
+                        pos = line.find(needle, pos + 1);
+                    }
+                    return false;
+                };
+                info.has_avx = hasFlag("avx");
+                info.has_avx2 = hasFlag("avx2");
+                info.has_fma = hasFlag("fma");
+                info.has_f16c = hasFlag("f16c");
+                info.has_avx512f = hasFlag("avx512f");
+                info.has_avx512bw = hasFlag("avx512bw");
+                info.has_avx512vnni = hasFlag("avx512_vnni");
+                break;
+            }
+        }
+    }
+#endif
 #endif
 
     return info;

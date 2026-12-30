@@ -28,6 +28,13 @@ enum class TokenizerType : uint32_t {
     LLAMA = 1, ///< SentencePiece BPE (tokenizer.ggml.model = "llama")
 };
 
+/// Pre-tokenizer regex family (from GGUF tokenizer.ggml.pre).
+enum class PreTokenizerType : uint32_t {
+    LLAMA3_DEFAULT = 0, ///< \p{N}{1,3} (llama3, llama-bpe, deepseek3, glm4, legacy default)
+    QWEN2          = 1, ///< \p{N} single-digit split (qwen2, qwen35, deepseek-r1-qwen, stablelm2, megrez)
+    GPT2           = 2, ///<  ?\p{N}+ and  ?\p{L}+ (gpt-2, gpt2, mpt, olmo, jais)
+};
+
 class HydroXLTokenizer {
 public:
     HydroXLTokenizer() = default;
@@ -45,9 +52,14 @@ public:
     bool isLoaded() const { return loaded_; }
 
     TokenizerType tokenizerType() const { return tok_type_; }
+    PreTokenizerType preTokenizerType() const { return pre_tok_type_; }
+    const std::string& preTokenizerName() const { return pre_tokenizer_name_; }
+    const std::string& chatTemplate() const { return chat_template_; }
+    bool hasChatTemplate() const { return !chat_template_.empty(); }
     uint32_t vocabSize() const { return static_cast<uint32_t>(vocab_.size()); }
     TokenID  bosToken()  const { return bos_id_; }
     TokenID  eosToken()  const { return eos_id_; }
+    TokenID  eotToken()  const { return eot_id_; }
     TokenID  unkToken()  const { return unk_id_; }
 
     /// Whether this tokenizer prepends BOS on encode.
@@ -106,8 +118,12 @@ private:
 
     bool loaded_ = false;
     TokenizerType tok_type_ = TokenizerType::GPT2;
+    PreTokenizerType pre_tok_type_ = PreTokenizerType::LLAMA3_DEFAULT;
+    std::string pre_tokenizer_name_;
+    std::string chat_template_;
     bool add_bos_ = false;
     bool add_space_prefix_ = true;
+    bool ignore_merges_ = false;
 
     std::vector<std::string> vocab_;            ///< vocab_[id] -> token text
     std::unordered_map<std::string, TokenID> str_to_id_; ///< Reverse lookup
@@ -129,6 +145,7 @@ private:
 
     TokenID bos_id_ = 151643;
     TokenID eos_id_ = 151645;
+    TokenID eot_id_ = TOKEN_INVALID;
     TokenID unk_id_ = TOKEN_INVALID;
 
     // Phase 33: literal special-token strings (control/user-defined) used when

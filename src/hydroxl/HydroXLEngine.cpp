@@ -214,10 +214,10 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
 
     // ---- Tokenize prompt ----
     auto t_tok0 = std::chrono::steady_clock::now();
-    // BOS behaviour follows the tokenizer metadata: Qwen2's gpt2-style
-    // tokenizer does not prepend BOS, matching llama.cpp for this arch.
+    // BOS behaviour follows the tokenizer metadata: Qwen2/Qwen3 gpt2-style
+    // tokenizers do not prepend BOS, matching llama.cpp for this arch.
     std::vector<hydroxl::TokenID> prompt_tokens =
-        tokenizer_->encode(ctx.prompt, tokenizer_->addsBos());
+        tokenizer_->encode(ctx.prompt, tokenizer_->addsBos(), ctx.parse_special);
     result.telemetry.prompt_tokens = static_cast<int>(prompt_tokens.size());
 
     auto t_tok1 = std::chrono::steady_clock::now();
@@ -238,31 +238,36 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
     // ---- Reset KV cache for new conversation ----
     kv_cache_->reset();
 
-    // ---- Prefill (prompt tokens) ----
+    // ---- Prefill (batched prompt tokens, chunks of 32) ----
     std::vector<float> logits;
     uint32_t pos = 0;
 
     auto t_prefill0 = std::chrono::steady_clock::now();
-    for (size_t pi = 0; pi < prompt_tokens.size(); ++pi) {
-        hydroxl::TokenID tok = prompt_tokens[pi];
+    constexpr size_t kPrefillChunk = 32;
+    std::vector<uint32_t> chunk_ids;
+    for (size_t pi = 0; pi < prompt_tokens.size(); ) {
         if (ctx.cancel_flag && ctx.cancel_flag->load()) {
             result.success = false;
             result.error   = "Cancelled during prefill";
             last_error_    = EngineError::make(EngineErrorKind::CANCELLED, result.error);
             return result;
         }
-        if (pos >= effective_limit) {
+        const size_t cnt = std::min(kPrefillChunk, prompt_tokens.size() - pi);
+        if (pos + cnt > effective_limit) {
             result.success = false;
             result.error   = "Prompt exceeds max_seq_len";
             return result;
         }
-        const bool is_last_prompt_tok = (pi + 1 == prompt_tokens.size());
-        if (!forward_pass_->forward(static_cast<uint32_t>(tok), pos, logits, is_last_prompt_tok)) {
+        const bool is_last_chunk = (pi + cnt == prompt_tokens.size());
+        chunk_ids.resize(cnt);
+        for (size_t k = 0; k < cnt; ++k) chunk_ids[k] = static_cast<uint32_t>(prompt_tokens[pi + k]);
+        if (!forward_pass_->forwardBatch(chunk_ids.data(), static_cast<uint32_t>(cnt), pos, logits, is_last_chunk)) {
             result.success = false;
             result.error   = "Forward pass failed: " + forward_pass_->lastError();
             return result;
         }
-        ++pos;
+        pos += static_cast<uint32_t>(cnt);
+        pi += cnt;
     }
     auto t_prefill1 = std::chrono::steady_clock::now();
     result.telemetry.prompt_eval_ms =
@@ -277,11 +282,15 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
 
     // ---- Autoregressive generation ----
     hydroxl::SamplerParams sp;
-    sp.temperature = ctx.temperature;
-    sp.top_k       = 40;
-    sp.top_p       = 0.95f;
-    sp.seed        = ctx.seed;
+    sp.temperature    = ctx.temperature;
+    sp.top_k          = 40;
+    sp.top_p          = 0.95f;
+    sp.repeat_penalty = (ctx.temperature <= 0.0f) ? 1.0f : 1.1f;
+    sp.seed           = ctx.seed;
     hydroxl::HydroXLSampler sampler(sp);
+
+    generation::StopSequenceFilter stop_filter(ctx.stop_sequences);
+    bool stop_hit = false;
 
     std::vector<hydroxl::TokenID> generated_tokens;
     int max_new = ctx.max_tokens;
@@ -314,11 +323,13 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
         generated_tokens.push_back(next_tok);
 
         // Decode token to text with streaming UTF-8 multibyte boundary protection
-        std::string piece = tokenizer_->decodeTokenStreaming(next_tok, utf8_pending, true);
+        std::string raw_piece = tokenizer_->decodeTokenStreaming(next_tok, utf8_pending, true);
+        std::string piece = stop_filter.feed(raw_piece, stop_hit);
         output_text += piece;
 
         // Streaming callback
         if (cb && !piece.empty()) cb(piece);
+        if (stop_hit) break;
 
         // Forward pass for the new token (only needed if another token will be sampled)
         if (i + 1 < max_new) {
@@ -329,6 +340,13 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
                 return result;
             }
             ++pos;
+        }
+    }
+    if (!stop_hit) {
+        const std::string tail = stop_filter.flush();
+        if (!tail.empty()) {
+            output_text += tail;
+            if (cb) cb(tail);
         }
     }
     utf8_pending.clear();

@@ -66,6 +66,138 @@ int estimateTokens(const std::string& text) noexcept {
     return static_cast<int>((text.size() + 2) / 3);
 }
 
+FormattedChatPrompt formatModelChatPrompt(const std::string& raw_prompt,
+                                          const std::string& system_prompt,
+                                          const std::string& arch,
+                                          const std::string& gguf_chat_template,
+                                          bool force_chat,
+                                          bool force_raw,
+                                          bool no_think) {
+    FormattedChatPrompt out;
+    if (force_raw) {
+        out.text = raw_prompt;
+        out.format_name = "raw";
+        out.parse_special = false;
+        out.applied_template = false;
+        return out;
+    }
+
+    // Avoid double-wrapping prompts that already carry explicit chat markers.
+    static const char* const kExistingMarkers[] = {
+        "<|im_start|>", "<|start_header_id|>", "<start_of_turn>", "<|user|>", "[INST]"
+    };
+    for (const char* m : kExistingMarkers) {
+        if (raw_prompt.find(m) != std::string::npos) {
+            out.text = raw_prompt;
+            out.format_name = "passthrough";
+            out.parse_special = true;
+            out.applied_template = false;
+            if (raw_prompt.find("<|im_start|>") != std::string::npos) {
+                out.stop_sequences.push_back("<|im_end|>");
+            } else if (raw_prompt.find("<|start_header_id|>") != std::string::npos) {
+                out.stop_sequences.push_back("<|eot_id|>");
+            } else if (raw_prompt.find("<start_of_turn>") != std::string::npos) {
+                out.stop_sequences.push_back("<end_of_turn>");
+            } else if (raw_prompt.find("<|user|>") != std::string::npos) {
+                out.stop_sequences.push_back("<|end|>");
+            }
+            return out;
+        }
+    }
+
+    // Auto mode: only apply a chat template if the GGUF declares one.
+    if (!force_chat && gguf_chat_template.empty()) {
+        out.text = raw_prompt;
+        out.format_name = "raw";
+        out.parse_special = false;
+        out.applied_template = false;
+        return out;
+    }
+
+    const std::string a = lowerCopy(arch);
+    const bool tpl_has_im_start = (gguf_chat_template.find("<|im_start|>") != std::string::npos);
+    const bool tpl_has_llama3   = (gguf_chat_template.find("<|start_header_id|>") != std::string::npos);
+    const bool tpl_has_gemma    = (gguf_chat_template.find("<start_of_turn>") != std::string::npos);
+    const bool tpl_has_phi3     = (gguf_chat_template.find("<|user|>") != std::string::npos &&
+                                   gguf_chat_template.find("<|end|>") != std::string::npos);
+    const bool tpl_has_mistral  = (gguf_chat_template.find("[INST]") != std::string::npos);
+    const bool tpl_has_think    = (gguf_chat_template.find("<think>") != std::string::npos) ||
+                                  (a == "qwen3" || a == "qwen3moe");
+
+    if (tpl_has_im_start || (gguf_chat_template.empty() &&
+                             (a == "qwen2" || a == "qwen2_vl" || a == "qwen3" || a == "qwen3moe"))) {
+        std::string s;
+        if (!system_prompt.empty()) {
+            s += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+        }
+        s += "<|im_start|>user\n" + raw_prompt + "<|im_end|>\n<|im_start|>assistant\n";
+        if (no_think && tpl_has_think) {
+            s += "<think>\n\n</think>\n\n";
+        }
+        out.text = std::move(s);
+        out.format_name = "chatml";
+        out.parse_special = true;
+        out.applied_template = true;
+        out.stop_sequences = {"<|im_end|>"};
+        return out;
+    }
+
+    if (tpl_has_llama3) {
+        std::string s = "<|begin_of_text|>";
+        if (!system_prompt.empty()) {
+            s += "<|start_header_id|>system<|end_header_id|>\n\n" + system_prompt + "<|eot_id|>";
+        }
+        s += "<|start_header_id|>user<|end_header_id|>\n\n" + raw_prompt +
+             "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
+        out.text = std::move(s);
+        out.format_name = "llama3";
+        out.parse_special = true;
+        out.applied_template = true;
+        out.stop_sequences = {"<|eot_id|>"};
+        return out;
+    }
+
+    if (tpl_has_gemma || (gguf_chat_template.empty() && (a == "gemma" || a == "gemma2"))) {
+        std::string body = system_prompt.empty() ? raw_prompt : (system_prompt + "\n\n" + raw_prompt);
+        out.text = "<start_of_turn>user\n" + body + "<end_of_turn>\n<start_of_turn>model\n";
+        out.format_name = "gemma";
+        out.parse_special = true;
+        out.applied_template = true;
+        out.stop_sequences = {"<end_of_turn>"};
+        return out;
+    }
+
+    if (tpl_has_phi3 || (gguf_chat_template.empty() && a == "phi3")) {
+        std::string s;
+        if (!system_prompt.empty()) {
+            s += "<|system|>\n" + system_prompt + "<|end|>\n";
+        }
+        s += "<|user|>\n" + raw_prompt + "<|end|>\n<|assistant|>\n";
+        out.text = std::move(s);
+        out.format_name = "phi3";
+        out.parse_special = true;
+        out.applied_template = true;
+        out.stop_sequences = {"<|end|>"};
+        return out;
+    }
+
+    if (tpl_has_mistral) {
+        std::string body = system_prompt.empty() ? raw_prompt : (system_prompt + "\n\n" + raw_prompt);
+        out.text = "[INST] " + body + " [/INST]";
+        out.format_name = "mistral";
+        out.parse_special = true;
+        out.applied_template = true;
+        return out;
+    }
+
+    // Fallback when force_chat was requested on an unrecognized template.
+    out.text = raw_prompt;
+    out.format_name = "raw";
+    out.parse_special = false;
+    out.applied_template = false;
+    return out;
+}
+
 PromptRegistry::PromptRegistry() {
     auto add = [this](const char* id, int version, const char* desc, const char* system) {
         PromptTemplate t;

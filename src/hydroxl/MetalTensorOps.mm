@@ -6,6 +6,7 @@
 #include "hydroxl/HydroXLDequant.h"
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLOps.h"
+#include "hydroxl/KernelSelector.h"
 #include "hardware/MemoryTelemetry.h"
 
 #import <AvailabilityMacros.h>
@@ -30,6 +31,7 @@ namespace {
 
 static NSString* const kHydroXLMsl = @R"(
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 constant int8_t kValuesIQ4NL[16] = {
@@ -212,6 +214,14 @@ inline ushort read_u16(device const uchar* p) {
 
 inline uint read_u32(device const uchar* p) {
     return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
+}
+
+inline ushort read_u16_a(device const uchar* p) {
+    return *(device const ushort*)(p);
+}
+
+inline uint read_u32_a(device const uchar* p) {
+    return *(device const uint*)(p);
 }
 
 inline float read_f16(device const uchar* p) {
@@ -1983,6 +1993,2181 @@ kernel void hydroxl_argmax_f32(
     }
     if (tid == 0) best_token[0] = ti[0];
 }
+
+// =========================================================================
+// Phase 39 High-Performance Metal Kernels:
+//   - Multi-row NR0=2/4 decode with threadgroup IQ4_NL LUT & aligned loads
+//   - F32 NR0=4 router/dense matvec
+//   - Barrier-free 32-lane SIMD MoE top-k router (single & batch)
+//   - NR0=2 fused MoE gate/up/swiglu & specialized IQ4_XS/K-quant MoE down
+//   - Parallel 128-thread expert group builder
+//   - TILE_C=8 NR0=2 grouped MoE prefill kernels
+//   - Coalesced half4 online-softmax GQA attention (zero global scores buffer)
+//   - Fused residual_add + RMSNorm (single & batch)
+//   - Dedicated Q8_0 TILE_T=8 prefill matmul
+//   - Hardware simdgroup_matrix 64x32 MMA quantized matmul (7 formats)
+// =========================================================================
+
+inline float dot_iq4xs_lane_tg(device const uchar* blk, float4 xlo, float4 xhi,
+                               uint sub, uint r, threadgroup const float* lut) {
+    float d = float(as_type<half>(read_u16_a(blk)));
+    ushort sh = read_u16_a(blk + 2u);
+    uchar  sl = blk[4u + (sub >> 1)];
+    int ls = int((sl >> (4u * (sub & 1u))) & 0xFu) | (int((sh >> (2u * sub)) & 3u) << 4);
+    float dl = d * float(ls - 32);
+    uint q4 = read_u32_a(blk + 8u + sub * 16u + r * 4u);
+    return dl * (lut[q4 & 0xFu]         * xlo.x
+               + lut[(q4 >> 8)  & 0xFu] * xlo.y
+               + lut[(q4 >> 16) & 0xFu] * xlo.z
+               + lut[(q4 >> 24) & 0xFu] * xlo.w
+               + lut[(q4 >> 4)  & 0xFu] * xhi.x
+               + lut[(q4 >> 12) & 0xFu] * xhi.y
+               + lut[(q4 >> 20) & 0xFu] * xhi.z
+               + lut[(q4 >> 28) & 0xFu] * xhi.w);
+}
+
+inline float dot_q4k_lane(device const uchar* blk, float4 xlo, float4 xhi, uint chunk, uint r) {
+    float d    = float(as_type<half>(read_u16_a(blk)));
+    float dmin = float(as_type<half>(read_u16_a(blk + 2u)));
+    uint sc1, m1, sc2, m2;
+    get_scale_min_k4(int(chunk * 2u),      blk + 4u, sc1, m1);
+    get_scale_min_k4(int(chunk * 2u + 1u), blk + 4u, sc2, m2);
+    uint q4 = read_u32_a(blk + 16u + chunk * 32u + r * 4u);
+    float s_lo = float(q4 & 0xFu)*xlo.x + float((q4>>8)&0xFu)*xlo.y + float((q4>>16)&0xFu)*xlo.z + float((q4>>24)&0xFu)*xlo.w;
+    float s_hi = float((q4>>4)&0xFu)*xhi.x + float((q4>>12)&0xFu)*xhi.y + float((q4>>20)&0xFu)*xhi.z + float((q4>>28)&0xFu)*xhi.w;
+    return (d * float(sc1)) * s_lo - (dmin * float(m1)) * (xlo.x + xlo.y + xlo.z + xlo.w)
+         + (d * float(sc2)) * s_hi - (dmin * float(m2)) * (xhi.x + xhi.y + xhi.z + xhi.w);
+}
+
+inline float dot_q5k_lane(device const uchar* blk, float4 xlo, float4 xhi, uint chunk, uint r) {
+    float d    = float(as_type<half>(read_u16_a(blk)));
+    float dmin = float(as_type<half>(read_u16_a(blk + 2u)));
+    uint sc1, m1, sc2, m2;
+    get_scale_min_k4(int(chunk * 2u),      blk + 4u, sc1, m1);
+    get_scale_min_k4(int(chunk * 2u + 1u), blk + 4u, sc2, m2);
+    uint sh1 = chunk * 2u;
+    uint sh2 = sh1 + 1u;
+    uint q4 = read_u32_a(blk + 48u + chunk * 32u + r * 4u);
+    uint h4 = read_u32_a(blk + 16u + r * 4u);
+    float s_lo = float(((q4>>0)&0xFu)  | (((h4>>(0u+sh1))&1u)<<4)) * xlo.x
+               + float(((q4>>8)&0xFu)  | (((h4>>(8u+sh1))&1u)<<4)) * xlo.y
+               + float(((q4>>16)&0xFu) | (((h4>>(16u+sh1))&1u)<<4)) * xlo.z
+               + float(((q4>>24)&0xFu) | (((h4>>(24u+sh1))&1u)<<4)) * xlo.w;
+    float s_hi = float(((q4>>4)&0xFu)  | (((h4>>(0u+sh2))&1u)<<4)) * xhi.x
+               + float(((q4>>12)&0xFu) | (((h4>>(8u+sh2))&1u)<<4)) * xhi.y
+               + float(((q4>>20)&0xFu) | (((h4>>(16u+sh2))&1u)<<4)) * xhi.z
+               + float(((q4>>28)&0xFu) | (((h4>>(24u+sh2))&1u)<<4)) * xhi.w;
+    return (d * float(sc1)) * s_lo - (dmin * float(m1)) * (xlo.x + xlo.y + xlo.z + xlo.w)
+         + (d * float(sc2)) * s_hi - (dmin * float(m2)) * (xhi.x + xhi.y + xhi.z + xhi.w);
+}
+
+kernel void hydroxl_qmatvec_iq4xs_nr2_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float shmem_lut[16];
+    if (tid < 16u) shmem_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row0 = (tgid * 4u + sg) * 2u;
+    if (row0 >= pc.m_rows) return;
+    bool has1 = (row0 + 1u < pc.m_rows);
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = has1 ? (r0 + pc.row_bytes) : r0;
+
+    uint nb = pc.k_cols >> 8;
+    uint sub = lane >> 2, r = lane & 3u;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        device const float* xp = x + b * 256u + sub * 32u + r * 4u;
+        float4 xlo = *(device const float4*)(xp);
+        float4 xhi = *(device const float4*)(xp + 16u);
+        ulong off = ulong(b) * 136ul;
+        a0 += dot_iq4xs_lane_tg(r0 + off, xlo, xhi, sub, r, shmem_lut);
+        if (has1) a1 += dot_iq4xs_lane_tg(r1 + off, xlo, xhi, sub, r, shmem_lut);
+    }
+    float t0 = simd_sum(a0);
+    float t1 = has1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0) {
+        out[row0] = t0;
+        if (has1) out[row0 + 1u] = t1;
+    }
+}
+
+kernel void hydroxl_qmatvec_iq4xs_nr4_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid  [[thread_position_in_threadgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float shmem_lut[16];
+    if (tid < 16u) shmem_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row0 = (tgid * 4u + sg) * 4u;
+    if (row0 >= pc.m_rows) return;
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = r0 + pc.row_bytes;
+    device const uchar* r2 = r1 + pc.row_bytes;
+    device const uchar* r3 = r2 + pc.row_bytes;
+
+    uint nb = pc.k_cols >> 8;
+    uint sub = lane >> 2, r = lane & 3u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        device const float* xp = x + b * 256u + sub * 32u + r * 4u;
+        float4 xlo = *(device const float4*)(xp);
+        float4 xhi = *(device const float4*)(xp + 16u);
+        ulong off = ulong(b) * 136ul;
+        a0 += dot_iq4xs_lane_tg(r0 + off, xlo, xhi, sub, r, shmem_lut);
+        a1 += dot_iq4xs_lane_tg(r1 + off, xlo, xhi, sub, r, shmem_lut);
+        a2 += dot_iq4xs_lane_tg(r2 + off, xlo, xhi, sub, r, shmem_lut);
+        a3 += dot_iq4xs_lane_tg(r3 + off, xlo, xhi, sub, r, shmem_lut);
+    }
+    float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
+    if (lane == 0) {
+        out[row0 + 0u] = t0;
+        if (row0 + 1u < pc.m_rows) out[row0 + 1u] = t1;
+        if (row0 + 2u < pc.m_rows) out[row0 + 2u] = t2;
+        if (row0 + 3u < pc.m_rows) out[row0 + 3u] = t3;
+    }
+}
+
+kernel void hydroxl_qmatvec_q8_0_nr2_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg) * 2u;
+    if (row0 >= pc.m_rows) return;
+    bool has1 = (row0 + 1u < pc.m_rows);
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = has1 ? (r0 + pc.row_bytes) : r0;
+
+    uint nb = pc.k_cols >> 5;
+    uint blk_g = lane >> 3;  // 0..3 -> 4 blocks processed in parallel per iteration!
+    uint sub   = (lane & 7u) * 4u;
+    float a0 = 0.0f, a1 = 0.0f;
+    uint b = blk_g;
+    for (; b < nb; b += 4u) {
+        device const float* xp = x + b * 32u + sub;
+        float4 xv = *(device const float4*)(xp);
+        ulong off = ulong(b) * 34ul;
+        {
+            device const uchar* b0 = r0 + off;
+            float d0 = float(as_type<half>(read_u16_a(b0)));
+            device const char* q0 = reinterpret_cast<device const char*>(b0 + 2u + sub);
+            a0 += d0 * (float(q0[0])*xv.x + float(q0[1])*xv.y + float(q0[2])*xv.z + float(q0[3])*xv.w);
+        }
+        if (has1) {
+            device const uchar* b1 = r1 + off;
+            float d1 = float(as_type<half>(read_u16_a(b1)));
+            device const char* q1 = reinterpret_cast<device const char*>(b1 + 2u + sub);
+            a1 += d1 * (float(q1[0])*xv.x + float(q1[1])*xv.y + float(q1[2])*xv.z + float(q1[3])*xv.w);
+        }
+    }
+    float t0 = simd_sum(a0);
+    float t1 = has1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0) {
+        out[row0] = t0;
+        if (has1) out[row0 + 1u] = t1;
+    }
+}
+
+kernel void hydroxl_qmatvec_q4k_nr2_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg) * 2u;
+    if (row0 >= pc.m_rows) return;
+    bool has1 = (row0 + 1u < pc.m_rows);
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = has1 ? (r0 + pc.row_bytes) : r0;
+
+    uint nb = pc.k_cols >> 8;
+    uint chunk = lane >> 3, r = lane & 7u;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+        float4 xlo = *(device const float4*)(xp);
+        float4 xhi = *(device const float4*)(xp + 32u);
+        ulong off = ulong(b) * 144ul;
+        a0 += dot_q4k_lane(r0 + off, xlo, xhi, chunk, r);
+        if (has1) a1 += dot_q4k_lane(r1 + off, xlo, xhi, chunk, r);
+    }
+    float t0 = simd_sum(a0);
+    float t1 = has1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0) {
+        out[row0] = t0;
+        if (has1) out[row0 + 1u] = t1;
+    }
+}
+
+kernel void hydroxl_qmatvec_q5k_nr2_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg) * 2u;
+    if (row0 >= pc.m_rows) return;
+    bool has1 = (row0 + 1u < pc.m_rows);
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = has1 ? (r0 + pc.row_bytes) : r0;
+
+    uint nb = pc.k_cols >> 8;
+    uint chunk = lane >> 3, r = lane & 7u;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+        float4 xlo = *(device const float4*)(xp);
+        float4 xhi = *(device const float4*)(xp + 32u);
+        ulong off = ulong(b) * 176ul;
+        a0 += dot_q5k_lane(r0 + off, xlo, xhi, chunk, r);
+        if (has1) a1 += dot_q5k_lane(r1 + off, xlo, xhi, chunk, r);
+    }
+    float t0 = simd_sum(a0);
+    float t1 = has1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0) {
+        out[row0] = t0;
+        if (has1) out[row0 + 1u] = t1;
+    }
+}
+
+kernel void hydroxl_qmatvec_q6k_nr2_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 8u + sg) * 2u;
+    if (row0 >= pc.m_rows) return;
+    bool has1 = (row0 + 1u < pc.m_rows);
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = has1 ? (r0 + pc.row_bytes) : r0;
+
+    uint nb = pc.k_cols >> 8;
+    uint n_half = lane >> 4;
+    uint l0 = lane & 15u;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        ulong off = ulong(b) * 210ul;
+        device const uchar* b0 = r0 + off;
+        device const uchar* b1 = r1 + off;
+        float d0 = float(as_type<half>(read_u16_a(b0 + 208u)));
+        float d1 = has1 ? float(as_type<half>(read_u16_a(b1 + 208u))) : 0.0f;
+        device const float* xb = x + b * 256u + n_half * 128u;
+        float s0 = 0.0f, s1 = 0.0f;
+        for (uint step = 0; step < 2u; ++step) {
+            uint l = l0 + step * 16u;
+            float x0 = xb[l], x1 = xb[l + 32u], x2 = xb[l + 64u], x3 = xb[l + 96u];
+            {
+                device const uchar* ql = b0 + n_half * 64u;
+                device const uchar* qh = b0 + 128u + n_half * 32u;
+                device const uchar* sc = b0 + 192u + n_half * 8u;
+                uchar ql0 = ql[l], ql1 = ql[l + 32u], qhv = qh[l];
+                s0 += float(as_type<char>(sc[step + 0u])) * float(int((ql0 & 0xFu) | (((qhv >> 0) & 3u) << 4)) - 32) * x0
+                    + float(as_type<char>(sc[step + 2u])) * float(int((ql1 & 0xFu) | (((qhv >> 2) & 3u) << 4)) - 32) * x1
+                    + float(as_type<char>(sc[step + 4u])) * float(int((ql0 >> 4)   | (((qhv >> 4) & 3u) << 4)) - 32) * x2
+                    + float(as_type<char>(sc[step + 6u])) * float(int((ql1 >> 4)   | (((qhv >> 6) & 3u) << 4)) - 32) * x3;
+            }
+            if (has1) {
+                device const uchar* ql = b1 + n_half * 64u;
+                device const uchar* qh = b1 + 128u + n_half * 32u;
+                device const uchar* sc = b1 + 192u + n_half * 8u;
+                uchar ql0 = ql[l], ql1 = ql[l + 32u], qhv = qh[l];
+                s1 += float(as_type<char>(sc[step + 0u])) * float(int((ql0 & 0xFu) | (((qhv >> 0) & 3u) << 4)) - 32) * x0
+                    + float(as_type<char>(sc[step + 2u])) * float(int((ql1 & 0xFu) | (((qhv >> 2) & 3u) << 4)) - 32) * x1
+                    + float(as_type<char>(sc[step + 4u])) * float(int((ql0 >> 4)   | (((qhv >> 4) & 3u) << 4)) - 32) * x2
+                    + float(as_type<char>(sc[step + 6u])) * float(int((ql1 >> 4)   | (((qhv >> 6) & 3u) << 4)) - 32) * x3;
+            }
+        }
+        a0 += d0 * s0;
+        if (has1) a1 += d1 * s1;
+    }
+    float t0 = simd_sum(a0);
+    float t1 = has1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0) {
+        out[row0] = t0;
+        if (has1) out[row0 + 1u] = t1;
+    }
+}
+
+kernel void hydroxl_matvec_f32_nr4_simd(
+    device const float* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg) * 4u;
+    if (row0 >= pc.m_rows) return;
+    bool h1 = (row0 + 1u < pc.m_rows);
+    bool h2 = (row0 + 2u < pc.m_rows);
+    bool h3 = (row0 + 3u < pc.m_rows);
+    uint k4 = pc.k_cols >> 2;
+    device const float4* x4 = reinterpret_cast<device const float4*>(x);
+    device const float4* r0 = reinterpret_cast<device const float4*>(W + ulong(row0) * pc.k_cols);
+    device const float4* r1 = r0 + k4;
+    device const float4* r2 = r1 + k4;
+    device const float4* r3 = r2 + k4;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint i = lane; i < k4; i += 32u) {
+        float4 xv = x4[i];
+        a0 += dot(r0[i], xv);
+        if (h1) a1 += dot(r1[i], xv);
+        if (h2) a2 += dot(r2[i], xv);
+        if (h3) a3 += dot(r3[i], xv);
+    }
+    uint tail = k4 << 2;
+    if (tail + lane < pc.k_cols) {
+        float xv = x[tail + lane];
+        a0 += W[ulong(row0) * pc.k_cols + tail + lane] * xv;
+        if (h1) a1 += W[ulong(row0 + 1u) * pc.k_cols + tail + lane] * xv;
+        if (h2) a2 += W[ulong(row0 + 2u) * pc.k_cols + tail + lane] * xv;
+        if (h3) a3 += W[ulong(row0 + 3u) * pc.k_cols + tail + lane] * xv;
+    }
+    float t0 = simd_sum(a0);
+    float t1 = h1 ? simd_sum(a1) : 0.0f;
+    float t2 = h2 ? simd_sum(a2) : 0.0f;
+    float t3 = h3 ? simd_sum(a3) : 0.0f;
+    if (lane == 0) {
+        out[row0] = t0;
+        if (h1) out[row0 + 1u] = t1;
+        if (h2) out[row0 + 2u] = t2;
+        if (h3) out[row0 + 3u] = t3;
+    }
+}
+
+kernel void hydroxl_moe_route_topk_warp32(
+    device const float*  router_logits [[buffer(0)]],
+    device uint*         top_experts [[buffer(1)]],
+    device float*        top_weights [[buffer(2)]],
+    constant RouteTopKPC& pc [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint ne = pc.n_experts;
+    uint k_used = min(pc.k_used, ne);
+    float vals[16];
+    uint n_loc = (ne + 31u) >> 5;
+    if (n_loc > 16u) n_loc = 16u;
+
+    float lmax = -INFINITY;
+    for (uint j = 0; j < n_loc; ++j) {
+        uint idx = j * 32u + lane;
+        float v = (idx < ne) ? router_logits[idx] : -INFINITY;
+        vals[j] = v;
+        lmax = max(lmax, v);
+    }
+    float mx = simd_max(lmax);
+
+    float lsum = 0.0f;
+    for (uint j = 0; j < n_loc; ++j) {
+        uint idx = j * 32u + lane;
+        if (idx < ne) {
+            float e = exp(vals[j] - mx);
+            vals[j] = e;
+            lsum += e;
+        } else {
+            vals[j] = -2.0f;
+        }
+    }
+    float inv = 1.0f / max(simd_sum(lsum), 1e-20f);
+    for (uint j = 0; j < n_loc; ++j) {
+        if (j * 32u + lane < ne) vals[j] *= inv;
+    }
+
+    float wsum = 0.0f;
+    float chosen_w[16];
+    uint  chosen_i[16];
+    for (uint slot = 0; slot < k_used; ++slot) {
+        float bv = -1.0f;
+        uint  bi = 0xFFFFFFFFu;
+        uint  bj = 0u;
+        for (uint j = 0; j < n_loc; ++j) {
+            uint idx = j * 32u + lane;
+            if (idx < ne && vals[j] > bv) {
+                bv = vals[j];
+                bi = idx;
+                bj = j;
+            }
+        }
+        float gmax = simd_max(bv);
+        uint cand = (bv == gmax) ? bi : 0xFFFFFFFFu;
+        uint best_idx = simd_min(cand);
+        if (bi == best_idx && bj < n_loc) {
+            vals[bj] = -2.0f;
+        }
+        chosen_w[slot] = gmax;
+        chosen_i[slot] = best_idx;
+        wsum += gmax;
+    }
+    if (lane == 0) {
+        float div = (pc.norm_weights != 0u) ? max(wsum, 6.103515625e-5f) : 1.0f;
+        for (uint slot = 0; slot < k_used; ++slot) {
+            top_experts[slot] = chosen_i[slot];
+            top_weights[slot] = (chosen_w[slot] / div) * pc.weight_scale;
+        }
+    }
+}
+
+kernel void hydroxl_moe_route_topk_warp32_batch(
+    device const float*  router_logits [[buffer(0)]],
+    device uint*         top_experts [[buffer(1)]],
+    device float*        top_weights [[buffer(2)]],
+    constant RouteTopKPC& pc [[buffer(3)]],
+    uint tok  [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint ne = pc.n_experts;
+    uint k_used = min(pc.k_used, ne);
+    device const float* rl = router_logits + ulong(tok) * ulong(ne);
+    float vals[16];
+    uint n_loc = (ne + 31u) >> 5;
+    if (n_loc > 16u) n_loc = 16u;
+
+    float lmax = -INFINITY;
+    for (uint j = 0; j < n_loc; ++j) {
+        uint idx = j * 32u + lane;
+        float v = (idx < ne) ? rl[idx] : -INFINITY;
+        vals[j] = v;
+        lmax = max(lmax, v);
+    }
+    float mx = simd_max(lmax);
+
+    float lsum = 0.0f;
+    for (uint j = 0; j < n_loc; ++j) {
+        uint idx = j * 32u + lane;
+        if (idx < ne) {
+            float e = exp(vals[j] - mx);
+            vals[j] = e;
+            lsum += e;
+        } else {
+            vals[j] = -2.0f;
+        }
+    }
+    float inv = 1.0f / max(simd_sum(lsum), 1e-20f);
+    for (uint j = 0; j < n_loc; ++j) {
+        if (j * 32u + lane < ne) vals[j] *= inv;
+    }
+
+    float wsum = 0.0f;
+    float chosen_w[16];
+    uint  chosen_i[16];
+    for (uint slot = 0; slot < k_used; ++slot) {
+        float bv = -1.0f;
+        uint  bi = 0xFFFFFFFFu;
+        uint  bj = 0u;
+        for (uint j = 0; j < n_loc; ++j) {
+            uint idx = j * 32u + lane;
+            if (idx < ne && vals[j] > bv) {
+                bv = vals[j];
+                bi = idx;
+                bj = j;
+            }
+        }
+        float gmax = simd_max(bv);
+        uint cand = (bv == gmax) ? bi : 0xFFFFFFFFu;
+        uint best_idx = simd_min(cand);
+        if (bi == best_idx && bj < n_loc) vals[bj] = -2.0f;
+        chosen_w[slot] = gmax;
+        chosen_i[slot] = best_idx;
+        wsum += gmax;
+    }
+    if (lane == 0) {
+        uint base = tok * k_used;
+        float div = (pc.norm_weights != 0u) ? max(wsum, 6.103515625e-5f) : 1.0f;
+        for (uint slot = 0; slot < k_used; ++slot) {
+            top_experts[base + slot] = chosen_i[slot];
+            top_weights[base + slot] = (chosen_w[slot] / div) * pc.weight_scale;
+        }
+    }
+}
+
+kernel void hydroxl_moe_decode_gate_up_swiglu_nr2(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     x [[buffer(1)]],
+    device float*           moe_act [[buffer(2)]],
+    device const uint*      top_experts [[buffer(3)]],
+    constant MoeDecodeFusedPC& pc [[buffer(4)]],
+    device const uchar*     W_up [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    uint tid = tid2.x;
+    threadgroup float shmem_lut[16];
+    if (tid < 16u) shmem_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row0 = (tgid.x * 4u + sg) * 2u;
+    uint slot = tgid.y;
+    if (row0 >= pc.n_ff) return;
+    bool has1 = (row0 + 1u < pc.n_ff);
+
+    uint eid = top_experts[slot];
+    device const uchar* g0 = W    + pc.gate_offset + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.gate_row_bytes;
+    device const uchar* u0 = W_up + pc.up_offset   + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.up_row_bytes;
+    device const uchar* g1 = has1 ? (g0 + pc.gate_row_bytes) : g0;
+    device const uchar* u1 = has1 ? (u0 + pc.up_row_bytes)   : u0;
+
+    float ga0 = 0.0f, ua0 = 0.0f, ga1 = 0.0f, ua1 = 0.0f;
+    if (pc.gate_qtype == 23u && pc.up_qtype == 23u) {
+        uint nb = pc.k_cols >> 8;
+        uint sub = lane >> 2, r = lane & 3u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + sub * 32u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 16u);
+            ulong off = ulong(b) * 136ul;
+            ga0 += dot_iq4xs_lane_tg(g0 + off, xlo, xhi, sub, r, shmem_lut);
+            ua0 += dot_iq4xs_lane_tg(u0 + off, xlo, xhi, sub, r, shmem_lut);
+            if (has1) {
+                ga1 += dot_iq4xs_lane_tg(g1 + off, xlo, xhi, sub, r, shmem_lut);
+                ua1 += dot_iq4xs_lane_tg(u1 + off, xlo, xhi, sub, r, shmem_lut);
+            }
+        }
+    } else if (pc.gate_qtype == 12u && pc.up_qtype == 12u) {
+        uint nb = pc.k_cols >> 8;
+        uint chunk = lane >> 3, r = lane & 7u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 32u);
+            ulong off = ulong(b) * 144ul;
+            ga0 += dot_q4k_lane(g0 + off, xlo, xhi, chunk, r);
+            ua0 += dot_q4k_lane(u0 + off, xlo, xhi, chunk, r);
+            if (has1) {
+                ga1 += dot_q4k_lane(g1 + off, xlo, xhi, chunk, r);
+                ua1 += dot_q4k_lane(u1 + off, xlo, xhi, chunk, r);
+            }
+        }
+    } else if (pc.gate_qtype == 13u && pc.up_qtype == 13u) {
+        uint nb = pc.k_cols >> 8;
+        uint chunk = lane >> 3, r = lane & 7u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 32u);
+            ulong off = ulong(b) * 176ul;
+            ga0 += dot_q5k_lane(g0 + off, xlo, xhi, chunk, r);
+            ua0 += dot_q5k_lane(u0 + off, xlo, xhi, chunk, r);
+            if (has1) {
+                ga1 += dot_q5k_lane(g1 + off, xlo, xhi, chunk, r);
+                ua1 += dot_q5k_lane(u1 + off, xlo, xhi, chunk, r);
+            }
+        }
+    } else {
+        ga0 = dot_any_row(pc.gate_qtype, g0, x, pc.k_cols, lane);
+        ua0 = dot_any_row(pc.up_qtype,   u0, x, pc.k_cols, lane);
+        if (has1) {
+            ga1 = dot_any_row(pc.gate_qtype, g1, x, pc.k_cols, lane);
+            ua1 = dot_any_row(pc.up_qtype,   u1, x, pc.k_cols, lane);
+        }
+    }
+    float gt0 = simd_sum(ga0), ut0 = simd_sum(ua0);
+    float gt1 = has1 ? simd_sum(ga1) : 0.0f;
+    float ut1 = has1 ? simd_sum(ua1) : 0.0f;
+    if (lane == 0) {
+        ulong base = ulong(slot) * ulong(pc.n_ff);
+        moe_act[base + row0] = (gt0 / (1.0f + exp(-gt0))) * ut0;
+        if (has1) moe_act[base + row0 + 1u] = (gt1 / (1.0f + exp(-gt1))) * ut1;
+    }
+}
+
+kernel void hydroxl_moe_decode_down_nr2(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     moe_act [[buffer(1)]],
+    device float*           moe_out [[buffer(2)]],
+    device const uint*      top_experts [[buffer(3)]],
+    constant MoeGroupedDownPC& pc [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    uint tid = tid2.x;
+    threadgroup float shmem_lut[16];
+    if (tid < 16u) shmem_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row0 = (tgid.x * 4u + sg) * 2u;
+    uint slot = tgid.y;
+    if (row0 >= pc.m_rows) return;
+    bool has1 = (row0 + 1u < pc.m_rows);
+    uint eid = top_experts[slot];
+    device const uchar* r0 = W + pc.byte_offset + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.row_bytes;
+    device const uchar* r1 = has1 ? (r0 + pc.row_bytes) : r0;
+    device const float* x = moe_act + ulong(slot) * ulong(pc.k_cols);
+
+    float a0 = 0.0f, a1 = 0.0f;
+    if (pc.qtype == 23u) {
+        uint nb = pc.k_cols >> 8;
+        uint sub = lane >> 2, r = lane & 3u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + sub * 32u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 16u);
+            ulong off = ulong(b) * 136ul;
+            a0 += dot_iq4xs_lane_tg(r0 + off, xlo, xhi, sub, r, shmem_lut);
+            if (has1) a1 += dot_iq4xs_lane_tg(r1 + off, xlo, xhi, sub, r, shmem_lut);
+        }
+    } else if (pc.qtype == 12u) {
+        uint nb = pc.k_cols >> 8;
+        uint chunk = lane >> 3, r = lane & 7u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 32u);
+            ulong off = ulong(b) * 144ul;
+            a0 += dot_q4k_lane(r0 + off, xlo, xhi, chunk, r);
+            if (has1) a1 += dot_q4k_lane(r1 + off, xlo, xhi, chunk, r);
+        }
+    } else if (pc.qtype == 13u) {
+        uint nb = pc.k_cols >> 8;
+        uint chunk = lane >> 3, r = lane & 7u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 32u);
+            ulong off = ulong(b) * 176ul;
+            a0 += dot_q5k_lane(r0 + off, xlo, xhi, chunk, r);
+            if (has1) a1 += dot_q5k_lane(r1 + off, xlo, xhi, chunk, r);
+        }
+    } else if (pc.qtype == 8u) {
+        uint nb = pc.k_cols >> 5;
+        uint blk_g = lane >> 3, sub = (lane & 7u) * 4u;
+        for (uint b = blk_g; b < nb; b += 4u) {
+            float4 xv = *(device const float4*)(x + b * 32u + sub);
+            ulong off = ulong(b) * 34ul;
+            device const uchar* b0 = r0 + off;
+            device const char* q0 = reinterpret_cast<device const char*>(b0 + 2u + sub);
+            a0 += float(as_type<half>(read_u16_a(b0))) * (float(q0[0])*xv.x + float(q0[1])*xv.y + float(q0[2])*xv.z + float(q0[3])*xv.w);
+            if (has1) {
+                device const uchar* b1 = r1 + off;
+                device const char* q1 = reinterpret_cast<device const char*>(b1 + 2u + sub);
+                a1 += float(as_type<half>(read_u16_a(b1))) * (float(q1[0])*xv.x + float(q1[1])*xv.y + float(q1[2])*xv.z + float(q1[3])*xv.w);
+            }
+        }
+    } else {
+        a0 = dot_any_row(pc.qtype, r0, x, pc.k_cols, lane);
+        if (has1) a1 = dot_any_row(pc.qtype, r1, x, pc.k_cols, lane);
+    }
+    float t0 = simd_sum(a0);
+    float t1 = has1 ? simd_sum(a1) : 0.0f;
+    if (lane == 0) {
+        ulong base = ulong(slot) * ulong(pc.m_rows);
+        moe_out[base + row0] = t0;
+        if (has1) moe_out[base + row0 + 1u] = t1;
+    }
+}
+
+kernel void hydroxl_moe_build_expert_groups_par(
+    device const uint*  top_experts [[buffer(0)]],
+    device uint*        expert_counts [[buffer(1)]],
+    device uint*        expert_offsets [[buffer(2)]],
+    device uint*        grouped_tok [[buffer(3)]],
+    device uint*        tok_pair_offset [[buffer(4)]],
+    constant MoeGroupBuildPC& pc [[buffer(5)]],
+    device uint*        active_experts [[buffer(6)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup atomic_uint counts_sh[512];
+    threadgroup atomic_uint cursors_sh[512];
+    threadgroup uint offsets_sh[512];
+
+    uint ne = min(pc.n_experts, 512u);
+    for (uint e = tid; e < ne; e += tg_size) {
+        atomic_store_explicit(&counts_sh[e], 0u, memory_order_relaxed);
+        atomic_store_explicit(&cursors_sh[e], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_pairs = pc.batch_n * pc.k_used;
+    for (uint i = tid; i < n_pairs; i += tg_size) {
+        uint eid = top_experts[i];
+        if (eid < ne) atomic_fetch_add_explicit(&counts_sh[eid], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        uint acc = 0u;
+        uint n_act = 0u;
+        for (uint e = 0; e < ne; ++e) {
+            uint c = atomic_load_explicit(&counts_sh[e], memory_order_relaxed);
+            offsets_sh[e] = acc;
+            expert_offsets[e] = acc;
+            expert_counts[e] = c;
+            if (c > 0u) active_experts[n_act++] = e;
+            acc += c;
+        }
+        for (uint i = n_act; i < ne; ++i) active_experts[i] = 0xFFFFFFFFu;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint pidx = tid; pidx < n_pairs; pidx += tg_size) {
+        uint eid = top_experts[pidx];
+        if (eid < ne) {
+            uint rel = atomic_fetch_add_explicit(&cursors_sh[eid], 1u, memory_order_relaxed);
+            uint pos = offsets_sh[eid] + rel;
+            grouped_tok[pos] = pidx / pc.k_used;
+            tok_pair_offset[pidx] = pos;
+        } else {
+            tok_pair_offset[pidx] = 0u;
+        }
+    }
+}
+
+inline void load_iq4xs_w_tg(device const uchar* blk, uint sub, uint r,
+                            threadgroup const float* shmem_lut,
+                            thread float4& wlo, thread float4& whi) {
+    float d = float(as_type<half>(read_u16_a(blk)));
+    ushort sh = read_u16_a(blk + 2u);
+    uchar  sl = blk[4u + (sub >> 1)];
+    float dl = d * float((int((sl >> (4u * (sub & 1u))) & 0xFu) | (int((sh >> (2u * sub)) & 3u) << 4)) - 32);
+    uint q4 = read_u32_a(blk + 8u + sub * 16u + r * 4u);
+    wlo = float4(shmem_lut[q4 & 0xFu], shmem_lut[(q4>>8)&0xFu], shmem_lut[(q4>>16)&0xFu], shmem_lut[(q4>>24)&0xFu]) * dl;
+    whi = float4(shmem_lut[(q4>>4)&0xFu], shmem_lut[(q4>>12)&0xFu], shmem_lut[(q4>>20)&0xFu], shmem_lut[(q4>>28)&0xFu]) * dl;
+}
+
+kernel void hydroxl_moe_grouped_gate_up_swiglu_tc8(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     normed [[buffer(1)]],
+    device const uint*      expert_counts [[buffer(2)]],
+    device const uint*      expert_offsets [[buffer(3)]],
+    device const uint*      grouped_tok [[buffer(4)]],
+    device float*           moe_act [[buffer(5)]],
+    constant MoeGroupedFusedPC& pc [[buffer(6)]],
+    device const uchar*     W_up [[buffer(7)]],
+    device const uint*      active_experts [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    (void)active_experts;
+    uint tid = tid2.x;
+    threadgroup float shmem_lut[16];
+    if (tid < 16u) shmem_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint eid = tgid.y;
+    uint cnt = expert_counts[eid];
+    if (cnt == 0u) return;
+    uint row0 = (tgid.x * 4u + sg) * 2u;
+    if (row0 >= pc.n_ff) return;
+    bool has1 = (row0 + 1u < pc.n_ff);
+
+    uint exp_off = expert_offsets[eid];
+    device const uchar* g0 = W    + pc.gate_offset + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.gate_row_bytes;
+    device const uchar* u0 = W_up + pc.up_offset   + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.up_row_bytes;
+    device const uchar* g1 = has1 ? (g0 + pc.gate_row_bytes) : g0;
+    device const uchar* u1 = has1 ? (u0 + pc.up_row_bytes)   : u0;
+
+    for (uint base_c = 0; base_c < cnt; base_c += 8u) {
+        uint tc = min(8u, cnt - base_c);
+        uint toks[8];
+        for (uint c = 0; c < tc; ++c) toks[c] = grouped_tok[exp_off + base_c + c];
+
+        float ga0[8] = {0,0,0,0,0,0,0,0}, ua0[8] = {0,0,0,0,0,0,0,0};
+        float ga1[8] = {0,0,0,0,0,0,0,0}, ua1[8] = {0,0,0,0,0,0,0,0};
+
+        if (pc.gate_qtype == 23u && pc.up_qtype == 23u) {
+            uint nb = pc.k_cols >> 8;
+            uint sub = lane >> 2, r = lane & 3u;
+            for (uint b = 0; b < nb; ++b) {
+                ulong off = ulong(b) * 136ul;
+                float4 gw0l, gw0h, uw0l, uw0h, gw1l, gw1h, uw1l, uw1h;
+                load_iq4xs_w_tg(g0 + off, sub, r, shmem_lut, gw0l, gw0h);
+                load_iq4xs_w_tg(u0 + off, sub, r, shmem_lut, uw0l, uw0h);
+                if (has1) {
+                    load_iq4xs_w_tg(g1 + off, sub, r, shmem_lut, gw1l, gw1h);
+                    load_iq4xs_w_tg(u1 + off, sub, r, shmem_lut, uw1l, uw1h);
+                }
+                uint xoff = b * 256u + sub * 32u + r * 4u;
+                for (uint c = 0; c < tc; ++c) {
+                    device const float* xp = normed + ulong(toks[c]) * ulong(pc.k_cols) + xoff;
+                    float4 xlo = *(device const float4*)(xp);
+                    float4 xhi = *(device const float4*)(xp + 16u);
+                    ga0[c] += dot(gw0l, xlo) + dot(gw0h, xhi);
+                    ua0[c] += dot(uw0l, xlo) + dot(uw0h, xhi);
+                    if (has1) {
+                        ga1[c] += dot(gw1l, xlo) + dot(gw1h, xhi);
+                        ua1[c] += dot(uw1l, xlo) + dot(uw1h, xhi);
+                    }
+                }
+            }
+        } else {
+            for (uint c = 0; c < tc; ++c) {
+                device const float* xp = normed + ulong(toks[c]) * ulong(pc.k_cols);
+                ga0[c] = dot_any_row(pc.gate_qtype, g0, xp, pc.k_cols, lane);
+                ua0[c] = dot_any_row(pc.up_qtype,   u0, xp, pc.k_cols, lane);
+                if (has1) {
+                    ga1[c] = dot_any_row(pc.gate_qtype, g1, xp, pc.k_cols, lane);
+                    ua1[c] = dot_any_row(pc.up_qtype,   u1, xp, pc.k_cols, lane);
+                }
+            }
+        }
+
+        for (uint c = 0; c < tc; ++c) {
+            float gs0 = simd_sum(ga0[c]), us0 = simd_sum(ua0[c]);
+            float gs1 = has1 ? simd_sum(ga1[c]) : 0.0f;
+            float us1 = has1 ? simd_sum(ua1[c]) : 0.0f;
+            if (lane == 0) {
+                ulong dst = ulong(exp_off + base_c + c) * ulong(pc.n_ff);
+                moe_act[dst + row0] = (gs0 / (1.0f + exp(-gs0))) * us0;
+                if (has1) moe_act[dst + row0 + 1u] = (gs1 / (1.0f + exp(-gs1))) * us1;
+            }
+        }
+    }
+}
+
+kernel void hydroxl_moe_grouped_down_tc8(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     moe_act [[buffer(1)]],
+    device const uint*      expert_counts [[buffer(2)]],
+    device const uint*      expert_offsets [[buffer(3)]],
+    device float*           moe_out [[buffer(4)]],
+    constant MoeGroupedDownPC& pc [[buffer(5)]],
+    device const uint*      active_experts [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    (void)active_experts;
+    uint tid = tid2.x;
+    threadgroup float shmem_lut[16];
+    if (tid < 16u) shmem_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint eid = tgid.y;
+    uint cnt = expert_counts[eid];
+    if (cnt == 0u) return;
+    uint row0 = (tgid.x * 4u + sg) * 2u;
+    if (row0 >= pc.m_rows) return;
+    bool has1 = (row0 + 1u < pc.m_rows);
+
+    uint exp_off = expert_offsets[eid];
+    device const uchar* r0 = W + pc.byte_offset + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.row_bytes;
+    device const uchar* r1 = has1 ? (r0 + pc.row_bytes) : r0;
+
+    for (uint base_c = 0; base_c < cnt; base_c += 8u) {
+        uint tc = min(8u, cnt - base_c);
+        float a0[8] = {0,0,0,0,0,0,0,0};
+        float a1[8] = {0,0,0,0,0,0,0,0};
+
+        if (pc.qtype == 23u) {
+            uint nb = pc.k_cols >> 8;
+            uint sub = lane >> 2, r = lane & 3u;
+            for (uint b = 0; b < nb; ++b) {
+                ulong off = ulong(b) * 136ul;
+                float4 w0l, w0h, w1l, w1h;
+                load_iq4xs_w_tg(r0 + off, sub, r, shmem_lut, w0l, w0h);
+                if (has1) load_iq4xs_w_tg(r1 + off, sub, r, shmem_lut, w1l, w1h);
+                uint xoff = b * 256u + sub * 32u + r * 4u;
+                for (uint c = 0; c < tc; ++c) {
+                    device const float* xp = moe_act + ulong(exp_off + base_c + c) * ulong(pc.k_cols) + xoff;
+                    float4 xlo = *(device const float4*)(xp);
+                    float4 xhi = *(device const float4*)(xp + 16u);
+                    a0[c] += dot(w0l, xlo) + dot(w0h, xhi);
+                    if (has1) a1[c] += dot(w1l, xlo) + dot(w1h, xhi);
+                }
+            }
+        } else {
+            for (uint c = 0; c < tc; ++c) {
+                device const float* xp = moe_act + ulong(exp_off + base_c + c) * ulong(pc.k_cols);
+                a0[c] = dot_any_row(pc.qtype, r0, xp, pc.k_cols, lane);
+                if (has1) a1[c] = dot_any_row(pc.qtype, r1, xp, pc.k_cols, lane);
+            }
+        }
+
+        for (uint c = 0; c < tc; ++c) {
+            float t0 = simd_sum(a0[c]);
+            float t1 = has1 ? simd_sum(a1[c]) : 0.0f;
+            if (lane == 0) {
+                ulong dst = ulong(exp_off + base_c + c) * ulong(pc.m_rows);
+                moe_out[dst + row0] = t0;
+                if (has1) moe_out[dst + row0 + 1u] = t1;
+            }
+        }
+    }
+}
+
+kernel void hydroxl_gqa_attention_f16kv_online(
+    device const float* q [[buffer(0)]],
+    device const half*  k_cache [[buffer(1)]],
+    device const half*  v_cache [[buffer(2)]],
+    device float*       out [[buffer(3)]],
+    constant AttnF16PC& pc [[buffer(4)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (h >= pc.n_heads) return;
+    uint hd = pc.head_dim;
+    uint kv_h = h / (pc.n_heads / pc.n_kv_heads);
+    ulong layer_stride = ulong(pc.n_kv_heads) * ulong(pc.max_seq_len) * ulong(hd);
+    ulong kv_base = ulong(pc.layer_idx) * layer_stride + ulong(kv_h) * ulong(pc.max_seq_len) * ulong(hd);
+    device const float* qh = q + ulong(h) * ulong(hd);
+
+    // 4 simdgroups split timesteps; each lane holds 4 contiguous dims (8 B half4 coalesced!)
+    // Supports head_dim <= 256 (up to 2 chunks of 128 dims per lane).
+    uint d4_0 = lane * 4u;
+    uint d4_1 = d4_0 + 128u;
+    bool has0 = (d4_0 < hd);
+    bool has1 = (d4_1 < hd);
+    float4 q0 = has0 ? *(device const float4*)(qh + d4_0) : float4(0.0f);
+    float4 q1 = has1 ? *(device const float4*)(qh + d4_1) : float4(0.0f);
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+
+    for (uint t = pc.start_t + sg; t < pc.seq_len; t += 4u) {
+        ulong row_off = kv_base + ulong(t) * ulong(hd);
+        float p_dot = 0.0f;
+        if (has0) {
+            half4 k0 = *(device const half4*)(k_cache + row_off + d4_0);
+            p_dot += dot(q0, float4(k0));
+        }
+        if (has1) {
+            half4 k1 = *(device const half4*)(k_cache + row_off + d4_1);
+            p_dot += dot(q1, float4(k1));
+        }
+        float s = simd_sum(p_dot) * pc.scale;
+        if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+
+        float nm = max(m, s);
+        float alpha = (m == -INFINITY) ? 0.0f : exp(m - nm);
+        float p = exp(s - nm);
+        l = l * alpha + p;
+        if (has0) {
+            half4 v0 = *(device const half4*)(v_cache + row_off + d4_0);
+            acc0 = acc0 * alpha + p * float4(v0);
+        }
+        if (has1) {
+            half4 v1 = *(device const half4*)(v_cache + row_off + d4_1);
+            acc1 = acc1 * alpha + p * float4(v1);
+        }
+        m = nm;
+    }
+
+    threadgroup float m_sh[4];
+    threadgroup float l_sh[4];
+    threadgroup float4 o0_sh[4][32];
+    threadgroup float4 o1_sh[4][32];
+
+    if (lane == 0) { m_sh[sg] = m; l_sh[sg] = l; }
+    o0_sh[sg][lane] = acc0;
+    if (has1) o1_sh[sg][lane] = acc1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+        float gm = max(max(m_sh[0], m_sh[1]), max(m_sh[2], m_sh[3]));
+        float w0 = (l_sh[0] > 0.0f) ? exp(m_sh[0] - gm) : 0.0f;
+        float w1 = (l_sh[1] > 0.0f) ? exp(m_sh[1] - gm) : 0.0f;
+        float w2 = (l_sh[2] > 0.0f) ? exp(m_sh[2] - gm) : 0.0f;
+        float w3 = (l_sh[3] > 0.0f) ? exp(m_sh[3] - gm) : 0.0f;
+        float gl = l_sh[0]*w0 + l_sh[1]*w1 + l_sh[2]*w2 + l_sh[3]*w3;
+        float inv = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        device float* outh = out + ulong(h) * ulong(hd);
+        if (has0) {
+            float4 o = (o0_sh[0][lane]*w0 + o0_sh[1][lane]*w1 + o0_sh[2][lane]*w2 + o0_sh[3][lane]*w3) * inv;
+            *(device float4*)(outh + d4_0) = o;
+        }
+        if (has1) {
+            float4 o = (o1_sh[0][lane]*w0 + o1_sh[1][lane]*w1 + o1_sh[2][lane]*w2 + o1_sh[3][lane]*w3) * inv;
+            *(device float4*)(outh + d4_1) = o;
+        }
+    }
+}
+
+kernel void hydroxl_gqa_attention_f16kv_online_batch(
+    device const float* q [[buffer(0)]],
+    device const half*  k_cache [[buffer(1)]],
+    device const half*  v_cache [[buffer(2)]],
+    device float*       out [[buffer(3)]],
+    constant AttnF16BatchPC& pc [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  sg [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x, tok_idx = tgid.y;
+    if (h >= pc.n_heads || tok_idx >= pc.batch_n) return;
+    uint hd = pc.head_dim;
+    uint q_dim = pc.n_heads * hd;
+    uint kv_h = h / (pc.n_heads / pc.n_kv_heads);
+    uint seq_len = pc.start_pos + tok_idx + 1u;
+    uint start_t = (pc.sliding_window > 0u && seq_len > pc.sliding_window) ? (seq_len - pc.sliding_window) : 0u;
+    ulong layer_stride = ulong(pc.n_kv_heads) * ulong(pc.max_seq_len) * ulong(hd);
+    ulong kv_base = ulong(pc.layer_idx) * layer_stride + ulong(kv_h) * ulong(pc.max_seq_len) * ulong(hd);
+    device const float* qh = q + ulong(tok_idx) * ulong(q_dim) + ulong(h) * ulong(hd);
+
+    uint d4_0 = lane * 4u;
+    uint d4_1 = d4_0 + 128u;
+    bool has0 = (d4_0 < hd);
+    bool has1 = (d4_1 < hd);
+    float4 q0 = has0 ? *(device const float4*)(qh + d4_0) : float4(0.0f);
+    float4 q1 = has1 ? *(device const float4*)(qh + d4_1) : float4(0.0f);
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+
+    for (uint t = start_t + sg; t < seq_len; t += 4u) {
+        ulong row_off = kv_base + ulong(t) * ulong(hd);
+        float p_dot = 0.0f;
+        if (has0) p_dot += dot(q0, float4(*(device const half4*)(k_cache + row_off + d4_0)));
+        if (has1) p_dot += dot(q1, float4(*(device const half4*)(k_cache + row_off + d4_1)));
+        float s = simd_sum(p_dot) * pc.scale;
+        if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+        float nm = max(m, s);
+        float alpha = (m == -INFINITY) ? 0.0f : exp(m - nm);
+        float p = exp(s - nm);
+        l = l * alpha + p;
+        if (has0) acc0 = acc0 * alpha + p * float4(*(device const half4*)(v_cache + row_off + d4_0));
+        if (has1) acc1 = acc1 * alpha + p * float4(*(device const half4*)(v_cache + row_off + d4_1));
+        m = nm;
+    }
+
+    threadgroup float m_sh[4];
+    threadgroup float l_sh[4];
+    threadgroup float4 o0_sh[4][32];
+    threadgroup float4 o1_sh[4][32];
+
+    if (lane == 0) { m_sh[sg] = m; l_sh[sg] = l; }
+    o0_sh[sg][lane] = acc0;
+    if (has1) o1_sh[sg][lane] = acc1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0) {
+        float gm = max(max(m_sh[0], m_sh[1]), max(m_sh[2], m_sh[3]));
+        float w0 = (l_sh[0] > 0.0f) ? exp(m_sh[0] - gm) : 0.0f;
+        float w1 = (l_sh[1] > 0.0f) ? exp(m_sh[1] - gm) : 0.0f;
+        float w2 = (l_sh[2] > 0.0f) ? exp(m_sh[2] - gm) : 0.0f;
+        float w3 = (l_sh[3] > 0.0f) ? exp(m_sh[3] - gm) : 0.0f;
+        float gl = l_sh[0]*w0 + l_sh[1]*w1 + l_sh[2]*w2 + l_sh[3]*w3;
+        float inv = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        device float* outh = out + ulong(tok_idx) * ulong(q_dim) + ulong(h) * ulong(hd);
+        if (has0) {
+            *(device float4*)(outh + d4_0) = (o0_sh[0][lane]*w0 + o0_sh[1][lane]*w1 + o0_sh[2][lane]*w2 + o0_sh[3][lane]*w3) * inv;
+        }
+        if (has1) {
+            *(device float4*)(outh + d4_1) = (o1_sh[0][lane]*w0 + o1_sh[1][lane]*w1 + o1_sh[2][lane]*w2 + o1_sh[3][lane]*w3) * inv;
+        }
+    }
+}
+
+kernel void hydroxl_residual_rmsnorm_simd(
+    device float*       hidden [[buffer(0)]],
+    device const float* proj [[buffer(1)]],
+    device const float* weight [[buffer(2)]],
+    device float*       out [[buffer(3)]],
+    constant RmsPC&     pc [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup float partials[8];
+    float ss = 0.0f;
+    for (uint i = tid; i < pc.n; i += tg_size) {
+        float v = hidden[i] + proj[i];
+        hidden[i] = v;
+        ss += v * v;
+    }
+    float ssum = simd_sum(ss);
+    if (lane == 0) partials[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n_sg = (tg_size + 31u) >> 5;
+    if (sg == 0) {
+        float tot = simd_sum((lane < n_sg) ? partials[lane] : 0.0f);
+        if (lane == 0) partials[0] = rsqrt(tot / float(pc.n) + pc.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = partials[0];
+    for (uint i = tid; i < pc.n; i += tg_size) {
+        out[i] = hidden[i] * inv * weight[i];
+    }
+}
+
+kernel void hydroxl_residual_rmsnorm_simd_batch(
+    device float*       hidden [[buffer(0)]],
+    device const float* proj [[buffer(1)]],
+    device const float* weight [[buffer(2)]],
+    device float*       out [[buffer(3)]],
+    constant RmsBatchPC& pc [[buffer(4)]],
+    uint tok [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    if (tok >= pc.batch_n) return;
+    threadgroup float partials[8];
+    ulong base = ulong(tok) * ulong(pc.n);
+    float ss = 0.0f;
+    for (uint i = tid; i < pc.n; i += tg_size) {
+        float v = hidden[base + i] + proj[base + i];
+        hidden[base + i] = v;
+        ss += v * v;
+    }
+    float ssum = simd_sum(ss);
+    if (lane == 0) partials[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n_sg = (tg_size + 31u) >> 5;
+    if (sg == 0) {
+        float tot = simd_sum((lane < n_sg) ? partials[lane] : 0.0f);
+        if (lane == 0) partials[0] = rsqrt(tot / float(pc.n) + pc.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = partials[0];
+    for (uint i = tid; i < pc.n; i += tg_size) {
+        out[base + i] = hidden[base + i] * inv * weight[i];
+    }
+}
+
+kernel void hydroxl_qmatmul_q8_0_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatmulPC& pc [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    uint row = tgid.x * 4u + sg;
+    if (row >= pc.m_rows) return;
+    uint t_base = tgid.y * 8u;
+    uint t_cnt  = min(8u, pc.batch_n - t_base);
+    device const uchar* row_ptr = W + pc.byte_offset + ulong(row) * pc.row_bytes;
+    uint nb = pc.k_cols >> 5;
+    uint blk_g = lane >> 3, sub = (lane & 7u) * 4u;
+
+    float acc[8] = {0,0,0,0,0,0,0,0};
+    for (uint b = blk_g; b < nb; b += 4u) {
+        device const uchar* blk = row_ptr + ulong(b) * 34ul;
+        float d = float(as_type<half>(read_u16_a(blk)));
+        device const char* q = reinterpret_cast<device const char*>(blk + 2u + sub);
+        float4 w = float4(float(q[0]), float(q[1]), float(q[2]), float(q[3])) * d;
+        uint xoff = b * 32u + sub;
+        for (uint t = 0; t < t_cnt; ++t) {
+            float4 xv = *(device const float4*)(x + ulong(t_base + t) * ulong(pc.k_cols) + xoff);
+            acc[t] += dot(w, xv);
+        }
+    }
+    for (uint t = 0; t < t_cnt; ++t) {
+        float tot = simd_sum(acc[t]);
+        if (lane == 0) out[ulong(t_base + t) * ulong(pc.m_rows) + row] = tot;
+    }
+}
+
+// Helper: vectorized dequantization of 16 contiguous elements starting at k (k % 16 == 0, k + 16 <= k_cols).
+// Respects exact GGUF alignments: 4-byte reads only on 4-byte-aligned blocks (IQ4_XS=136B, Q4_K=144B, Q5_K=176B);
+// 2-byte / byte reads on 2-byte-aligned blocks (Q8_0=34B, Q6_K=210B).
+inline void dequant16_to_half(uint qtype, device const uchar* row_ptr, uint k,
+                              threadgroup const float* iq4_lut, threadgroup half* dst16) {
+    threadgroup half4* d4 = reinterpret_cast<threadgroup half4*>(dst16);
+    if (qtype == 23u) { // IQ4_XS (256 elems, 136 B, 4B aligned)
+        uint b = k >> 8;
+        uint rem = k & 255u;
+        uint sub = rem >> 5;
+        uint hi_sh = (rem & 16u) >> 2; // 0 or 4
+        device const uchar* blk = row_ptr + ulong(b) * 136ul;
+        float d = float(as_type<half>(read_u16_a(blk)));
+        ushort sh = read_u16_a(blk + 2u);
+        uchar  sl = blk[4u + (sub >> 1)];
+        float dl = d * float((int((sl >> (4u * (sub & 1u))) & 0xFu) | (int((sh >> (2u * sub)) & 3u) << 4)) - 32);
+        device const uchar* qs = blk + 8u + sub * 16u;
+        for (uint g = 0; g < 4u; ++g) {
+            uint q4 = read_u32_a(qs + g * 4u) >> hi_sh;
+            d4[g] = half4(float4(iq4_lut[q4 & 0xFu], iq4_lut[(q4 >> 8) & 0xFu],
+                                 iq4_lut[(q4 >> 16) & 0xFu], iq4_lut[(q4 >> 24) & 0xFu]) * dl);
+        }
+        return;
+    }
+    if (qtype == 8u) { // Q8_0 (32 elems, 34 B, 2B aligned - no read_u32_a!)
+        uint b = k >> 5;
+        uint rem = k & 31u;
+        device const uchar* blk = row_ptr + ulong(b) * 34ul;
+        float d = float(as_type<half>(read_u16_a(blk)));
+        device const char* qs = reinterpret_cast<device const char*>(blk + 2u + rem);
+        for (uint g = 0; g < 4u; ++g) {
+            uint j = g * 4u;
+            d4[g] = half4(float4(float(qs[j]), float(qs[j + 1u]), float(qs[j + 2u]), float(qs[j + 3u])) * d);
+        }
+        return;
+    }
+    if (qtype == 12u) { // Q4_K (256 elems, 144 B, 4B aligned)
+        uint b = k >> 8;
+        uint rem = k & 255u;
+        uint chunk = rem >> 6;
+        uint sub = (rem & 63u) >> 5;
+        uint base16 = rem & 16u;
+        device const uchar* blk = row_ptr + ulong(b) * 144ul;
+        float d = float(as_type<half>(read_u16_a(blk)));
+        float dm = float(as_type<half>(read_u16_a(blk + 2u)));
+        uint sc, m;
+        get_scale_min_k4(int(chunk * 2u + sub), blk + 4u, sc, m);
+        float dl = d * float(sc), ml = dm * float(m);
+        device const uchar* qs = blk + 16u + chunk * 32u + base16;
+        uint hi_sh = sub << 2;
+        for (uint g = 0; g < 4u; ++g) {
+            uint q4 = read_u32_a(qs + g * 4u) >> hi_sh;
+            d4[g] = half4(float4(float(q4 & 0xFu), float((q4 >> 8) & 0xFu),
+                                 float((q4 >> 16) & 0xFu), float((q4 >> 24) & 0xFu)) * dl - ml);
+        }
+        return;
+    }
+    if (qtype == 13u) { // Q5_K (256 elems, 176 B, 4B aligned)
+        uint b = k >> 8;
+        uint rem = k & 255u;
+        uint chunk = rem >> 6;
+        uint sub = (rem & 63u) >> 5;
+        uint base16 = rem & 16u;
+        device const uchar* blk = row_ptr + ulong(b) * 176ul;
+        float d = float(as_type<half>(read_u16_a(blk)));
+        float dm = float(as_type<half>(read_u16_a(blk + 2u)));
+        uint sc, m;
+        get_scale_min_k4(int(chunk * 2u + sub), blk + 4u, sc, m);
+        float dl = d * float(sc), ml = dm * float(m);
+        uint bit_sh = chunk * 2u + sub;
+        uint hi_sh = sub << 2;
+        device const uchar* qh = blk + 16u + base16;
+        device const uchar* ql = blk + 48u + chunk * 32u + base16;
+        for (uint g = 0; g < 4u; ++g) {
+            uint q4 = read_u32_a(ql + g * 4u) >> hi_sh;
+            uint h4 = read_u32_a(qh + g * 4u);
+            float v0 = float((q4 & 0xFu)         | (((h4 >> (0u + bit_sh))  & 1u) << 4));
+            float v1 = float(((q4 >> 8) & 0xFu)  | (((h4 >> (8u + bit_sh))  & 1u) << 4));
+            float v2 = float(((q4 >> 16) & 0xFu) | (((h4 >> (16u + bit_sh)) & 1u) << 4));
+            float v3 = float(((q4 >> 24) & 0xFu) | (((h4 >> (24u + bit_sh)) & 1u) << 4));
+            d4[g] = half4(float4(v0, v1, v2, v3) * dl - ml);
+        }
+        return;
+    }
+    if (qtype == 14u) { // Q6_K (256 elems, 210 B, 2B aligned - no read_u32_a!)
+        uint b = k >> 8;
+        uint rem = k & 255u;
+        uint n_half = rem >> 7;
+        uint r128 = rem & 127u;
+        uint qgrp = r128 >> 5;
+        uint base16 = r128 & 16u;
+        device const uchar* blk = row_ptr + ulong(b) * 210ul;
+        device const uchar* ql = blk + n_half * 64u + ((qgrp & 1u) ? 32u : 0u) + base16;
+        device const uchar* qh = blk + 128u + n_half * 32u + base16;
+        device const uchar* sc = blk + 192u + n_half * 8u + qgrp * 2u + (base16 >> 4);
+        float d = float(as_type<half>(read_u16_a(blk + 208u)));
+        float dl = d * float(as_type<char>(sc[0]));
+        uint shift = qgrp * 2u;
+        uint hi_sh = (qgrp >= 2u) ? 4u : 0u;
+        for (uint g = 0; g < 4u; ++g) {
+            uint j = g * 4u;
+            float4 v;
+            v.x = float(int(((ql[j + 0u] >> hi_sh) & 0xFu) | (((qh[j + 0u] >> shift) & 3u) << 4)) - 32);
+            v.y = float(int(((ql[j + 1u] >> hi_sh) & 0xFu) | (((qh[j + 1u] >> shift) & 3u) << 4)) - 32);
+            v.z = float(int(((ql[j + 2u] >> hi_sh) & 0xFu) | (((qh[j + 2u] >> shift) & 3u) << 4)) - 32);
+            v.w = float(int(((ql[j + 3u] >> hi_sh) & 0xFu) | (((qh[j + 3u] >> shift) & 3u) << 4)) - 32);
+            d4[g] = half4(v * dl);
+        }
+        return;
+    }
+    if (qtype == 1u) { // F16
+        device const half* hp = reinterpret_cast<device const half*>(row_ptr) + k;
+        d4[0] = *(device const half4*)(hp + 0u);
+        d4[1] = *(device const half4*)(hp + 4u);
+        d4[2] = *(device const half4*)(hp + 8u);
+        d4[3] = *(device const half4*)(hp + 12u);
+        return;
+    }
+    // F32
+    device const float* fp = reinterpret_cast<device const float*>(row_ptr) + k;
+    d4[0] = half4(*(device const float4*)(fp + 0u));
+    d4[1] = half4(*(device const float4*)(fp + 4u));
+    d4[2] = half4(*(device const float4*)(fp + 8u));
+    d4[3] = half4(*(device const float4*)(fp + 12u));
+}
+
+// Hardware simdgroup_matrix 64x32 MMA quantized matmul (single-buffered, 64B-aligned B_sh)
+// Grid: (ceil(m_rows / 64), ceil(batch_n / 32), 1), threads = (128, 1, 1)
+kernel void hydroxl_qmatmul_mma_64x32(
+    device const uchar* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatmulPC& pc [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]])
+{
+    uint tid = tid2.x;
+    threadgroup float iq4_lut[16];
+    threadgroup half  A_sh[64 * 32]; // 4 KiB [64 rows, 32 k]
+    threadgroup half  B_sh[32 * 32]; // 2 KiB [32 k, 32 tokens] (64 B power-of-2 aligned)
+    threadgroup float C_tmp[4][64];  // 1 KiB tail tile scratch
+
+    if (tid < 16u) iq4_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row_base = tgid.x * 64u;
+    uint tok_base = tgid.y * 32u;
+
+    simdgroup_float8x8 acc[2][4];
+    for (uint mi = 0u; mi < 2u; ++mi) {
+        for (uint ni = 0u; ni < 4u; ++ni) {
+            acc[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    uint w_row_loc = tid >> 1;          // 0..63
+    uint w_k_half  = (tid & 1u) * 16u;  // 0 or 16
+    uint w_row = row_base + w_row_loc;
+    bool w_valid = (w_row < pc.m_rows);
+    device const uchar* w_ptr = w_valid ? (W + pc.byte_offset + ulong(w_row) * pc.row_bytes) : W;
+
+    uint sg_row = sg * 16u;
+    for (uint k0 = 0u; k0 < pc.k_cols; k0 += 32u) {
+        threadgroup half* a_dst = A_sh + w_row_loc * 32u + w_k_half;
+        if (w_valid && (k0 + w_k_half + 16u <= pc.k_cols)) {
+            dequant16_to_half(pc.qtype, w_ptr, k0 + w_k_half, iq4_lut, a_dst);
+        } else {
+            for (uint j = 0; j < 16u; ++j) a_dst[j] = half(0.0f);
+        }
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
+            uint t_loc = idx >> 5;
+            uint k_loc = idx & 31u;
+            uint t_g = tok_base + t_loc;
+            uint k_g = k0 + k_loc;
+            half hv = (t_g < pc.batch_n && k_g < pc.k_cols)
+                          ? half(X[ulong(t_g) * ulong(pc.k_cols) + k_g])
+                          : half(0.0f);
+            B_sh[k_loc * 32u + t_loc] = hv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 4u; ++kk) {
+            simdgroup_half8x8 a0, a1;
+            simdgroup_load(a0, A_sh + (sg_row + 0u) * 32u + kk * 8u, 32ul);
+            simdgroup_load(a1, A_sh + (sg_row + 8u) * 32u + kk * 8u, 32ul);
+            for (uint ni = 0u; ni < 4u; ++ni) {
+                simdgroup_half8x8 b;
+                simdgroup_load(b, B_sh + (kk * 8u) * 32u + ni * 8u, 32ul);
+                simdgroup_multiply_accumulate(acc[0][ni], a0, b, acc[0][ni]);
+                simdgroup_multiply_accumulate(acc[1][ni], a1, b, acc[1][ni]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint sg_row_g = row_base + sg * 16u;
+    bool full_tile = (row_base + 64u <= pc.m_rows) && (tok_base + 32u <= pc.batch_n);
+    if (full_tile) {
+        for (uint mi = 0; mi < 2u; ++mi) {
+            for (uint ni = 0; ni < 4u; ++ni) {
+                device float* dst = out + ulong(tok_base + ni * 8u) * ulong(pc.m_rows) + (sg_row_g + mi * 8u);
+                simdgroup_store(acc[mi][ni], dst, ulong(pc.m_rows), ulong2(0, 0), true);
+            }
+        }
+    } else {
+        uint lane = tid & 31u;
+        for (uint mi = 0u; mi < 2u; ++mi) {
+            for (uint ni = 0u; ni < 4u; ++ni) {
+                if (tok_base + ni * 8u >= pc.batch_n) continue;
+                simdgroup_store(acc[mi][ni], C_tmp[sg], 8ul, ulong2(0, 0), false);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = lane; i < 64u; i += 32u) {
+                    uint lr = i >> 3;
+                    uint lt = i & 7u;
+                    uint gr = sg_row_g + mi * 8u + lr;
+                    uint gt = tok_base + ni * 8u + lt;
+                    if (gr < pc.m_rows && gt < pc.batch_n) {
+                        out[ulong(gt) * ulong(pc.m_rows) + gr] = C_tmp[sg][i];
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Phase 39 Finalization Kernels:
+//   - NR0=4 decode matvecs (Q8_0, Q4_K, Q5_K)
+//   - NR0=4 fused MoE decode gate+up+SwiGLU and down
+//   - Active-expert double-buffered simdgroup_matrix grouped MoE prefill
+//   - Cross-layer fused MoE reduce + residual + next RMSNorm (single & batch)
+// =========================================================================
+
+kernel void hydroxl_qmatvec_q8_0_nr4_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg) * 4u;
+    if (row0 >= pc.m_rows) return;
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = r0 + pc.row_bytes;
+    device const uchar* r2 = r1 + pc.row_bytes;
+    device const uchar* r3 = r2 + pc.row_bytes;
+
+    uint nb = pc.k_cols >> 5;
+    uint blk_g = lane >> 3;
+    uint sub   = (lane & 7u) * 4u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = blk_g; b < nb; b += 4u) {
+        float4 xv = *(device const float4*)(x + b * 32u + sub);
+        ulong off = ulong(b) * 34ul;
+        device const uchar* b0 = r0 + off;
+        device const char* q0 = reinterpret_cast<device const char*>(b0 + 2u + sub);
+        a0 += float(as_type<half>(read_u16_a(b0))) * (float(q0[0])*xv.x + float(q0[1])*xv.y + float(q0[2])*xv.z + float(q0[3])*xv.w);
+        if (row0 + 1u < pc.m_rows) {
+            device const uchar* b1 = r1 + off;
+            device const char* q1 = reinterpret_cast<device const char*>(b1 + 2u + sub);
+            a1 += float(as_type<half>(read_u16_a(b1))) * (float(q1[0])*xv.x + float(q1[1])*xv.y + float(q1[2])*xv.z + float(q1[3])*xv.w);
+        }
+        if (row0 + 2u < pc.m_rows) {
+            device const uchar* b2 = r2 + off;
+            device const char* q2 = reinterpret_cast<device const char*>(b2 + 2u + sub);
+            a2 += float(as_type<half>(read_u16_a(b2))) * (float(q2[0])*xv.x + float(q2[1])*xv.y + float(q2[2])*xv.z + float(q2[3])*xv.w);
+        }
+        if (row0 + 3u < pc.m_rows) {
+            device const uchar* b3 = r3 + off;
+            device const char* q3 = reinterpret_cast<device const char*>(b3 + 2u + sub);
+            a3 += float(as_type<half>(read_u16_a(b3))) * (float(q3[0])*xv.x + float(q3[1])*xv.y + float(q3[2])*xv.z + float(q3[3])*xv.w);
+        }
+    }
+    float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
+    if (lane == 0) {
+        out[row0 + 0u] = t0;
+        if (row0 + 1u < pc.m_rows) out[row0 + 1u] = t1;
+        if (row0 + 2u < pc.m_rows) out[row0 + 2u] = t2;
+        if (row0 + 3u < pc.m_rows) out[row0 + 3u] = t3;
+    }
+}
+
+kernel void hydroxl_qmatvec_q4k_nr4_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg) * 4u;
+    if (row0 >= pc.m_rows) return;
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = r0 + pc.row_bytes;
+    device const uchar* r2 = r1 + pc.row_bytes;
+    device const uchar* r3 = r2 + pc.row_bytes;
+
+    uint nb = pc.k_cols >> 8;
+    uint chunk = lane >> 3, r = lane & 7u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+        float4 xlo = *(device const float4*)(xp);
+        float4 xhi = *(device const float4*)(xp + 32u);
+        ulong off = ulong(b) * 144ul;
+        a0 += dot_q4k_lane(r0 + off, xlo, xhi, chunk, r);
+        if (row0 + 1u < pc.m_rows) a1 += dot_q4k_lane(r1 + off, xlo, xhi, chunk, r);
+        if (row0 + 2u < pc.m_rows) a2 += dot_q4k_lane(r2 + off, xlo, xhi, chunk, r);
+        if (row0 + 3u < pc.m_rows) a3 += dot_q4k_lane(r3 + off, xlo, xhi, chunk, r);
+    }
+    float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
+    if (lane == 0) {
+        out[row0 + 0u] = t0;
+        if (row0 + 1u < pc.m_rows) out[row0 + 1u] = t1;
+        if (row0 + 2u < pc.m_rows) out[row0 + 2u] = t2;
+        if (row0 + 3u < pc.m_rows) out[row0 + 3u] = t3;
+    }
+}
+
+kernel void hydroxl_qmatvec_q5k_nr4_simd(
+    device const uchar* W [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float*       out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]],
+    device const uint*  top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tgid * 4u + sg) * 4u;
+    if (row0 >= pc.m_rows) return;
+    device const uchar* r0 = compute_matvec_row_ptr(W, pc, top_experts, row0);
+    device const uchar* r1 = r0 + pc.row_bytes;
+    device const uchar* r2 = r1 + pc.row_bytes;
+    device const uchar* r3 = r2 + pc.row_bytes;
+
+    uint nb = pc.k_cols >> 8;
+    uint chunk = lane >> 3, r = lane & 7u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+        float4 xlo = *(device const float4*)(xp);
+        float4 xhi = *(device const float4*)(xp + 32u);
+        ulong off = ulong(b) * 176ul;
+        a0 += dot_q5k_lane(r0 + off, xlo, xhi, chunk, r);
+        if (row0 + 1u < pc.m_rows) a1 += dot_q5k_lane(r1 + off, xlo, xhi, chunk, r);
+        if (row0 + 2u < pc.m_rows) a2 += dot_q5k_lane(r2 + off, xlo, xhi, chunk, r);
+        if (row0 + 3u < pc.m_rows) a3 += dot_q5k_lane(r3 + off, xlo, xhi, chunk, r);
+    }
+    float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
+    if (lane == 0) {
+        out[row0 + 0u] = t0;
+        if (row0 + 1u < pc.m_rows) out[row0 + 1u] = t1;
+        if (row0 + 2u < pc.m_rows) out[row0 + 2u] = t2;
+        if (row0 + 3u < pc.m_rows) out[row0 + 3u] = t3;
+    }
+}
+
+kernel void hydroxl_moe_decode_gate_up_swiglu_nr4(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     x [[buffer(1)]],
+    device float*           moe_act [[buffer(2)]],
+    device const uint*      top_experts [[buffer(3)]],
+    constant MoeDecodeFusedPC& pc [[buffer(4)]],
+    device const uchar*     W_up [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    uint tid = tid2.x;
+    threadgroup float shmem_lut[16];
+    if (tid < 16u) shmem_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row0 = (tgid.x * 4u + sg) * 4u;
+    uint slot = tgid.y;
+    if (row0 >= pc.n_ff) return;
+    bool h1 = (row0 + 1u < pc.n_ff);
+    bool h2 = (row0 + 2u < pc.n_ff);
+    bool h3 = (row0 + 3u < pc.n_ff);
+
+    uint eid = top_experts[slot];
+    device const uchar* g0 = W    + pc.gate_offset + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.gate_row_bytes;
+    device const uchar* u0 = W_up + pc.up_offset   + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.up_row_bytes;
+    device const uchar* g1 = h1 ? (g0 + pc.gate_row_bytes) : g0;
+    device const uchar* u1 = h1 ? (u0 + pc.up_row_bytes)   : u0;
+    device const uchar* g2 = h2 ? (g1 + pc.gate_row_bytes) : g0;
+    device const uchar* u2 = h2 ? (u1 + pc.up_row_bytes)   : u0;
+    device const uchar* g3 = h3 ? (g2 + pc.gate_row_bytes) : g0;
+    device const uchar* u3 = h3 ? (u2 + pc.up_row_bytes)   : u0;
+
+    float ga0 = 0.0f, ua0 = 0.0f, ga1 = 0.0f, ua1 = 0.0f;
+    float ga2 = 0.0f, ua2 = 0.0f, ga3 = 0.0f, ua3 = 0.0f;
+    if (pc.gate_qtype == 23u && pc.up_qtype == 23u) {
+        uint nb = pc.k_cols >> 8;
+        uint sub = lane >> 2, r = lane & 3u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + sub * 32u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 16u);
+            ulong off = ulong(b) * 136ul;
+            ga0 += dot_iq4xs_lane_tg(g0 + off, xlo, xhi, sub, r, shmem_lut);
+            ua0 += dot_iq4xs_lane_tg(u0 + off, xlo, xhi, sub, r, shmem_lut);
+            if (h1) { ga1 += dot_iq4xs_lane_tg(g1 + off, xlo, xhi, sub, r, shmem_lut); ua1 += dot_iq4xs_lane_tg(u1 + off, xlo, xhi, sub, r, shmem_lut); }
+            if (h2) { ga2 += dot_iq4xs_lane_tg(g2 + off, xlo, xhi, sub, r, shmem_lut); ua2 += dot_iq4xs_lane_tg(u2 + off, xlo, xhi, sub, r, shmem_lut); }
+            if (h3) { ga3 += dot_iq4xs_lane_tg(g3 + off, xlo, xhi, sub, r, shmem_lut); ua3 += dot_iq4xs_lane_tg(u3 + off, xlo, xhi, sub, r, shmem_lut); }
+        }
+    } else if (pc.gate_qtype == 12u && pc.up_qtype == 12u) {
+        uint nb = pc.k_cols >> 8;
+        uint chunk = lane >> 3, r = lane & 7u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 32u);
+            ulong off = ulong(b) * 144ul;
+            ga0 += dot_q4k_lane(g0 + off, xlo, xhi, chunk, r);
+            ua0 += dot_q4k_lane(u0 + off, xlo, xhi, chunk, r);
+            if (h1) { ga1 += dot_q4k_lane(g1 + off, xlo, xhi, chunk, r); ua1 += dot_q4k_lane(u1 + off, xlo, xhi, chunk, r); }
+            if (h2) { ga2 += dot_q4k_lane(g2 + off, xlo, xhi, chunk, r); ua2 += dot_q4k_lane(u2 + off, xlo, xhi, chunk, r); }
+            if (h3) { ga3 += dot_q4k_lane(g3 + off, xlo, xhi, chunk, r); ua3 += dot_q4k_lane(u3 + off, xlo, xhi, chunk, r); }
+        }
+    } else if (pc.gate_qtype == 13u && pc.up_qtype == 13u) {
+        uint nb = pc.k_cols >> 8;
+        uint chunk = lane >> 3, r = lane & 7u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 32u);
+            ulong off = ulong(b) * 176ul;
+            ga0 += dot_q5k_lane(g0 + off, xlo, xhi, chunk, r);
+            ua0 += dot_q5k_lane(u0 + off, xlo, xhi, chunk, r);
+            if (h1) { ga1 += dot_q5k_lane(g1 + off, xlo, xhi, chunk, r); ua1 += dot_q5k_lane(u1 + off, xlo, xhi, chunk, r); }
+            if (h2) { ga2 += dot_q5k_lane(g2 + off, xlo, xhi, chunk, r); ua2 += dot_q5k_lane(u2 + off, xlo, xhi, chunk, r); }
+            if (h3) { ga3 += dot_q5k_lane(g3 + off, xlo, xhi, chunk, r); ua3 += dot_q5k_lane(u3 + off, xlo, xhi, chunk, r); }
+        }
+    } else {
+        ga0 = dot_any_row(pc.gate_qtype, g0, x, pc.k_cols, lane); ua0 = dot_any_row(pc.up_qtype, u0, x, pc.k_cols, lane);
+        if (h1) { ga1 = dot_any_row(pc.gate_qtype, g1, x, pc.k_cols, lane); ua1 = dot_any_row(pc.up_qtype, u1, x, pc.k_cols, lane); }
+        if (h2) { ga2 = dot_any_row(pc.gate_qtype, g2, x, pc.k_cols, lane); ua2 = dot_any_row(pc.up_qtype, u2, x, pc.k_cols, lane); }
+        if (h3) { ga3 = dot_any_row(pc.gate_qtype, g3, x, pc.k_cols, lane); ua3 = dot_any_row(pc.up_qtype, u3, x, pc.k_cols, lane); }
+    }
+    float gt0 = simd_sum(ga0), ut0 = simd_sum(ua0);
+    float gt1 = h1 ? simd_sum(ga1) : 0.0f, ut1 = h1 ? simd_sum(ua1) : 0.0f;
+    float gt2 = h2 ? simd_sum(ga2) : 0.0f, ut2 = h2 ? simd_sum(ua2) : 0.0f;
+    float gt3 = h3 ? simd_sum(ga3) : 0.0f, ut3 = h3 ? simd_sum(ua3) : 0.0f;
+    if (lane == 0) {
+        ulong base = ulong(slot) * ulong(pc.n_ff);
+        moe_act[base + row0 + 0u] = (gt0 / (1.0f + exp(-gt0))) * ut0;
+        if (h1) moe_act[base + row0 + 1u] = (gt1 / (1.0f + exp(-gt1))) * ut1;
+        if (h2) moe_act[base + row0 + 2u] = (gt2 / (1.0f + exp(-gt2))) * ut2;
+        if (h3) moe_act[base + row0 + 3u] = (gt3 / (1.0f + exp(-gt3))) * ut3;
+    }
+}
+
+kernel void hydroxl_moe_decode_down_nr4(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     moe_act [[buffer(1)]],
+    device float*           moe_out [[buffer(2)]],
+    device const uint*      top_experts [[buffer(3)]],
+    constant MoeGroupedDownPC& pc [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    uint tid = tid2.x;
+    threadgroup float shmem_lut[16];
+    if (tid < 16u) shmem_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row0 = (tgid.x * 4u + sg) * 4u;
+    uint slot = tgid.y;
+    if (row0 >= pc.m_rows) return;
+    bool h1 = (row0 + 1u < pc.m_rows);
+    bool h2 = (row0 + 2u < pc.m_rows);
+    bool h3 = (row0 + 3u < pc.m_rows);
+
+    uint eid = top_experts[slot];
+    device const uchar* r0 = W + pc.byte_offset + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.row_bytes;
+    device const uchar* r1 = h1 ? (r0 + pc.row_bytes) : r0;
+    device const uchar* r2 = h2 ? (r1 + pc.row_bytes) : r0;
+    device const uchar* r3 = h3 ? (r2 + pc.row_bytes) : r0;
+    device const float* x = moe_act + ulong(slot) * ulong(pc.k_cols);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    if (pc.qtype == 23u) {
+        uint nb = pc.k_cols >> 8;
+        uint sub = lane >> 2, r = lane & 3u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + sub * 32u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 16u);
+            ulong off = ulong(b) * 136ul;
+            a0 += dot_iq4xs_lane_tg(r0 + off, xlo, xhi, sub, r, shmem_lut);
+            if (h1) a1 += dot_iq4xs_lane_tg(r1 + off, xlo, xhi, sub, r, shmem_lut);
+            if (h2) a2 += dot_iq4xs_lane_tg(r2 + off, xlo, xhi, sub, r, shmem_lut);
+            if (h3) a3 += dot_iq4xs_lane_tg(r3 + off, xlo, xhi, sub, r, shmem_lut);
+        }
+    } else if (pc.qtype == 12u) {
+        uint nb = pc.k_cols >> 8;
+        uint chunk = lane >> 3, r = lane & 7u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 32u);
+            ulong off = ulong(b) * 144ul;
+            a0 += dot_q4k_lane(r0 + off, xlo, xhi, chunk, r);
+            if (h1) a1 += dot_q4k_lane(r1 + off, xlo, xhi, chunk, r);
+            if (h2) a2 += dot_q4k_lane(r2 + off, xlo, xhi, chunk, r);
+            if (h3) a3 += dot_q4k_lane(r3 + off, xlo, xhi, chunk, r);
+        }
+    } else if (pc.qtype == 13u) {
+        uint nb = pc.k_cols >> 8;
+        uint chunk = lane >> 3, r = lane & 7u;
+        for (uint b = 0; b < nb; ++b) {
+            device const float* xp = x + b * 256u + chunk * 64u + r * 4u;
+            float4 xlo = *(device const float4*)(xp);
+            float4 xhi = *(device const float4*)(xp + 32u);
+            ulong off = ulong(b) * 176ul;
+            a0 += dot_q5k_lane(r0 + off, xlo, xhi, chunk, r);
+            if (h1) a1 += dot_q5k_lane(r1 + off, xlo, xhi, chunk, r);
+            if (h2) a2 += dot_q5k_lane(r2 + off, xlo, xhi, chunk, r);
+            if (h3) a3 += dot_q5k_lane(r3 + off, xlo, xhi, chunk, r);
+        }
+    } else if (pc.qtype == 8u) {
+        uint nb = pc.k_cols >> 5;
+        uint blk_g = lane >> 3, sub = (lane & 7u) * 4u;
+        for (uint b = blk_g; b < nb; b += 4u) {
+            float4 xv = *(device const float4*)(x + b * 32u + sub);
+            ulong off = ulong(b) * 34ul;
+            device const uchar* b0 = r0 + off;
+            device const char* q0 = reinterpret_cast<device const char*>(b0 + 2u + sub);
+            a0 += float(as_type<half>(read_u16_a(b0))) * (float(q0[0])*xv.x + float(q0[1])*xv.y + float(q0[2])*xv.z + float(q0[3])*xv.w);
+            if (h1) { device const uchar* b1 = r1 + off; device const char* q1 = reinterpret_cast<device const char*>(b1 + 2u + sub);
+                      a1 += float(as_type<half>(read_u16_a(b1))) * (float(q1[0])*xv.x + float(q1[1])*xv.y + float(q1[2])*xv.z + float(q1[3])*xv.w); }
+            if (h2) { device const uchar* b2 = r2 + off; device const char* q2 = reinterpret_cast<device const char*>(b2 + 2u + sub);
+                      a2 += float(as_type<half>(read_u16_a(b2))) * (float(q2[0])*xv.x + float(q2[1])*xv.y + float(q2[2])*xv.z + float(q2[3])*xv.w); }
+            if (h3) { device const uchar* b3 = r3 + off; device const char* q3 = reinterpret_cast<device const char*>(b3 + 2u + sub);
+                      a3 += float(as_type<half>(read_u16_a(b3))) * (float(q3[0])*xv.x + float(q3[1])*xv.y + float(q3[2])*xv.z + float(q3[3])*xv.w); }
+        }
+    } else {
+        a0 = dot_any_row(pc.qtype, r0, x, pc.k_cols, lane);
+        if (h1) a1 = dot_any_row(pc.qtype, r1, x, pc.k_cols, lane);
+        if (h2) a2 = dot_any_row(pc.qtype, r2, x, pc.k_cols, lane);
+        if (h3) a3 = dot_any_row(pc.qtype, r3, x, pc.k_cols, lane);
+    }
+    float t0 = simd_sum(a0), t1 = h1 ? simd_sum(a1) : 0.0f;
+    float t2 = h2 ? simd_sum(a2) : 0.0f, t3 = h3 ? simd_sum(a3) : 0.0f;
+    if (lane == 0) {
+        ulong base = ulong(slot) * ulong(pc.m_rows);
+        moe_out[base + row0 + 0u] = t0;
+        if (h1) moe_out[base + row0 + 1u] = t1;
+        if (h2) moe_out[base + row0 + 2u] = t2;
+        if (h3) moe_out[base + row0 + 3u] = t3;
+    }
+}
+
+// Active-expert compacted, double-buffered simdgroup_matrix MMA grouped MoE gate+up+SwiGLU.
+// Grid: (ceil(n_ff / 32), n_experts, 1), threads = (128, 1, 1)
+kernel void hydroxl_moe_grouped_gate_up_swiglu_mma(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     normed [[buffer(1)]],
+    device const uint*      expert_counts [[buffer(2)]],
+    device const uint*      expert_offsets [[buffer(3)]],
+    device const uint*      grouped_tok [[buffer(4)]],
+    device float*           moe_act [[buffer(5)]],
+    constant MoeGroupedFusedPC& pc [[buffer(6)]],
+    device const uchar*     W_up [[buffer(7)]],
+    device const uint*      active_experts [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    uint eid = active_experts[tgid.y];
+    if (eid == 0xFFFFFFFFu) return;
+    uint cnt = expert_counts[eid];
+    if (cnt == 0u) return;
+    uint row_base = tgid.x * 32u;
+    if (row_base >= pc.n_ff) return;
+
+    uint tid = tid2.x;
+    threadgroup float iq4_lut[16];
+    if (tid < 16u) iq4_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint exp_off = expert_offsets[eid];
+
+    // Fast path for single-token expert group (zero MMA overhead, 2 x NR0=4 per simdgroup)
+    if (cnt == 1u) {
+        device const float* x = normed + ulong(grouped_tok[exp_off]) * ulong(pc.k_cols);
+        ulong dst = ulong(exp_off) * ulong(pc.n_ff);
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint row0 = row_base + sg * 8u + pass * 4u;
+            if (row0 >= pc.n_ff) continue;
+            bool h1 = (row0 + 1u < pc.n_ff), h2 = (row0 + 2u < pc.n_ff), h3 = (row0 + 3u < pc.n_ff);
+            device const uchar* g0 = W    + pc.gate_offset + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.gate_row_bytes;
+            device const uchar* u0 = W_up + pc.up_offset   + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.up_row_bytes;
+            device const uchar* g1 = h1 ? (g0 + pc.gate_row_bytes) : g0;
+            device const uchar* u1 = h1 ? (u0 + pc.up_row_bytes)   : u0;
+            device const uchar* g2 = h2 ? (g1 + pc.gate_row_bytes) : g0;
+            device const uchar* u2 = h2 ? (u1 + pc.up_row_bytes)   : u0;
+            device const uchar* g3 = h3 ? (g2 + pc.gate_row_bytes) : g0;
+            device const uchar* u3 = h3 ? (u2 + pc.up_row_bytes)   : u0;
+            float ga0 = 0.0f, ua0 = 0.0f, ga1 = 0.0f, ua1 = 0.0f;
+            float ga2 = 0.0f, ua2 = 0.0f, ga3 = 0.0f, ua3 = 0.0f;
+            if (pc.gate_qtype == 23u && pc.up_qtype == 23u) {
+                uint nb = pc.k_cols >> 8;
+                uint sub = lane >> 2, r = lane & 3u;
+                for (uint b = 0; b < nb; ++b) {
+                    device const float* xp = x + b * 256u + sub * 32u + r * 4u;
+                    float4 xlo = *(device const float4*)(xp);
+                    float4 xhi = *(device const float4*)(xp + 16u);
+                    ulong off = ulong(b) * 136ul;
+                    ga0 += dot_iq4xs_lane_tg(g0 + off, xlo, xhi, sub, r, iq4_lut);
+                    ua0 += dot_iq4xs_lane_tg(u0 + off, xlo, xhi, sub, r, iq4_lut);
+                    if (h1) { ga1 += dot_iq4xs_lane_tg(g1 + off, xlo, xhi, sub, r, iq4_lut); ua1 += dot_iq4xs_lane_tg(u1 + off, xlo, xhi, sub, r, iq4_lut); }
+                    if (h2) { ga2 += dot_iq4xs_lane_tg(g2 + off, xlo, xhi, sub, r, iq4_lut); ua2 += dot_iq4xs_lane_tg(u2 + off, xlo, xhi, sub, r, iq4_lut); }
+                    if (h3) { ga3 += dot_iq4xs_lane_tg(g3 + off, xlo, xhi, sub, r, iq4_lut); ua3 += dot_iq4xs_lane_tg(u3 + off, xlo, xhi, sub, r, iq4_lut); }
+                }
+            } else {
+                ga0 = dot_any_row(pc.gate_qtype, g0, x, pc.k_cols, lane); ua0 = dot_any_row(pc.up_qtype, u0, x, pc.k_cols, lane);
+                if (h1) { ga1 = dot_any_row(pc.gate_qtype, g1, x, pc.k_cols, lane); ua1 = dot_any_row(pc.up_qtype, u1, x, pc.k_cols, lane); }
+                if (h2) { ga2 = dot_any_row(pc.gate_qtype, g2, x, pc.k_cols, lane); ua2 = dot_any_row(pc.up_qtype, u2, x, pc.k_cols, lane); }
+                if (h3) { ga3 = dot_any_row(pc.gate_qtype, g3, x, pc.k_cols, lane); ua3 = dot_any_row(pc.up_qtype, u3, x, pc.k_cols, lane); }
+            }
+            float gt0 = simd_sum(ga0), ut0 = simd_sum(ua0);
+            float gt1 = h1 ? simd_sum(ga1) : 0.0f, ut1 = h1 ? simd_sum(ua1) : 0.0f;
+            float gt2 = h2 ? simd_sum(ga2) : 0.0f, ut2 = h2 ? simd_sum(ua2) : 0.0f;
+            float gt3 = h3 ? simd_sum(ga3) : 0.0f, ut3 = h3 ? simd_sum(ua3) : 0.0f;
+            if (lane == 0) {
+                moe_act[dst + row0 + 0u] = (gt0 / (1.0f + exp(-gt0))) * ut0;
+                if (h1) moe_act[dst + row0 + 1u] = (gt1 / (1.0f + exp(-gt1))) * ut1;
+                if (h2) moe_act[dst + row0 + 2u] = (gt2 / (1.0f + exp(-gt2))) * ut2;
+                if (h3) moe_act[dst + row0 + 3u] = (gt3 / (1.0f + exp(-gt3))) * ut3;
+            }
+        }
+        return;
+    }
+
+    // Single-buffered simdgroup_matrix MMA path with bank-conflict-padded B_sh (stride 20)
+    threadgroup half  Ag_sh[32 * 32]; // 2 KiB
+    threadgroup half  Au_sh[32 * 32]; // 2 KiB
+    threadgroup half  B_sh[32 * 20];  // 1.25 KiB
+    threadgroup uint  toks_sh[16];
+    threadgroup float Cg_tmp[4][64];
+    threadgroup float Cu_tmp[4][64];
+
+    bool is_up = (tid >= 64u);
+    uint lt_tid = tid & 63u;
+    uint w_row_loc = lt_tid >> 1;          // 0..31
+    uint w_k_half  = (lt_tid & 1u) * 16u;  // 0 or 16
+    uint w_row = row_base + w_row_loc;
+    bool w_valid = (w_row < pc.n_ff);
+    device const uchar* w_ptr = w_valid
+        ? (is_up ? (W_up + pc.up_offset   + ulong(eid) * pc.slice_bytes + ulong(w_row) * pc.up_row_bytes)
+                 : (W    + pc.gate_offset + ulong(eid) * pc.slice_bytes + ulong(w_row) * pc.gate_row_bytes))
+        : W;
+    uint w_qtype = is_up ? pc.up_qtype : pc.gate_qtype;
+
+    for (uint base_c = 0u; base_c < cnt; base_c += 16u) {
+        uint tc = min(16u, cnt - base_c);
+        uint n_tiles = (tc > 8u) ? 2u : 1u;
+        if (tid < tc) toks_sh[tid] = grouped_tok[exp_off + base_c + tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 acc_g[2], acc_u[2];
+        for (uint ni = 0u; ni < n_tiles; ++ni) {
+            acc_g[ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc_u[ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+
+        uint sg_row = sg * 8u;
+        for (uint k0 = 0u; k0 < pc.k_cols; k0 += 32u) {
+            threadgroup half* a_dst = (is_up ? Au_sh : Ag_sh) + w_row_loc * 32u + w_k_half;
+            if (w_valid && (k0 + w_k_half + 16u <= pc.k_cols)) {
+                dequant16_to_half(w_qtype, w_ptr, k0 + w_k_half, iq4_lut, a_dst);
+            } else {
+                for (uint j = 0; j < 16u; ++j) a_dst[j] = half(0.0f);
+            }
+            for (uint idx = tid; idx < 512u; idx += 128u) {
+                uint t_loc = idx >> 5;
+                uint k_loc = idx & 31u;
+                uint k_g = k0 + k_loc;
+                half hv = (t_loc < tc && k_g < pc.k_cols)
+                              ? half(normed[ulong(toks_sh[t_loc]) * ulong(pc.k_cols) + k_g])
+                              : half(0.0f);
+                B_sh[k_loc * 20u + t_loc] = hv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint kk = 0u; kk < 4u; ++kk) {
+                simdgroup_half8x8 ag, au;
+                simdgroup_load(ag, Ag_sh + sg_row * 32u + kk * 8u, 32ul);
+                simdgroup_load(au, Au_sh + sg_row * 32u + kk * 8u, 32ul);
+                for (uint ni = 0u; ni < n_tiles; ++ni) {
+                    simdgroup_half8x8 b;
+                    simdgroup_load(b, B_sh + (kk * 8u) * 20u + ni * 8u, 20ul);
+                    simdgroup_multiply_accumulate(acc_g[ni], ag, b, acc_g[ni]);
+                    simdgroup_multiply_accumulate(acc_u[ni], au, b, acc_u[ni]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        uint sg_row_g = row_base + sg * 8u;
+        for (uint ni = 0u; ni < n_tiles; ++ni) {
+            simdgroup_store(acc_g[ni], Cg_tmp[sg], 8ul, ulong2(0, 0), false);
+            simdgroup_store(acc_u[ni], Cu_tmp[sg], 8ul, ulong2(0, 0), false);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = lane; i < 64u; i += 32u) {
+                uint lr = i >> 3;
+                uint lt = ni * 8u + (i & 7u);
+                uint gr = sg_row_g + lr;
+                if (gr < pc.n_ff && lt < tc) {
+                    float gv = Cg_tmp[sg][i];
+                    float uv = Cu_tmp[sg][i];
+                    moe_act[ulong(exp_off + base_c + lt) * ulong(pc.n_ff) + gr] =
+                        (gv / (1.0f + exp(-gv))) * uv;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// Active-expert compacted, double-buffered simdgroup_matrix MMA grouped MoE down.
+// Grid: (ceil(m_rows / 32), n_experts, 1), threads = (128, 1, 1)
+kernel void hydroxl_moe_grouped_down_mma(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     moe_act [[buffer(1)]],
+    device const uint*      expert_counts [[buffer(2)]],
+    device const uint*      expert_offsets [[buffer(3)]],
+    device float*           moe_out [[buffer(4)]],
+    constant MoeGroupedDownPC& pc [[buffer(5)]],
+    device const uint*      active_experts [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    uint eid = active_experts[tgid.y];
+    if (eid == 0xFFFFFFFFu) return;
+    uint cnt = expert_counts[eid];
+    if (cnt == 0u) return;
+    uint row_base = tgid.x * 32u;
+    if (row_base >= pc.m_rows) return;
+
+    uint tid = tid2.x;
+    threadgroup float iq4_lut[16];
+    if (tid < 16u) iq4_lut[tid] = float(kValuesIQ4NL[tid]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint exp_off = expert_offsets[eid];
+
+    // Fast path for single-token expert group (zero MMA overhead, 2 x NR0=4 per simdgroup)
+    if (cnt == 1u) {
+        device const float* x = moe_act + ulong(exp_off) * ulong(pc.k_cols);
+        ulong dst = ulong(exp_off) * ulong(pc.m_rows);
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint row0 = row_base + sg * 8u + pass * 4u;
+            if (row0 >= pc.m_rows) continue;
+            bool h1 = (row0 + 1u < pc.m_rows), h2 = (row0 + 2u < pc.m_rows), h3 = (row0 + 3u < pc.m_rows);
+            device const uchar* r0 = W + pc.byte_offset + ulong(eid) * pc.slice_bytes + ulong(row0) * pc.row_bytes;
+            device const uchar* r1 = h1 ? (r0 + pc.row_bytes) : r0;
+            device const uchar* r2 = h2 ? (r1 + pc.row_bytes) : r0;
+            device const uchar* r3 = h3 ? (r2 + pc.row_bytes) : r0;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            if (pc.qtype == 23u) {
+                uint nb = pc.k_cols >> 8;
+                uint sub = lane >> 2, r = lane & 3u;
+                for (uint b = 0; b < nb; ++b) {
+                    device const float* xp = x + b * 256u + sub * 32u + r * 4u;
+                    float4 xlo = *(device const float4*)(xp);
+                    float4 xhi = *(device const float4*)(xp + 16u);
+                    ulong off = ulong(b) * 136ul;
+                    a0 += dot_iq4xs_lane_tg(r0 + off, xlo, xhi, sub, r, iq4_lut);
+                    if (h1) a1 += dot_iq4xs_lane_tg(r1 + off, xlo, xhi, sub, r, iq4_lut);
+                    if (h2) a2 += dot_iq4xs_lane_tg(r2 + off, xlo, xhi, sub, r, iq4_lut);
+                    if (h3) a3 += dot_iq4xs_lane_tg(r3 + off, xlo, xhi, sub, r, iq4_lut);
+                }
+            } else {
+                a0 = dot_any_row(pc.qtype, r0, x, pc.k_cols, lane);
+                if (h1) a1 = dot_any_row(pc.qtype, r1, x, pc.k_cols, lane);
+                if (h2) a2 = dot_any_row(pc.qtype, r2, x, pc.k_cols, lane);
+                if (h3) a3 = dot_any_row(pc.qtype, r3, x, pc.k_cols, lane);
+            }
+            float t0 = simd_sum(a0), t1 = h1 ? simd_sum(a1) : 0.0f;
+            float t2 = h2 ? simd_sum(a2) : 0.0f, t3 = h3 ? simd_sum(a3) : 0.0f;
+            if (lane == 0) {
+                moe_out[dst + row0 + 0u] = t0;
+                if (h1) moe_out[dst + row0 + 1u] = t1;
+                if (h2) moe_out[dst + row0 + 2u] = t2;
+                if (h3) moe_out[dst + row0 + 3u] = t3;
+            }
+        }
+        return;
+    }
+
+    // Single-buffered simdgroup_matrix MMA with bank-conflict-padded B_sh (stride 20)
+    threadgroup half  A_sh[32 * 32]; // 2 KiB
+    threadgroup half  B_sh[32 * 20]; // 1.25 KiB
+    threadgroup float C_tmp[4][64];
+
+    // Dequantize 16 elems using threads 0..63
+    uint dq_row_loc = tid >> 1;
+    uint dq_k_half  = (tid & 1u) * 16u;
+    uint dq_row = row_base + dq_row_loc;
+    bool dq_valid = (tid < 64u) && (dq_row < pc.m_rows);
+    device const uchar* w_ptr = dq_valid
+        ? (W + pc.byte_offset + ulong(eid) * pc.slice_bytes + ulong(dq_row) * pc.row_bytes)
+        : W;
+
+    for (uint base_c = 0u; base_c < cnt; base_c += 16u) {
+        uint tc = min(16u, cnt - base_c);
+        uint n_tiles = (tc > 8u) ? 2u : 1u;
+
+        simdgroup_float8x8 acc[2];
+        for (uint ni = 0u; ni < n_tiles; ++ni) {
+            acc[ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+
+        uint sg_row = sg * 8u;
+        for (uint k0 = 0u; k0 < pc.k_cols; k0 += 32u) {
+            if (tid < 64u) {
+                threadgroup half* a_dst = A_sh + dq_row_loc * 32u + dq_k_half;
+                if (dq_valid && (k0 + dq_k_half + 16u <= pc.k_cols)) {
+                    dequant16_to_half(pc.qtype, w_ptr, k0 + dq_k_half, iq4_lut, a_dst);
+                } else {
+                    for (uint j = 0; j < 16u; ++j) a_dst[j] = half(0.0f);
+                }
+            }
+            for (uint idx = tid; idx < 512u; idx += 128u) {
+                uint t_loc = idx >> 5;
+                uint k_loc = idx & 31u;
+                uint k_g = k0 + k_loc;
+                half hv = (t_loc < tc && k_g < pc.k_cols)
+                              ? half(moe_act[ulong(exp_off + base_c + t_loc) * ulong(pc.k_cols) + k_g])
+                              : half(0.0f);
+                B_sh[k_loc * 20u + t_loc] = hv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint kk = 0u; kk < 4u; ++kk) {
+                simdgroup_half8x8 a;
+                simdgroup_load(a, A_sh + sg_row * 32u + kk * 8u, 32ul);
+                for (uint ni = 0u; ni < n_tiles; ++ni) {
+                    simdgroup_half8x8 b;
+                    simdgroup_load(b, B_sh + (kk * 8u) * 20u + ni * 8u, 20ul);
+                    simdgroup_multiply_accumulate(acc[ni], a, b, acc[ni]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        uint sg_row_g = row_base + sg * 8u;
+        for (uint ni = 0u; ni < n_tiles; ++ni) {
+            simdgroup_store(acc[ni], C_tmp[sg], 8ul, ulong2(0, 0), false);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = lane; i < 64u; i += 32u) {
+                uint lr = i >> 3;
+                uint lt = ni * 8u + (i & 7u);
+                uint gr = sg_row_g + lr;
+                if (gr < pc.m_rows && lt < tc) {
+                    moe_out[ulong(exp_off + base_c + lt) * ulong(pc.m_rows) + gr] = C_tmp[sg][i];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+struct MoeReduceRmsPC {
+    uint  n_embd;
+    uint  k_used;
+    float eps;
+};
+
+// Cross-layer fused MoE reduce + residual add + next RMSNorm (single token)
+kernel void hydroxl_moe_reduce_residual_rmsnorm_simd(
+    device float*       hidden [[buffer(0)]],
+    device const float* moe_out [[buffer(1)]],
+    device const float* top_weights [[buffer(2)]],
+    device const float* next_weight [[buffer(3)]],
+    device float*       normed_out [[buffer(4)]],
+    constant MoeReduceRmsPC& pc [[buffer(5)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup float partials[8];
+    float ss = 0.0f;
+    for (uint i = tid; i < pc.n_embd; i += tg_size) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < pc.k_used; ++s) {
+            acc += top_weights[s] * moe_out[ulong(s) * ulong(pc.n_embd) + i];
+        }
+        float v = hidden[i] + acc;
+        hidden[i] = v;
+        ss += v * v;
+    }
+    float ssum = simd_sum(ss);
+    if (lane == 0) partials[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n_sg = (tg_size + 31u) >> 5;
+    if (sg == 0) {
+        float tot = simd_sum((lane < n_sg) ? partials[lane] : 0.0f);
+        if (lane == 0) partials[0] = rsqrt(tot / float(pc.n_embd) + pc.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = partials[0];
+    for (uint i = tid; i < pc.n_embd; i += tg_size) {
+        normed_out[i] = hidden[i] * inv * next_weight[i];
+    }
+}
+
+// Cross-layer fused MoE reduce + residual add + next RMSNorm (batched prefill)
+kernel void hydroxl_moe_batch_reduce_residual_rmsnorm_simd(
+    device float*       hidden [[buffer(0)]],
+    device const float* moe_out [[buffer(1)]],
+    device const float* top_weights [[buffer(2)]],
+    device const uint*  tok_pair_offset [[buffer(3)]],
+    device const float* next_weight [[buffer(4)]],
+    device float*       normed_out [[buffer(5)]],
+    constant MoeReduceRmsPC& pc [[buffer(6)]],
+    uint tok [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg  [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup float partials[8];
+    ulong hbase = ulong(tok) * ulong(pc.n_embd);
+    uint pbase = tok * pc.k_used;
+    float ss = 0.0f;
+    for (uint i = tid; i < pc.n_embd; i += tg_size) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < pc.k_used; ++s) {
+            uint pos = tok_pair_offset[pbase + s];
+            acc += top_weights[pbase + s] * moe_out[ulong(pos) * ulong(pc.n_embd) + i];
+        }
+        float v = hidden[hbase + i] + acc;
+        hidden[hbase + i] = v;
+        ss += v * v;
+    }
+    float ssum = simd_sum(ss);
+    if (lane == 0) partials[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n_sg = (tg_size + 31u) >> 5;
+    if (sg == 0) {
+        float tot = simd_sum((lane < n_sg) ? partials[lane] : 0.0f);
+        if (lane == 0) partials[0] = rsqrt(tot / float(pc.n_embd) + pc.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = partials[0];
+    for (uint i = tid; i < pc.n_embd; i += tg_size) {
+        normed_out[hbase + i] = hidden[hbase + i] * inv * next_weight[i];
+    }
+}
 )";
 
 
@@ -2043,6 +4228,7 @@ struct MoeGroupedDownPC  {
     uint64_t byte_offset, slice_bytes, row_bytes;
     uint32_t m_rows, k_cols, qtype;
 };
+struct MoeReduceRmsPC  { uint32_t n_embd, k_used; float eps; };
 struct ArgmaxPC          { uint32_t n; };
 
 struct MappedQuantEntry {
@@ -2138,6 +4324,41 @@ struct MetalTensorOps::Impl {
     id<MTLComputePipelineState> psoMoeBatchReduce   = nil;
     id<MTLComputePipelineState> psoArgmaxF32        = nil;
 
+    // Phase 39 optimized pipelines
+    id<MTLComputePipelineState> psoQMatvecIQ4XSNr2    = nil;
+    id<MTLComputePipelineState> psoQMatvecIQ4XSNr4    = nil;
+    id<MTLComputePipelineState> psoQMatvecQ8_0Nr2     = nil;
+    id<MTLComputePipelineState> psoQMatvecQ4KNr2      = nil;
+    id<MTLComputePipelineState> psoQMatvecQ5KNr2      = nil;
+    id<MTLComputePipelineState> psoQMatvecQ6KNr2      = nil;
+    id<MTLComputePipelineState> psoMatvecF32Nr4       = nil;
+    id<MTLComputePipelineState> psoMoeRouteWarp32     = nil;
+    id<MTLComputePipelineState> psoMoeRouteWarp32B    = nil;
+    id<MTLComputePipelineState> psoMoeDecodeGateUpNr2 = nil;
+    id<MTLComputePipelineState> psoMoeDecodeDownNr2   = nil;
+    id<MTLComputePipelineState> psoMoeBuildGroupsPar  = nil;
+    id<MTLComputePipelineState> psoMoeGroupedGateUp8  = nil;
+    id<MTLComputePipelineState> psoMoeGroupedDown8    = nil;
+    id<MTLComputePipelineState> psoAttnF16Online      = nil;
+    id<MTLComputePipelineState> psoAttnF16OnlineB     = nil;
+    id<MTLComputePipelineState> psoResRmsSimd         = nil;
+    id<MTLComputePipelineState> psoResRmsSimdB        = nil;
+    id<MTLComputePipelineState> psoQMatvecQ8_0Nr4     = nil;
+    id<MTLComputePipelineState> psoQMatvecQ4KNr4      = nil;
+    id<MTLComputePipelineState> psoQMatvecQ5KNr4      = nil;
+    id<MTLComputePipelineState> psoMoeDecodeGateUpNr4 = nil;
+    id<MTLComputePipelineState> psoMoeDecodeDownNr4   = nil;
+    id<MTLComputePipelineState> psoMoeGroupedGateUpMma = nil;
+    id<MTLComputePipelineState> psoMoeGroupedDownMma   = nil;
+    id<MTLComputePipelineState> psoMoeReduceRmsSimd    = nil;
+    id<MTLComputePipelineState> psoMoeBatchReduceRms   = nil;
+    id<MTLComputePipelineState> psoQMatmulQ8_0        = nil;
+    id<MTLComputePipelineState> psoQMatmulMma64x32    = nil;
+
+    bool        hasSimdgroupMatrix = false;
+    std::string lastSelectedKernel;
+    std::string lastKernelReason;
+
     bool        ready = false;
     bool        unifiedMemory = true;
     bool        residencyPinned = false;
@@ -2213,6 +4434,7 @@ struct MetalTensorOps::Impl {
     id<MTLBuffer> stateBatchTopWeights    = nil;
     id<MTLBuffer> stateBatchExpertCounts  = nil;
     id<MTLBuffer> stateBatchExpertOffsets = nil;
+    id<MTLBuffer> stateBatchActiveExperts = nil;
     id<MTLBuffer> stateBatchGroupedTok    = nil;
     id<MTLBuffer> stateBatchTokPairOff    = nil;
     id<MTLBuffer> stateMoeAct             = nil;
@@ -2294,7 +4516,7 @@ struct MetalTensorOps::Impl {
         stateBatchAttnOut = stateBatchAttnProj = stateBatchScores = nil;
         stateBatchFfnGate = stateBatchFfnUp = stateBatchFfnDown = nil;
         stateBatchRouterLogits = stateBatchTopExperts = stateBatchTopWeights = nil;
-        stateBatchExpertCounts = stateBatchExpertOffsets = nil;
+        stateBatchExpertCounts = stateBatchExpertOffsets = stateBatchActiveExperts = nil;
         stateBatchGroupedTok = stateBatchTokPairOff = nil;
         stateMoeAct = stateMoeOut = nil;
 
@@ -2305,7 +4527,9 @@ struct MetalTensorOps::Impl {
     void recordOp(const std::string& op_name, const std::string& stage,
                   const std::string& in_shape, const std::string& out_shape,
                   const std::string& dtype, uint64_t dispatches,
-                  double exec_ms, double host_ms) {
+                  double exec_ms, double host_ms,
+                  const std::string& sel_kernel = "",
+                  const std::string& sel_reason = "") {
         const std::string key = stage + "|" + op_name + "|" + dtype + "|" + in_shape + "->" + out_shape;
         auto it = opAccumIndex.find(key);
         if (it == opAccumIndex.end()) {
@@ -2319,9 +4543,14 @@ struct MetalTensorOps::Impl {
             r.dtype = dtype;
             r.executed_on_gpu = true;
             r.fallback_occurred = false;
+            r.selected_kernel = sel_kernel;
+            r.kernel_reason = sel_reason;
             opAccumIndex[key] = opAccums.size();
             opAccums.push_back(OpAccum{r});
             it = opAccumIndex.find(key);
+        } else if (!sel_kernel.empty() && opAccums[it->second].rec.selected_kernel.empty()) {
+            opAccums[it->second].rec.selected_kernel = sel_kernel;
+            opAccums[it->second].rec.kernel_reason = sel_reason;
         }
         auto& rec = opAccums[it->second].rec;
         rec.call_count += 1;
@@ -2417,9 +4646,41 @@ struct MetalTensorOps::Impl {
                        id<MTLBuffer> top_experts_buf,
                        uint32_t expert_slot,
                        uint32_t m_override = 0) {
+        const uint32_t m_rows = (m_override > 0) ? m_override : qb.rows;
+        KernelContext kctx;
+        kctx.backend = KernelBackend::METAL;
+        kctx.op = KernelOpKind::MATVEC_QUANT;
+        kctx.m_rows = m_rows;
+        kctx.k_cols = qb.cols;
+        kctx.batch = 1;
+        kctx.quant_type = static_cast<uint32_t>(qb.type);
+        kctx.has_metal_simdgroup_matrix = hasSimdgroupMatrix;
+        KernelDecision kd = KernelSelector::select(kctx);
+
         uint32_t rows_per_tg = 4, tg_threads = 128;
         id<MTLComputePipelineState> pso = psoForQMatvec(qb.type, rows_per_tg, tg_threads);
-        const uint32_t m_rows = (m_override > 0) ? m_override : qb.rows;
+        if (kd.kernel_name == "hydroxl_qmatvec_iq4xs_nr4_simd" && psoQMatvecIQ4XSNr4) {
+            pso = psoQMatvecIQ4XSNr4; rows_per_tg = 16; tg_threads = 128;
+        } else if (kd.kernel_name == "hydroxl_qmatvec_iq4xs_nr2_simd" && psoQMatvecIQ4XSNr2) {
+            pso = psoQMatvecIQ4XSNr2; rows_per_tg = 8; tg_threads = 128;
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q8_0_nr4_simd" && psoQMatvecQ8_0Nr4) {
+            pso = psoQMatvecQ8_0Nr4; rows_per_tg = 16; tg_threads = 128;
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q8_0_nr2_simd" && psoQMatvecQ8_0Nr2) {
+            pso = psoQMatvecQ8_0Nr2; rows_per_tg = 8; tg_threads = 128;
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q5k_nr4_simd" && psoQMatvecQ5KNr4) {
+            pso = psoQMatvecQ5KNr4; rows_per_tg = 16; tg_threads = 128;
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q5k_nr2_simd" && psoQMatvecQ5KNr2) {
+            pso = psoQMatvecQ5KNr2; rows_per_tg = 8; tg_threads = 128;
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q4k_nr4_simd" && psoQMatvecQ4KNr4) {
+            pso = psoQMatvecQ4KNr4; rows_per_tg = 16; tg_threads = 128;
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q4k_nr2_simd" && psoQMatvecQ4KNr2) {
+            pso = psoQMatvecQ4KNr2; rows_per_tg = 8; tg_threads = 128;
+        } else if (kd.kernel_name == "hydroxl_qmatvec_q6k_nr2_simd" && psoQMatvecQ6KNr2) {
+            pso = psoQMatvecQ6KNr2; rows_per_tg = 16; tg_threads = 256;
+        }
+        lastSelectedKernel = kd.kernel_name;
+        lastKernelReason   = kd.reason;
+
         QMatvecPC pc{qb.byte_offset, qb.row_bytes, qb.slice_bytes, m_rows,
                      qb.cols, static_cast<uint32_t>(qb.type), expert_slot};
         [enc setComputePipelineState:pso];
@@ -2439,15 +4700,30 @@ struct MetalTensorOps::Impl {
                           id<MTLBuffer> x_buf, id<MTLBuffer> out_buf) {
         QMatvecPC pc{0ULL, static_cast<uint64_t>(k_cols) * sizeof(float), 0ULL,
                      m_rows, k_cols, static_cast<uint32_t>(GGMLType::F32), 0xFFFFFFFFu};
-        [enc setComputePipelineState:psoQMatvecGeneric];
-        [enc setBuffer:fb.buf offset:0 atIndex:0];
-        [enc setBuffer:x_buf offset:0 atIndex:1];
-        [enc setBuffer:out_buf offset:0 atIndex:2];
-        [enc setBytes:&pc length:sizeof(pc) atIndex:3];
-        [enc setBuffer:dummyF32 offset:0 atIndex:4];
-        const uint32_t n_tg = (m_rows + 3u) / 4u;
-        [enc dispatchThreadgroups:MTLSizeMake(std::max(1u, n_tg), 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (psoMatvecF32Nr4 && (k_cols % 4u) == 0u) {
+            lastSelectedKernel = "hydroxl_matvec_f32_nr4_simd";
+            lastKernelReason   = "F32 router/dense decode: 4 rows/simdgroup with float4 loads";
+            [enc setComputePipelineState:psoMatvecF32Nr4];
+            [enc setBuffer:fb.buf offset:0 atIndex:0];
+            [enc setBuffer:x_buf offset:0 atIndex:1];
+            [enc setBuffer:out_buf offset:0 atIndex:2];
+            [enc setBytes:&pc length:sizeof(pc) atIndex:3];
+            const uint32_t n_tg = (m_rows + 15u) / 16u;
+            [enc dispatchThreadgroups:MTLSizeMake(std::max(1u, n_tg), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            lastSelectedKernel = "hydroxl_qmatvec_dense_or_generic_simd";
+            lastKernelReason   = "Generic F32 matvec fallback";
+            [enc setComputePipelineState:psoQMatvecGeneric];
+            [enc setBuffer:fb.buf offset:0 atIndex:0];
+            [enc setBuffer:x_buf offset:0 atIndex:1];
+            [enc setBuffer:out_buf offset:0 atIndex:2];
+            [enc setBytes:&pc length:sizeof(pc) atIndex:3];
+            [enc setBuffer:dummyF32 offset:0 atIndex:4];
+            const uint32_t n_tg = (m_rows + 3u) / 4u;
+            [enc dispatchThreadgroups:MTLSizeMake(std::max(1u, n_tg), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         telemetryDispatches += 1;
     }
 
@@ -2456,9 +4732,39 @@ struct MetalTensorOps::Impl {
                        id<MTLBuffer> x_buf,
                        id<MTLBuffer> out_buf,
                        uint32_t batch_n) {
-        id<MTLComputePipelineState> pso = psoForQMatmul(qb.type);
+        KernelContext kctx;
+        kctx.backend = KernelBackend::METAL;
+        kctx.op = KernelOpKind::MATMUL_QUANT;
+        kctx.m_rows = qb.rows;
+        kctx.k_cols = qb.cols;
+        kctx.batch = batch_n;
+        kctx.quant_type = static_cast<uint32_t>(qb.type);
+        kctx.has_metal_simdgroup_matrix = hasSimdgroupMatrix;
+        KernelDecision kd = KernelSelector::select(kctx);
+
         QMatmulPC pc{qb.byte_offset, qb.row_bytes, qb.rows, qb.cols,
                      static_cast<uint32_t>(qb.type), batch_n};
+        lastSelectedKernel = kd.kernel_name;
+        lastKernelReason   = kd.reason;
+
+        if (kd.uses_simdgroup_mma && psoQMatmulMma64x32 && (qb.cols % 32u) == 0u) {
+            [enc setComputePipelineState:psoQMatmulMma64x32];
+            [enc setBuffer:qb.buf offset:0 atIndex:0];
+            [enc setBuffer:x_buf offset:0 atIndex:1];
+            [enc setBuffer:out_buf offset:0 atIndex:2];
+            [enc setBytes:&pc length:sizeof(pc) atIndex:3];
+            const uint32_t gx = (qb.rows + 63u) / 64u;
+            const uint32_t gy = (batch_n + 31u) / 32u;
+            [enc dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), std::max(1u, gy), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            telemetryDispatches += 1;
+            return;
+        }
+        id<MTLComputePipelineState> pso = psoForQMatmul(qb.type);
+        if (qb.type == GGMLType::Q8_0 && psoQMatmulQ8_0) {
+            pso = psoQMatmulQ8_0;
+            lastSelectedKernel = "hydroxl_qmatmul_q8_0_simd";
+        }
         [enc setComputePipelineState:pso];
         [enc setBuffer:qb.buf offset:0 atIndex:0];
         [enc setBuffer:x_buf offset:0 atIndex:1];
@@ -2476,6 +4782,23 @@ struct MetalTensorOps::Impl {
                           id<MTLBuffer> x_buf, id<MTLBuffer> out_buf, uint32_t batch_n) {
         QMatmulPC pc{0ULL, static_cast<uint64_t>(k_cols) * sizeof(float),
                      m_rows, k_cols, static_cast<uint32_t>(GGMLType::F32), batch_n};
+        if (hasSimdgroupMatrix && psoQMatmulMma64x32 && batch_n >= 16u && m_rows >= 32u && (k_cols % 32u) == 0u) {
+            lastSelectedKernel = "hydroxl_qmatmul_mma_64x32";
+            lastKernelReason   = "batch>=16 F32 with simdgroup_matrix MMA";
+            [enc setComputePipelineState:psoQMatmulMma64x32];
+            [enc setBuffer:fb.buf offset:0 atIndex:0];
+            [enc setBuffer:x_buf offset:0 atIndex:1];
+            [enc setBuffer:out_buf offset:0 atIndex:2];
+            [enc setBytes:&pc length:sizeof(pc) atIndex:3];
+            const uint32_t gx = (m_rows + 63u) / 64u;
+            const uint32_t gy = (batch_n + 31u) / 32u;
+            [enc dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), std::max(1u, gy), 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            telemetryDispatches += 1;
+            return;
+        }
+        lastSelectedKernel = "hydroxl_qmatmul_generic_simd";
+        lastKernelReason   = "F32 generic SIMD matmul";
         [enc setComputePipelineState:psoQMatmulGeneric];
         [enc setBuffer:fb.buf offset:0 atIndex:0];
         [enc setBuffer:x_buf offset:0 atIndex:1];
@@ -2621,6 +4944,43 @@ bool MetalTensorOps::initialize(std::string& error_out) {
         impl_->psoMoeGroupedDown   = impl_->makePso("hydroxl_moe_grouped_down", pso_err);
         impl_->psoMoeBatchReduce   = impl_->makePso("hydroxl_moe_batch_reduce_residual", pso_err);
         impl_->psoArgmaxF32        = impl_->makePso("hydroxl_argmax_f32", pso_err);
+
+        // Phase 39 PSOs
+        impl_->hasSimdgroupMatrix = false;
+#if defined(MAC_OS_VERSION_11_0)
+        if (@available(macOS 11.0, *)) {
+            impl_->hasSimdgroupMatrix = [chosen supportsFamily:MTLGPUFamilyApple7];
+        }
+#endif
+        impl_->psoQMatvecIQ4XSNr2    = impl_->makePso("hydroxl_qmatvec_iq4xs_nr2_simd", pso_err);
+        impl_->psoQMatvecIQ4XSNr4    = impl_->makePso("hydroxl_qmatvec_iq4xs_nr4_simd", pso_err);
+        impl_->psoQMatvecQ8_0Nr2     = impl_->makePso("hydroxl_qmatvec_q8_0_nr2_simd", pso_err);
+        impl_->psoQMatvecQ4KNr2      = impl_->makePso("hydroxl_qmatvec_q4k_nr2_simd", pso_err);
+        impl_->psoQMatvecQ5KNr2      = impl_->makePso("hydroxl_qmatvec_q5k_nr2_simd", pso_err);
+        impl_->psoQMatvecQ6KNr2      = impl_->makePso("hydroxl_qmatvec_q6k_nr2_simd", pso_err);
+        impl_->psoMatvecF32Nr4       = impl_->makePso("hydroxl_matvec_f32_nr4_simd", pso_err);
+        impl_->psoMoeRouteWarp32     = impl_->makePso("hydroxl_moe_route_topk_warp32", pso_err);
+        impl_->psoMoeRouteWarp32B    = impl_->makePso("hydroxl_moe_route_topk_warp32_batch", pso_err);
+        impl_->psoMoeDecodeGateUpNr2 = impl_->makePso("hydroxl_moe_decode_gate_up_swiglu_nr2", pso_err);
+        impl_->psoMoeDecodeDownNr2   = impl_->makePso("hydroxl_moe_decode_down_nr2", pso_err);
+        impl_->psoMoeBuildGroupsPar  = impl_->makePso("hydroxl_moe_build_expert_groups_par", pso_err);
+        impl_->psoMoeGroupedGateUp8  = impl_->makePso("hydroxl_moe_grouped_gate_up_swiglu_tc8", pso_err);
+        impl_->psoMoeGroupedDown8    = impl_->makePso("hydroxl_moe_grouped_down_tc8", pso_err);
+        impl_->psoAttnF16Online      = impl_->makePso("hydroxl_gqa_attention_f16kv_online", pso_err);
+        impl_->psoAttnF16OnlineB     = impl_->makePso("hydroxl_gqa_attention_f16kv_online_batch", pso_err);
+        impl_->psoResRmsSimd         = impl_->makePso("hydroxl_residual_rmsnorm_simd", pso_err);
+        impl_->psoResRmsSimdB        = impl_->makePso("hydroxl_residual_rmsnorm_simd_batch", pso_err);
+        impl_->psoQMatvecQ8_0Nr4     = impl_->makePso("hydroxl_qmatvec_q8_0_nr4_simd", pso_err);
+        impl_->psoQMatvecQ4KNr4      = impl_->makePso("hydroxl_qmatvec_q4k_nr4_simd", pso_err);
+        impl_->psoQMatvecQ5KNr4      = impl_->makePso("hydroxl_qmatvec_q5k_nr4_simd", pso_err);
+        impl_->psoMoeDecodeGateUpNr4 = impl_->makePso("hydroxl_moe_decode_gate_up_swiglu_nr4", pso_err);
+        impl_->psoMoeDecodeDownNr4   = impl_->makePso("hydroxl_moe_decode_down_nr4", pso_err);
+        impl_->psoMoeGroupedGateUpMma = impl_->makePso("hydroxl_moe_grouped_gate_up_swiglu_mma", pso_err);
+        impl_->psoMoeGroupedDownMma   = impl_->makePso("hydroxl_moe_grouped_down_mma", pso_err);
+        impl_->psoMoeReduceRmsSimd    = impl_->makePso("hydroxl_moe_reduce_residual_rmsnorm_simd", pso_err);
+        impl_->psoMoeBatchReduceRms   = impl_->makePso("hydroxl_moe_batch_reduce_residual_rmsnorm_simd", pso_err);
+        impl_->psoQMatmulQ8_0        = impl_->makePso("hydroxl_qmatmul_q8_0_simd", pso_err);
+        impl_->psoQMatmulMma64x32    = impl_->makePso("hydroxl_qmatmul_mma_64x32", pso_err);
 
         if (!pso_err.empty()) {
             error_out = pso_err;
@@ -3004,11 +5364,19 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
         const uint32_t kv_dim = hp.n_kv_heads * hd;
         const uint32_t ff_dim = hp.is_moe ? hp.n_ff_exp : hp.n_ff;
 
-        // Cap batch size so score scratch stays bounded even at large n_ctx
+        const bool online_gqa_active =
+            (impl_->psoAttnF16Online != nil && impl_->psoAttnF16OnlineB != nil &&
+             hd <= 256u && (hd % 4u) == 0u);
+
+        // Cap batch size at 64 so MMA hits full_tile stores and MoE scratch stays SLC-resident.
         uint32_t batch_cap = std::max<uint32_t>(1u, std::min<uint32_t>(64u, max_batch_len));
-        const size_t per_tok_scores_bytes = static_cast<size_t>(hp.n_heads) * max_seq_len * sizeof(float);
-        while (batch_cap > 1u && static_cast<size_t>(batch_cap) * per_tok_scores_bytes > 64ULL * 1024ULL * 1024ULL) {
-            batch_cap /= 2u;
+        const size_t per_tok_scores_bytes = online_gqa_active
+                                                ? 64u
+                                                : (static_cast<size_t>(hp.n_heads) * max_seq_len * sizeof(float));
+        if (!online_gqa_active) {
+            while (batch_cap > 1u && static_cast<size_t>(batch_cap) * per_tok_scores_bytes > 64ULL * 1024ULL * 1024ULL) {
+                batch_cap /= 2u;
+            }
         }
         impl_->stateBatchCap = batch_cap;
 
@@ -3091,7 +5459,7 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
         impl_->stateBatchV        = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * kv_dim * sizeof(float));
         impl_->stateBatchAttnOut  = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * q_dim * sizeof(float));
         impl_->stateBatchAttnProj = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
-        impl_->stateBatchScores   = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * per_tok_scores_bytes);
+        impl_->stateBatchScores   = impl_->allocStateBuf(online_gqa_active ? 64u : (static_cast<size_t>(batch_cap) * per_tok_scores_bytes));
 
         if (hp.is_moe) {
             const uint32_t k_used = hp.n_experts_used;
@@ -3108,6 +5476,7 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
             impl_->stateBatchTopWeights    = impl_->allocStateBuf(total_pairs * sizeof(float));
             impl_->stateBatchExpertCounts  = impl_->allocStateBuf(static_cast<size_t>(hp.n_experts) * sizeof(uint32_t));
             impl_->stateBatchExpertOffsets = impl_->allocStateBuf(static_cast<size_t>(hp.n_experts) * sizeof(uint32_t));
+            impl_->stateBatchActiveExperts = impl_->allocStateBuf(static_cast<size_t>(hp.n_experts + 1u) * sizeof(uint32_t));
             impl_->stateBatchGroupedTok    = impl_->allocStateBuf(total_pairs * sizeof(uint32_t));
             impl_->stateBatchTokPairOff    = impl_->allocStateBuf(total_pairs * sizeof(uint32_t));
             impl_->stateMoeAct             = impl_->allocStateBuf(total_pairs * ff_dim * sizeof(float));
@@ -3193,9 +5562,12 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                            const std::string& in_sh, const std::string& out_sh,
                            auto&& encode_fn) -> bool {
             const uint64_t d0 = impl_->telemetryDispatches;
+            impl_->lastSelectedKernel.clear();
+            impl_->lastKernelReason.clear();
             if (!per_op_trace) {
                 encode_fn(enc);
-                impl_->recordOp(op_name, "decode", in_sh, out_sh, dtype, impl_->telemetryDispatches - d0, 0.0, 0.0);
+                impl_->recordOp(op_name, "decode", in_sh, out_sh, dtype, impl_->telemetryDispatches - d0, 0.0, 0.0,
+                                impl_->lastSelectedKernel, impl_->lastKernelReason);
                 return true;
             }
             id<MTLCommandBuffer> stepCb = [impl_->queue commandBuffer];
@@ -3207,7 +5579,8 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             double enc_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
             double gpu_ms = 0.0, host_ms = 0.0;
             if (!impl_->commitAndWait(stepCb, false, enc_ms, &gpu_ms, &host_ms)) return false;
-            impl_->recordOp(op_name, "decode", in_sh, out_sh, dtype, impl_->telemetryDispatches - d0, gpu_ms, host_ms);
+            impl_->recordOp(op_name, "decode", in_sh, out_sh, dtype, impl_->telemetryDispatches - d0, gpu_ms, host_ms,
+                            impl_->lastSelectedKernel, impl_->lastKernelReason);
             return true;
         };
 
@@ -3227,14 +5600,20 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
         })) return false;
 
         // 2. Transformer layers
+        const bool want_head = compute_logits && (logits_out != nullptr || greedy_token_out != nullptr);
+        bool next_attn_norm_done = false;
+        bool output_norm_done = false;
         for (uint32_t l = 0; l < hp.n_layers; ++l) {
             const auto& lb = impl_->layerBindings[l];
             const std::string hsh = "[" + std::to_string(hp.n_embd) + "]";
 
-            if (!runStep("attn_rmsnorm", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
-                impl_->encodeRmsSingle(e, impl_->stateHidden, lb.attn_norm.buf, impl_->stateNormed,
-                                       hp.n_embd, hp.rms_norm_eps);
-            })) return false;
+            if (!next_attn_norm_done) {
+                if (!runStep("attn_rmsnorm", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
+                    impl_->encodeRmsSingle(e, impl_->stateHidden, lb.attn_norm.buf, impl_->stateNormed,
+                                           hp.n_embd, hp.rms_norm_eps);
+                })) return false;
+            }
+            next_attn_norm_done = false;
 
             if (!runStep("attn_q_proj", ggmlTypeShortName(lb.attn_q.type), hsh, "[" + std::to_string(q_dim) + "]",
                          [&](id<MTLComputeCommandEncoder> e) {
@@ -3282,15 +5661,30 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                          "[" + std::to_string(q_dim) + "]", [&](id<MTLComputeCommandEncoder> e) {
                 AttnF16PC apc{seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
                               l, attn_scale, hp.attn_logit_softcap};
-                [e setComputePipelineState:impl_->psoAttnF16];
-                [e setBuffer:impl_->stateQ offset:0 atIndex:0];
-                [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
-                [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
-                [e setBuffer:impl_->stateAttnOut offset:0 atIndex:3];
-                [e setBuffer:impl_->stateScores offset:0 atIndex:4];
-                [e setBytes:&apc length:sizeof(apc) atIndex:5];
-                [e dispatchThreadgroups:MTLSizeMake(hp.n_heads, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                if (impl_->psoAttnF16Online && hd <= 256u && (hd % 4u) == 0u) {
+                    impl_->lastSelectedKernel = "hydroxl_gqa_attention_f16kv_online";
+                    impl_->lastKernelReason   = "Coalesced half4 online-softmax GQA without global scores buffer";
+                    [e setComputePipelineState:impl_->psoAttnF16Online];
+                    [e setBuffer:impl_->stateQ offset:0 atIndex:0];
+                    [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
+                    [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
+                    [e setBuffer:impl_->stateAttnOut offset:0 atIndex:3];
+                    [e setBytes:&apc length:sizeof(apc) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(hp.n_heads, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    impl_->lastSelectedKernel = "hydroxl_gqa_attention_f16kv";
+                    impl_->lastKernelReason   = "Legacy scores-buffer GQA fallback";
+                    [e setComputePipelineState:impl_->psoAttnF16];
+                    [e setBuffer:impl_->stateQ offset:0 atIndex:0];
+                    [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
+                    [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
+                    [e setBuffer:impl_->stateAttnOut offset:0 atIndex:3];
+                    [e setBuffer:impl_->stateScores offset:0 atIndex:4];
+                    [e setBytes:&apc length:sizeof(apc) atIndex:5];
+                    [e dispatchThreadgroups:MTLSizeMake(hp.n_heads, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
                 impl_->telemetryDispatches += 1;
             })) return false;
 
@@ -3305,16 +5699,36 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     impl_->encodeRmsSingle(e, impl_->stateAttnProj, lb.post_attn_norm.buf, impl_->stateAttnProj,
                                            hp.n_embd, hp.rms_norm_eps);
                 })) return false;
+                if (!runStep("residual_add_attn", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
+                    impl_->encodeElemwise(e, impl_->stateHidden, impl_->stateAttnProj, impl_->stateHidden, hp.n_embd, 0u);
+                })) return false;
+                if (!runStep("ffn_rmsnorm", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
+                    impl_->encodeRmsSingle(e, impl_->stateHidden, lb.ffn_norm.buf, impl_->stateNormed,
+                                           hp.n_embd, hp.rms_norm_eps);
+                })) return false;
+            } else if (impl_->psoResRmsSimd) {
+                if (!runStep("residual_add_ffn_rmsnorm", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
+                    impl_->lastSelectedKernel = "hydroxl_residual_rmsnorm_simd";
+                    impl_->lastKernelReason   = "Fused attn residual add + FFN RMSNorm";
+                    RmsPC rpc{hp.n_embd, hp.rms_norm_eps};
+                    [e setComputePipelineState:impl_->psoResRmsSimd];
+                    [e setBuffer:impl_->stateHidden offset:0 atIndex:0];
+                    [e setBuffer:impl_->stateAttnProj offset:0 atIndex:1];
+                    [e setBuffer:lb.ffn_norm.buf offset:0 atIndex:2];
+                    [e setBuffer:impl_->stateNormed offset:0 atIndex:3];
+                    [e setBytes:&rpc length:sizeof(rpc) atIndex:4];
+                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    impl_->telemetryDispatches += 1;
+                })) return false;
+            } else {
+                if (!runStep("residual_add_attn", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
+                    impl_->encodeElemwise(e, impl_->stateHidden, impl_->stateAttnProj, impl_->stateHidden, hp.n_embd, 0u);
+                })) return false;
+                if (!runStep("ffn_rmsnorm", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
+                    impl_->encodeRmsSingle(e, impl_->stateHidden, lb.ffn_norm.buf, impl_->stateNormed,
+                                           hp.n_embd, hp.rms_norm_eps);
+                })) return false;
             }
-
-            if (!runStep("residual_add_attn", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
-                impl_->encodeElemwise(e, impl_->stateHidden, impl_->stateAttnProj, impl_->stateHidden, hp.n_embd, 0u);
-            })) return false;
-
-            if (!runStep("ffn_rmsnorm", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
-                impl_->encodeRmsSingle(e, impl_->stateHidden, lb.ffn_norm.buf, impl_->stateNormed,
-                                       hp.n_embd, hp.rms_norm_eps);
-            })) return false;
 
             if (hp.is_moe) {
                 if (!runStep("moe_router_proj", "F32", hsh, "[" + std::to_string(hp.n_experts) + "]",
@@ -3328,17 +5742,30 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                              [&](id<MTLComputeCommandEncoder> e) {
                     RouteTopKPC rpc{hp.n_experts, hp.n_experts_used,
                                     hp.norm_expert_weights ? 1u : 0u, hp.expert_weights_scale};
-                    [e setComputePipelineState:impl_->psoMoeRoute];
-                    [e setBuffer:impl_->stateRouterLogits offset:0 atIndex:0];
-                    [e setBuffer:impl_->stateTopExperts offset:0 atIndex:1];
-                    [e setBuffer:impl_->stateTopWeights offset:0 atIndex:2];
-                    [e setBytes:&rpc length:sizeof(rpc) atIndex:3];
-                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (impl_->psoMoeRouteWarp32 && hp.n_experts <= 512u && hp.n_experts_used <= 16u) {
+                        impl_->lastSelectedKernel = "hydroxl_moe_route_topk_warp32";
+                        impl_->lastKernelReason   = "Barrier-free 32-lane SIMD top-k selection";
+                        [e setComputePipelineState:impl_->psoMoeRouteWarp32];
+                        [e setBuffer:impl_->stateRouterLogits offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateTopExperts offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateTopWeights offset:0 atIndex:2];
+                        [e setBytes:&rpc length:sizeof(rpc) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    } else {
+                        impl_->lastSelectedKernel = "hydroxl_moe_route_topk";
+                        impl_->lastKernelReason   = "Legacy multi-barrier router fallback";
+                        [e setComputePipelineState:impl_->psoMoeRoute];
+                        [e setBuffer:impl_->stateRouterLogits offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateTopExperts offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateTopWeights offset:0 atIndex:2];
+                        [e setBytes:&rpc length:sizeof(rpc) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                     impl_->telemetryDispatches += 1;
                 })) return false;
 
                 if (hp.ffn_activation == FFNActivation::SWIGLU) {
-                    // Phase 38 parallel fused MoE decode: 3 dispatches total across all active experts!
+                    // Phase 39 NR0=2 parallel fused MoE decode (with specialized IQ4_XS/K-quant down path!)
                     if (!runStep("moe_decode_gate_up_swiglu", ggmlTypeShortName(lb.ffn_gate_exps.type),
                                  "[k=" + std::to_string(hp.n_experts_used) + "," + std::to_string(hp.n_embd) + "]",
                                  "[k=" + std::to_string(hp.n_experts_used) + "," + std::to_string(hp.n_ff_exp) + "]",
@@ -3350,16 +5777,31 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                             static_cast<uint32_t>(lb.ffn_gate_exps.type),
                             static_cast<uint32_t>(lb.ffn_up_exps.type)
                         };
-                        [e setComputePipelineState:impl_->psoMoeDecodeGateUp];
-                        [e setBuffer:lb.ffn_gate_exps.buf offset:0 atIndex:0];
-                        [e setBuffer:impl_->stateNormed offset:0 atIndex:1];
-                        [e setBuffer:impl_->stateMoeAct offset:0 atIndex:2];
-                        [e setBuffer:impl_->stateTopExperts offset:0 atIndex:3];
-                        [e setBytes:&mpc length:sizeof(mpc) atIndex:4];
-                        [e setBuffer:lb.ffn_up_exps.buf offset:0 atIndex:5];
-                        const uint32_t gx = (hp.n_ff_exp + 3u) / 4u;
-                        [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts_used, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (impl_->psoMoeDecodeGateUpNr2) {
+                            impl_->lastSelectedKernel = "hydroxl_moe_decode_gate_up_swiglu_nr2";
+                            impl_->lastKernelReason   = "NR0=2 fused MoE gate+up+SwiGLU with threadgroup LUT (optimal occupancy)";
+                            [e setComputePipelineState:impl_->psoMoeDecodeGateUpNr2];
+                            [e setBuffer:lb.ffn_gate_exps.buf offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateNormed offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateMoeAct offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateTopExperts offset:0 atIndex:3];
+                            [e setBytes:&mpc length:sizeof(mpc) atIndex:4];
+                            [e setBuffer:lb.ffn_up_exps.buf offset:0 atIndex:5];
+                            const uint32_t gx = (hp.n_ff_exp + 7u) / 8u;
+                            [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts_used, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        } else {
+                            [e setComputePipelineState:impl_->psoMoeDecodeGateUp];
+                            [e setBuffer:lb.ffn_gate_exps.buf offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateNormed offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateMoeAct offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateTopExperts offset:0 atIndex:3];
+                            [e setBytes:&mpc length:sizeof(mpc) atIndex:4];
+                            [e setBuffer:lb.ffn_up_exps.buf offset:0 atIndex:5];
+                            const uint32_t gx = (hp.n_ff_exp + 3u) / 4u;
+                            [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts_used, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
                         impl_->telemetryDispatches += 1;
                     })) return false;
 
@@ -3371,28 +5813,68 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                             lb.ffn_down_exps.byte_offset, lb.ffn_down_exps.slice_bytes, lb.ffn_down_exps.row_bytes,
                             hp.n_embd, hp.n_ff_exp, static_cast<uint32_t>(lb.ffn_down_exps.type)
                         };
-                        [e setComputePipelineState:impl_->psoMoeDecodeDown];
-                        [e setBuffer:lb.ffn_down_exps.buf offset:0 atIndex:0];
-                        [e setBuffer:impl_->stateMoeAct offset:0 atIndex:1];
-                        [e setBuffer:impl_->stateMoeOut offset:0 atIndex:2];
-                        [e setBuffer:impl_->stateTopExperts offset:0 atIndex:3];
-                        [e setBytes:&dpc length:sizeof(dpc) atIndex:4];
-                        const uint32_t gx = (hp.n_embd + 3u) / 4u;
-                        [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts_used, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (impl_->psoMoeDecodeDownNr2) {
+                            impl_->lastSelectedKernel = "hydroxl_moe_decode_down_nr2";
+                            impl_->lastKernelReason   = "NR0=2 specialized MoE down (IQ4_XS/Q4_K/Q5_K/Q8_0) replacing dot_any_row";
+                            [e setComputePipelineState:impl_->psoMoeDecodeDownNr2];
+                            [e setBuffer:lb.ffn_down_exps.buf offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateMoeAct offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateMoeOut offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateTopExperts offset:0 atIndex:3];
+                            [e setBytes:&dpc length:sizeof(dpc) atIndex:4];
+                            const uint32_t gx = (hp.n_embd + 7u) / 8u;
+                            [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts_used, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        } else {
+                            [e setComputePipelineState:impl_->psoMoeDecodeDown];
+                            [e setBuffer:lb.ffn_down_exps.buf offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateMoeAct offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateMoeOut offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateTopExperts offset:0 atIndex:3];
+                            [e setBytes:&dpc length:sizeof(dpc) atIndex:4];
+                            const uint32_t gx = (hp.n_embd + 3u) / 4u;
+                            [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts_used, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
                         impl_->telemetryDispatches += 1;
                     })) return false;
 
-                    if (!runStep("moe_decode_reduce_residual", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
-                        MoeDecodeReducePC rpc{hp.n_embd, hp.n_experts_used};
-                        [e setComputePipelineState:impl_->psoMoeDecodeReduce];
-                        [e setBuffer:impl_->stateHidden offset:0 atIndex:0];
-                        [e setBuffer:impl_->stateMoeOut offset:0 atIndex:1];
-                        [e setBuffer:impl_->stateTopWeights offset:0 atIndex:2];
-                        [e setBytes:&rpc length:sizeof(rpc) atIndex:3];
-                        [e dispatchThreads:MTLSizeMake(hp.n_embd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                        impl_->telemetryDispatches += 1;
-                    })) return false;
+                    // Keep multi-TG parallel MoE reduce separate from next RMSNorm:
+                    // single-TG cross-layer fusion serialized 8x2048 reductions onto 1 GPU core.
+                    const bool can_fuse_next_rms = false;
+                    if (can_fuse_next_rms) {
+                        id<MTLBuffer> next_w = (l + 1u < hp.n_layers)
+                                                   ? impl_->layerBindings[l + 1u].attn_norm.buf
+                                                   : impl_->bindOutputNorm.buf;
+                        if (!runStep("moe_reduce_residual_next_rmsnorm", "F32", hsh, hsh,
+                                     [&](id<MTLComputeCommandEncoder> e) {
+                            impl_->lastSelectedKernel = "hydroxl_moe_reduce_residual_rmsnorm_simd";
+                            impl_->lastKernelReason   = "Cross-layer fused MoE reduce + residual + next RMSNorm";
+                            MoeReduceRmsPC rpc{hp.n_embd, hp.n_experts_used, hp.rms_norm_eps};
+                            [e setComputePipelineState:impl_->psoMoeReduceRmsSimd];
+                            [e setBuffer:impl_->stateHidden offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateMoeOut offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateTopWeights offset:0 atIndex:2];
+                            [e setBuffer:next_w offset:0 atIndex:3];
+                            [e setBuffer:impl_->stateNormed offset:0 atIndex:4];
+                            [e setBytes:&rpc length:sizeof(rpc) atIndex:5];
+                            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            impl_->telemetryDispatches += 1;
+                        })) return false;
+                        if (l + 1u < hp.n_layers) next_attn_norm_done = true;
+                        else output_norm_done = true;
+                    } else {
+                        if (!runStep("moe_decode_reduce_residual", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
+                            MoeDecodeReducePC rpc{hp.n_embd, hp.n_experts_used};
+                            [e setComputePipelineState:impl_->psoMoeDecodeReduce];
+                            [e setBuffer:impl_->stateHidden offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateMoeOut offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateTopWeights offset:0 atIndex:2];
+                            [e setBytes:&rpc length:sizeof(rpc) atIndex:3];
+                            [e dispatchThreads:MTLSizeMake(hp.n_embd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            impl_->telemetryDispatches += 1;
+                        })) return false;
+                    }
                 } else {
                     // Sequential GEGLU fallback on GPU if non-SwiGLU MoE architecture
                     for (uint32_t slot = 0; slot < hp.n_experts_used; ++slot) {
@@ -3451,13 +5933,14 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
         }
 
         // 3. Final output RMSNorm + optional LM head + optional deterministic greedy argmax
-        const bool want_head = compute_logits && (logits_out != nullptr || greedy_token_out != nullptr);
         if (want_head) {
             const std::string hsh = "[" + std::to_string(hp.n_embd) + "]";
-            if (!runStep("output_rmsnorm", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
-                impl_->encodeRmsSingle(e, impl_->stateHidden, impl_->bindOutputNorm.buf, impl_->stateNormed,
-                                       hp.n_embd, hp.rms_norm_eps);
-            })) return false;
+            if (!output_norm_done) {
+                if (!runStep("output_rmsnorm", "F32", hsh, hsh, [&](id<MTLComputeCommandEncoder> e) {
+                    impl_->encodeRmsSingle(e, impl_->stateHidden, impl_->bindOutputNorm.buf, impl_->stateNormed,
+                                           hp.n_embd, hp.rms_norm_eps);
+                })) return false;
+            }
             if (!runStep("lm_head", ggmlTypeShortName(impl_->bindLmHead.type),
                          hsh, "[" + std::to_string(hp.vocab_size) + "]",
                          [&](id<MTLComputeCommandEncoder> e) {
@@ -3573,10 +6056,13 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                     const std::string& in_sh, const std::string& out_sh,
                                     auto&& encode_fn) -> bool {
                 const uint64_t d0 = impl_->telemetryDispatches;
+                impl_->lastSelectedKernel.clear();
+                impl_->lastKernelReason.clear();
                 if (!per_op_trace) {
                     encode_fn(enc);
                     impl_->recordOp(op_name, "prefill", in_sh, out_sh, dtype,
-                                    impl_->telemetryDispatches - d0, 0.0, 0.0);
+                                    impl_->telemetryDispatches - d0, 0.0, 0.0,
+                                    impl_->lastSelectedKernel, impl_->lastKernelReason);
                     return true;
                 }
                 id<MTLCommandBuffer> stepCb = [impl_->queue commandBuffer];
@@ -3589,7 +6075,8 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                 double gpu_ms = 0.0, host_ms = 0.0;
                 if (!impl_->commitAndWait(stepCb, true, enc_ms, &gpu_ms, &host_ms)) return false;
                 impl_->recordOp(op_name, "prefill", in_sh, out_sh, dtype,
-                                impl_->telemetryDispatches - d0, gpu_ms, host_ms);
+                                impl_->telemetryDispatches - d0, gpu_ms, host_ms,
+                                impl_->lastSelectedKernel, impl_->lastKernelReason);
                 return true;
             };
 
@@ -3611,14 +6098,21 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
             })) return false;
 
             // 2. Layers
+            const bool want_head = compute_last_logits && is_last_chunk &&
+                                   (last_logits_out != nullptr || greedy_token_out != nullptr);
+            bool next_attn_norm_done = false;
+            bool output_norm_done = false;
             for (uint32_t l = 0; l < hp.n_layers; ++l) {
                 const auto& lb = impl_->layerBindings[l];
                 const std::string bh = "[" + batch_tag + "," + std::to_string(hp.n_embd) + "]";
 
-                if (!runPrefillOp("attn_rmsnorm_batch", "F32", bh, bh, [&](id<MTLComputeCommandEncoder> e) {
-                    impl_->encodeRmsBatch(e, impl_->stateBatchHidden, lb.attn_norm.buf,
-                                          impl_->stateBatchNormed, hp.n_embd, B, hp.rms_norm_eps);
-                })) return false;
+                if (!next_attn_norm_done) {
+                    if (!runPrefillOp("attn_rmsnorm_batch", "F32", bh, bh, [&](id<MTLComputeCommandEncoder> e) {
+                        impl_->encodeRmsBatch(e, impl_->stateBatchHidden, lb.attn_norm.buf,
+                                              impl_->stateBatchNormed, hp.n_embd, B, hp.rms_norm_eps);
+                    })) return false;
+                }
+                next_attn_norm_done = false;
 
                 if (!runPrefillOp("attn_q_matmul_batch", ggmlTypeShortName(lb.attn_q.type),
                                   bh, "[" + batch_tag + "," + std::to_string(q_dim) + "]",
@@ -3672,15 +6166,28 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                   [&](id<MTLComputeCommandEncoder> e) {
                     AttnF16BatchPC apc{chunk_pos, B, hp.sliding_window, hp.n_heads, hp.n_kv_heads,
                                        hd, impl_->stateMaxSeq, l, attn_scale, hp.attn_logit_softcap};
-                    [e setComputePipelineState:impl_->psoAttnF16Batch];
-                    [e setBuffer:impl_->stateBatchQ offset:0 atIndex:0];
-                    [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
-                    [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
-                    [e setBuffer:impl_->stateBatchAttnOut offset:0 atIndex:3];
-                    [e setBuffer:impl_->stateBatchScores offset:0 atIndex:4];
-                    [e setBytes:&apc length:sizeof(apc) atIndex:5];
-                    [e dispatchThreadgroups:MTLSizeMake(hp.n_heads, B, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (impl_->psoAttnF16OnlineB && hd <= 256u && (hd % 4u) == 0u) {
+                        impl_->lastSelectedKernel = "hydroxl_gqa_attention_f16kv_online_batch";
+                        impl_->lastKernelReason   = "Coalesced half4 online-softmax GQA batch without global scores";
+                        [e setComputePipelineState:impl_->psoAttnF16OnlineB];
+                        [e setBuffer:impl_->stateBatchQ offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
+                        [e setBuffer:impl_->stateBatchAttnOut offset:0 atIndex:3];
+                        [e setBytes:&apc length:sizeof(apc) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(hp.n_heads, B, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [e setComputePipelineState:impl_->psoAttnF16Batch];
+                        [e setBuffer:impl_->stateBatchQ offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
+                        [e setBuffer:impl_->stateBatchAttnOut offset:0 atIndex:3];
+                        [e setBuffer:impl_->stateBatchScores offset:0 atIndex:4];
+                        [e setBytes:&apc length:sizeof(apc) atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake(hp.n_heads, B, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                     impl_->telemetryDispatches += 1;
                 })) return false;
 
@@ -3695,17 +6202,38 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                         impl_->encodeRmsBatch(e, impl_->stateBatchAttnProj, lb.post_attn_norm.buf,
                                               impl_->stateBatchAttnProj, hp.n_embd, B, hp.rms_norm_eps);
                     })) return false;
+                    if (!runPrefillOp("residual_add_attn_batch", "F32", bh, bh, [&](id<MTLComputeCommandEncoder> e) {
+                        impl_->encodeElemwise(e, impl_->stateBatchHidden, impl_->stateBatchAttnProj,
+                                              impl_->stateBatchHidden, B * hp.n_embd, 0u);
+                    })) return false;
+                    if (!runPrefillOp("ffn_rmsnorm_batch", "F32", bh, bh, [&](id<MTLComputeCommandEncoder> e) {
+                        impl_->encodeRmsBatch(e, impl_->stateBatchHidden, lb.ffn_norm.buf,
+                                              impl_->stateBatchNormed, hp.n_embd, B, hp.rms_norm_eps);
+                    })) return false;
+                } else if (impl_->psoResRmsSimdB) {
+                    if (!runPrefillOp("residual_add_ffn_rmsnorm_batch", "F32", bh, bh, [&](id<MTLComputeCommandEncoder> e) {
+                        impl_->lastSelectedKernel = "hydroxl_residual_rmsnorm_simd_batch";
+                        impl_->lastKernelReason   = "Fused batched attn residual add + FFN RMSNorm";
+                        RmsBatchPC rpc{hp.n_embd, B, hp.rms_norm_eps};
+                        [e setComputePipelineState:impl_->psoResRmsSimdB];
+                        [e setBuffer:impl_->stateBatchHidden offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateBatchAttnProj offset:0 atIndex:1];
+                        [e setBuffer:lb.ffn_norm.buf offset:0 atIndex:2];
+                        [e setBuffer:impl_->stateBatchNormed offset:0 atIndex:3];
+                        [e setBytes:&rpc length:sizeof(rpc) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                    })) return false;
+                } else {
+                    if (!runPrefillOp("residual_add_attn_batch", "F32", bh, bh, [&](id<MTLComputeCommandEncoder> e) {
+                        impl_->encodeElemwise(e, impl_->stateBatchHidden, impl_->stateBatchAttnProj,
+                                              impl_->stateBatchHidden, B * hp.n_embd, 0u);
+                    })) return false;
+                    if (!runPrefillOp("ffn_rmsnorm_batch", "F32", bh, bh, [&](id<MTLComputeCommandEncoder> e) {
+                        impl_->encodeRmsBatch(e, impl_->stateBatchHidden, lb.ffn_norm.buf,
+                                              impl_->stateBatchNormed, hp.n_embd, B, hp.rms_norm_eps);
+                    })) return false;
                 }
-
-                if (!runPrefillOp("residual_add_attn_batch", "F32", bh, bh, [&](id<MTLComputeCommandEncoder> e) {
-                    impl_->encodeElemwise(e, impl_->stateBatchHidden, impl_->stateBatchAttnProj,
-                                          impl_->stateBatchHidden, B * hp.n_embd, 0u);
-                })) return false;
-
-                if (!runPrefillOp("ffn_rmsnorm_batch", "F32", bh, bh, [&](id<MTLComputeCommandEncoder> e) {
-                    impl_->encodeRmsBatch(e, impl_->stateBatchHidden, lb.ffn_norm.buf,
-                                          impl_->stateBatchNormed, hp.n_embd, B, hp.rms_norm_eps);
-                })) return false;
 
                 if (hp.is_moe) {
                     if (!runPrefillOp("moe_router_matmul_batch", "F32", bh,
@@ -3721,12 +6249,23 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                       [&](id<MTLComputeCommandEncoder> e) {
                         RouteTopKPC rpc{hp.n_experts, hp.n_experts_used,
                                         hp.norm_expert_weights ? 1u : 0u, hp.expert_weights_scale};
-                        [e setComputePipelineState:impl_->psoMoeRouteBatch];
-                        [e setBuffer:impl_->stateBatchRouterLogits offset:0 atIndex:0];
-                        [e setBuffer:impl_->stateBatchTopExperts offset:0 atIndex:1];
-                        [e setBuffer:impl_->stateBatchTopWeights offset:0 atIndex:2];
-                        [e setBytes:&rpc length:sizeof(rpc) atIndex:3];
-                        [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (impl_->psoMoeRouteWarp32B && hp.n_experts <= 512u && hp.n_experts_used <= 16u) {
+                            impl_->lastSelectedKernel = "hydroxl_moe_route_topk_warp32_batch";
+                            impl_->lastKernelReason   = "Barrier-free 32-lane SIMD batched top-k selection";
+                            [e setComputePipelineState:impl_->psoMoeRouteWarp32B];
+                            [e setBuffer:impl_->stateBatchRouterLogits offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateBatchTopExperts offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchTopWeights offset:0 atIndex:2];
+                            [e setBytes:&rpc length:sizeof(rpc) atIndex:3];
+                            [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        } else {
+                            [e setComputePipelineState:impl_->psoMoeRouteBatch];
+                            [e setBuffer:impl_->stateBatchRouterLogits offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateBatchTopExperts offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchTopWeights offset:0 atIndex:2];
+                            [e setBytes:&rpc length:sizeof(rpc) atIndex:3];
+                            [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
                         impl_->telemetryDispatches += 1;
                     })) return false;
 
@@ -3735,14 +6274,28 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                       "[groups:" + std::to_string(hp.n_experts) + "]",
                                       [&](id<MTLComputeCommandEncoder> e) {
                         MoeGroupBuildPC gpc{B, hp.n_experts_used, hp.n_experts};
-                        [e setComputePipelineState:impl_->psoMoeBuildGroups];
-                        [e setBuffer:impl_->stateBatchTopExperts offset:0 atIndex:0];
-                        [e setBuffer:impl_->stateBatchExpertCounts offset:0 atIndex:1];
-                        [e setBuffer:impl_->stateBatchExpertOffsets offset:0 atIndex:2];
-                        [e setBuffer:impl_->stateBatchGroupedTok offset:0 atIndex:3];
-                        [e setBuffer:impl_->stateBatchTokPairOff offset:0 atIndex:4];
-                        [e setBytes:&gpc length:sizeof(gpc) atIndex:5];
-                        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                        if (impl_->psoMoeBuildGroupsPar && hp.n_experts <= 512u) {
+                            impl_->lastSelectedKernel = "hydroxl_moe_build_expert_groups_par";
+                            impl_->lastKernelReason   = "Parallel 128-thread atomic histogram + scatter";
+                            [e setComputePipelineState:impl_->psoMoeBuildGroupsPar];
+                            [e setBuffer:impl_->stateBatchTopExperts offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateBatchExpertCounts offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchExpertOffsets offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateBatchGroupedTok offset:0 atIndex:3];
+                            [e setBuffer:impl_->stateBatchTokPairOff offset:0 atIndex:4];
+                            [e setBytes:&gpc length:sizeof(gpc) atIndex:5];
+                            [e setBuffer:impl_->stateBatchActiveExperts offset:0 atIndex:6];
+                            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        } else {
+                            [e setComputePipelineState:impl_->psoMoeBuildGroups];
+                            [e setBuffer:impl_->stateBatchTopExperts offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateBatchExpertCounts offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchExpertOffsets offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateBatchGroupedTok offset:0 atIndex:3];
+                            [e setBuffer:impl_->stateBatchTokPairOff offset:0 atIndex:4];
+                            [e setBytes:&gpc length:sizeof(gpc) atIndex:5];
+                            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                        }
                         impl_->telemetryDispatches += 1;
                     })) return false;
 
@@ -3757,18 +6310,60 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                             static_cast<uint32_t>(lb.ffn_up_exps.type),
                             act_op
                         };
-                        [e setComputePipelineState:impl_->psoMoeGroupedGateUp];
-                        [e setBuffer:lb.ffn_gate_exps.buf offset:0 atIndex:0];
-                        [e setBuffer:impl_->stateBatchNormed offset:0 atIndex:1];
-                        [e setBuffer:impl_->stateBatchExpertCounts offset:0 atIndex:2];
-                        [e setBuffer:impl_->stateBatchExpertOffsets offset:0 atIndex:3];
-                        [e setBuffer:impl_->stateBatchGroupedTok offset:0 atIndex:4];
-                        [e setBuffer:impl_->stateMoeAct offset:0 atIndex:5];
-                        [e setBytes:&mpc length:sizeof(mpc) atIndex:6];
-                        [e setBuffer:lb.ffn_up_exps.buf offset:0 atIndex:7];
-                        const uint32_t gx = (hp.n_ff_exp + 3u) / 4u;
-                        [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        auto isMmaQt = [](GGMLType t) {
+                            const uint32_t qt = static_cast<uint32_t>(t);
+                            return qt == 0u || qt == 1u || qt == 8u || qt == 12u || qt == 13u || qt == 14u || qt == 23u;
+                        };
+                        const bool use_moe_mma = impl_->hasSimdgroupMatrix && impl_->psoMoeGroupedGateUpMma &&
+                                                 impl_->psoMoeBuildGroupsPar && hp.n_experts <= 512u &&
+                                                 B >= 256u && (hp.n_embd % 32u) == 0u &&
+                                                 isMmaQt(lb.ffn_gate_exps.type) && isMmaQt(lb.ffn_up_exps.type);
+                        if (use_moe_mma) {
+                            impl_->lastSelectedKernel = "hydroxl_moe_grouped_gate_up_swiglu_mma";
+                            impl_->lastKernelReason   = "Grouped MoE prefill batch>=256: single-buffered simdgroup_matrix MMA with active-expert compaction";
+                            [e setComputePipelineState:impl_->psoMoeGroupedGateUpMma];
+                            [e setBuffer:lb.ffn_gate_exps.buf offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateBatchNormed offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchExpertCounts offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateBatchExpertOffsets offset:0 atIndex:3];
+                            [e setBuffer:impl_->stateBatchGroupedTok offset:0 atIndex:4];
+                            [e setBuffer:impl_->stateMoeAct offset:0 atIndex:5];
+                            [e setBytes:&mpc length:sizeof(mpc) atIndex:6];
+                            [e setBuffer:lb.ffn_up_exps.buf offset:0 atIndex:7];
+                            [e setBuffer:impl_->stateBatchActiveExperts offset:0 atIndex:8];
+                            const uint32_t gx = (hp.n_ff_exp + 31u) / 32u;
+                            [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        } else if (impl_->psoMoeGroupedGateUp8 && impl_->psoMoeBuildGroupsPar && hp.n_experts <= 512u) {
+                            impl_->lastSelectedKernel = "hydroxl_moe_grouped_gate_up_swiglu_tc8";
+                            impl_->lastKernelReason   = "TILE_C=8 NR0=2 grouped MoE gate+up+SwiGLU with active-expert compaction";
+                            [e setComputePipelineState:impl_->psoMoeGroupedGateUp8];
+                            [e setBuffer:lb.ffn_gate_exps.buf offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateBatchNormed offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchExpertCounts offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateBatchExpertOffsets offset:0 atIndex:3];
+                            [e setBuffer:impl_->stateBatchGroupedTok offset:0 atIndex:4];
+                            [e setBuffer:impl_->stateMoeAct offset:0 atIndex:5];
+                            [e setBytes:&mpc length:sizeof(mpc) atIndex:6];
+                            [e setBuffer:lb.ffn_up_exps.buf offset:0 atIndex:7];
+                            [e setBuffer:impl_->stateBatchActiveExperts offset:0 atIndex:8];
+                            const uint32_t gx = (hp.n_ff_exp + 7u) / 8u;
+                            [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        } else {
+                            [e setComputePipelineState:impl_->psoMoeGroupedGateUp];
+                            [e setBuffer:lb.ffn_gate_exps.buf offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateBatchNormed offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchExpertCounts offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateBatchExpertOffsets offset:0 atIndex:3];
+                            [e setBuffer:impl_->stateBatchGroupedTok offset:0 atIndex:4];
+                            [e setBuffer:impl_->stateMoeAct offset:0 atIndex:5];
+                            [e setBytes:&mpc length:sizeof(mpc) atIndex:6];
+                            [e setBuffer:lb.ffn_up_exps.buf offset:0 atIndex:7];
+                            const uint32_t gx = (hp.n_ff_exp + 3u) / 4u;
+                            [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
                         impl_->telemetryDispatches += 1;
                     })) return false;
 
@@ -3779,31 +6374,95 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                             lb.ffn_down_exps.byte_offset, lb.ffn_down_exps.slice_bytes, lb.ffn_down_exps.row_bytes,
                             hp.n_embd, hp.n_ff_exp, static_cast<uint32_t>(lb.ffn_down_exps.type)
                         };
-                        [e setComputePipelineState:impl_->psoMoeGroupedDown];
-                        [e setBuffer:lb.ffn_down_exps.buf offset:0 atIndex:0];
-                        [e setBuffer:impl_->stateMoeAct offset:0 atIndex:1];
-                        [e setBuffer:impl_->stateBatchExpertCounts offset:0 atIndex:2];
-                        [e setBuffer:impl_->stateBatchExpertOffsets offset:0 atIndex:3];
-                        [e setBuffer:impl_->stateMoeOut offset:0 atIndex:4];
-                        [e setBytes:&dpc length:sizeof(dpc) atIndex:5];
-                        const uint32_t gx = (hp.n_embd + 3u) / 4u;
-                        [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        auto isMmaQtD = [](GGMLType t) {
+                            const uint32_t qt = static_cast<uint32_t>(t);
+                            return qt == 0u || qt == 1u || qt == 8u || qt == 12u || qt == 13u || qt == 14u || qt == 23u;
+                        };
+                        const bool use_moe_down_mma = impl_->hasSimdgroupMatrix && impl_->psoMoeGroupedDownMma &&
+                                                      impl_->psoMoeBuildGroupsPar && hp.n_experts <= 512u &&
+                                                      B >= 256u && (hp.n_ff_exp % 32u) == 0u &&
+                                                      isMmaQtD(lb.ffn_down_exps.type);
+                        if (use_moe_down_mma) {
+                            impl_->lastSelectedKernel = "hydroxl_moe_grouped_down_mma";
+                            impl_->lastKernelReason   = "Grouped MoE down prefill batch>=256: single-buffered simdgroup_matrix MMA with active-expert compaction";
+                            [e setComputePipelineState:impl_->psoMoeGroupedDownMma];
+                            [e setBuffer:lb.ffn_down_exps.buf offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateMoeAct offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchExpertCounts offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateBatchExpertOffsets offset:0 atIndex:3];
+                            [e setBuffer:impl_->stateMoeOut offset:0 atIndex:4];
+                            [e setBytes:&dpc length:sizeof(dpc) atIndex:5];
+                            [e setBuffer:impl_->stateBatchActiveExperts offset:0 atIndex:6];
+                            const uint32_t gx = (hp.n_embd + 31u) / 32u;
+                            [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        } else if (impl_->psoMoeGroupedDown8 && impl_->psoMoeBuildGroupsPar && hp.n_experts <= 512u) {
+                            impl_->lastSelectedKernel = "hydroxl_moe_grouped_down_tc8";
+                            impl_->lastKernelReason   = "TILE_C=8 NR0=2 grouped MoE down with active-expert compaction";
+                            [e setComputePipelineState:impl_->psoMoeGroupedDown8];
+                            [e setBuffer:lb.ffn_down_exps.buf offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateMoeAct offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchExpertCounts offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateBatchExpertOffsets offset:0 atIndex:3];
+                            [e setBuffer:impl_->stateMoeOut offset:0 atIndex:4];
+                            [e setBytes:&dpc length:sizeof(dpc) atIndex:5];
+                            [e setBuffer:impl_->stateBatchActiveExperts offset:0 atIndex:6];
+                            const uint32_t gx = (hp.n_embd + 7u) / 8u;
+                            [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        } else {
+                            [e setComputePipelineState:impl_->psoMoeGroupedDown];
+                            [e setBuffer:lb.ffn_down_exps.buf offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateMoeAct offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchExpertCounts offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateBatchExpertOffsets offset:0 atIndex:3];
+                            [e setBuffer:impl_->stateMoeOut offset:0 atIndex:4];
+                            [e setBytes:&dpc length:sizeof(dpc) atIndex:5];
+                            const uint32_t gx = (hp.n_embd + 3u) / 4u;
+                            [e dispatchThreadgroups:MTLSizeMake(std::max(1u, gx), hp.n_experts, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
                         impl_->telemetryDispatches += 1;
                     })) return false;
 
-                    if (!runPrefillOp("moe_batch_reduce_residual", "F32", bh, bh,
-                                      [&](id<MTLComputeCommandEncoder> e) {
-                        MoeDecodeReducePC rpc{hp.n_embd, hp.n_experts_used};
-                        [e setComputePipelineState:impl_->psoMoeBatchReduce];
-                        [e setBuffer:impl_->stateBatchHidden offset:0 atIndex:0];
-                        [e setBuffer:impl_->stateMoeOut offset:0 atIndex:1];
-                        [e setBuffer:impl_->stateBatchTopWeights offset:0 atIndex:2];
-                        [e setBuffer:impl_->stateBatchTokPairOff offset:0 atIndex:3];
-                        [e setBytes:&rpc length:sizeof(rpc) atIndex:4];
-                        [e dispatchThreads:MTLSizeMake(hp.n_embd, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                        impl_->telemetryDispatches += 1;
-                    })) return false;
+                    // Keep parallel batched MoE reduce separate from next RMSNorm for multi-core occupancy.
+                    const bool can_fuse_next_rms_b = false;
+                    if (can_fuse_next_rms_b) {
+                        id<MTLBuffer> next_w = (l + 1u < hp.n_layers)
+                                                   ? impl_->layerBindings[l + 1u].attn_norm.buf
+                                                   : impl_->bindOutputNorm.buf;
+                        if (!runPrefillOp("moe_batch_reduce_residual_next_rmsnorm", "F32", bh, bh,
+                                          [&](id<MTLComputeCommandEncoder> e) {
+                            impl_->lastSelectedKernel = "hydroxl_moe_batch_reduce_residual_rmsnorm_simd";
+                            impl_->lastKernelReason   = "Cross-layer fused batched MoE reduce + residual + next RMSNorm";
+                            MoeReduceRmsPC rpc{hp.n_embd, hp.n_experts_used, hp.rms_norm_eps};
+                            [e setComputePipelineState:impl_->psoMoeBatchReduceRms];
+                            [e setBuffer:impl_->stateBatchHidden offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateMoeOut offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchTopWeights offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateBatchTokPairOff offset:0 atIndex:3];
+                            [e setBuffer:next_w offset:0 atIndex:4];
+                            [e setBuffer:impl_->stateBatchNormed offset:0 atIndex:5];
+                            [e setBytes:&rpc length:sizeof(rpc) atIndex:6];
+                            [e dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            impl_->telemetryDispatches += 1;
+                        })) return false;
+                        if (l + 1u < hp.n_layers) next_attn_norm_done = true;
+                        else output_norm_done = true;
+                    } else {
+                        if (!runPrefillOp("moe_batch_reduce_residual", "F32", bh, bh,
+                                          [&](id<MTLComputeCommandEncoder> e) {
+                            MoeDecodeReducePC rpc{hp.n_embd, hp.n_experts_used};
+                            [e setComputePipelineState:impl_->psoMoeBatchReduce];
+                            [e setBuffer:impl_->stateBatchHidden offset:0 atIndex:0];
+                            [e setBuffer:impl_->stateMoeOut offset:0 atIndex:1];
+                            [e setBuffer:impl_->stateBatchTopWeights offset:0 atIndex:2];
+                            [e setBuffer:impl_->stateBatchTokPairOff offset:0 atIndex:3];
+                            [e setBytes:&rpc length:sizeof(rpc) atIndex:4];
+                            [e dispatchThreads:MTLSizeMake(hp.n_embd, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            impl_->telemetryDispatches += 1;
+                        })) return false;
+                    }
                 } else {
                     const std::string bff = "[" + batch_tag + "," + std::to_string(hp.n_ff) + "]";
                     if (!runPrefillOp("ffn_gate_matmul_batch", ggmlTypeShortName(lb.ffn_gate.type),
@@ -3846,27 +6505,69 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                 }
             }
 
-            const bool want_head = compute_last_logits && is_last_chunk &&
-                                   (last_logits_out != nullptr || greedy_token_out != nullptr);
             if (want_head) {
                 const uint64_t last_tok_byte_off = static_cast<uint64_t>(B - 1u) * hp.n_embd * sizeof(float);
-                if (!runPrefillOp("output_rmsnorm", "F32", "[" + std::to_string(hp.n_embd) + "]",
-                                  "[" + std::to_string(hp.n_embd) + "]", [&](id<MTLComputeCommandEncoder> e) {
-                    RmsPC pc{hp.n_embd, hp.rms_norm_eps};
-                    [e setComputePipelineState:impl_->psoRmsSimd];
-                    [e setBuffer:impl_->stateBatchHidden offset:last_tok_byte_off atIndex:0];
-                    [e setBuffer:impl_->bindOutputNorm.buf offset:0 atIndex:1];
-                    [e setBuffer:impl_->stateNormed offset:0 atIndex:2];
-                    [e setBytes:&pc length:sizeof(pc) atIndex:3];
-                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    impl_->telemetryDispatches += 1;
-                })) return false;
+                if (output_norm_done) {
+                    if (!runPrefillOp("lm_head", ggmlTypeShortName(impl_->bindLmHead.type),
+                                      "[" + std::to_string(hp.n_embd) + "]", "[" + std::to_string(hp.vocab_size) + "]",
+                                      [&](id<MTLComputeCommandEncoder> e) {
+                        QuantBinding& lm = impl_->bindLmHead;
+                        id<MTLBuffer> x_last = impl_->stateBatchNormed;
+                        // Encode lm_head reading last token row directly via offset.
+                        KernelContext kctx;
+                        kctx.backend = KernelBackend::METAL;
+                        kctx.op = KernelOpKind::MATVEC_QUANT;
+                        kctx.m_rows = lm.rows;
+                        kctx.k_cols = lm.cols;
+                        kctx.batch = 1;
+                        kctx.quant_type = static_cast<uint32_t>(lm.type);
+                        kctx.has_metal_simdgroup_matrix = impl_->hasSimdgroupMatrix;
+                        KernelDecision kd = KernelSelector::select(kctx);
+                        uint32_t rows_per_tg = 4, tg_threads = 128;
+                        id<MTLComputePipelineState> pso = impl_->psoForQMatvec(lm.type, rows_per_tg, tg_threads);
+                        if (kd.kernel_name == "hydroxl_qmatvec_iq4xs_nr4_simd" && impl_->psoQMatvecIQ4XSNr4) { pso = impl_->psoQMatvecIQ4XSNr4; rows_per_tg = 16; tg_threads = 128; }
+                        else if (kd.kernel_name == "hydroxl_qmatvec_iq4xs_nr2_simd" && impl_->psoQMatvecIQ4XSNr2) { pso = impl_->psoQMatvecIQ4XSNr2; rows_per_tg = 8; tg_threads = 128; }
+                        else if (kd.kernel_name == "hydroxl_qmatvec_q8_0_nr4_simd" && impl_->psoQMatvecQ8_0Nr4) { pso = impl_->psoQMatvecQ8_0Nr4; rows_per_tg = 16; tg_threads = 128; }
+                        else if (kd.kernel_name == "hydroxl_qmatvec_q8_0_nr2_simd" && impl_->psoQMatvecQ8_0Nr2) { pso = impl_->psoQMatvecQ8_0Nr2; rows_per_tg = 8; tg_threads = 128; }
+                        else if (kd.kernel_name == "hydroxl_qmatvec_q5k_nr4_simd" && impl_->psoQMatvecQ5KNr4) { pso = impl_->psoQMatvecQ5KNr4; rows_per_tg = 16; tg_threads = 128; }
+                        else if (kd.kernel_name == "hydroxl_qmatvec_q5k_nr2_simd" && impl_->psoQMatvecQ5KNr2) { pso = impl_->psoQMatvecQ5KNr2; rows_per_tg = 8; tg_threads = 128; }
+                        else if (kd.kernel_name == "hydroxl_qmatvec_q4k_nr4_simd" && impl_->psoQMatvecQ4KNr4) { pso = impl_->psoQMatvecQ4KNr4; rows_per_tg = 16; tg_threads = 128; }
+                        else if (kd.kernel_name == "hydroxl_qmatvec_q4k_nr2_simd" && impl_->psoQMatvecQ4KNr2) { pso = impl_->psoQMatvecQ4KNr2; rows_per_tg = 8; tg_threads = 128; }
+                        else if (kd.kernel_name == "hydroxl_qmatvec_q6k_nr2_simd" && impl_->psoQMatvecQ6KNr2) { pso = impl_->psoQMatvecQ6KNr2; rows_per_tg = 16; tg_threads = 256; }
+                        impl_->lastSelectedKernel = kd.kernel_name;
+                        impl_->lastKernelReason   = kd.reason;
+                        QMatvecPC pc{lm.byte_offset, lm.row_bytes, lm.slice_bytes, lm.rows,
+                                     lm.cols, static_cast<uint32_t>(lm.type), 0xFFFFFFFFu};
+                        [e setComputePipelineState:pso];
+                        [e setBuffer:lm.buf offset:0 atIndex:0];
+                        [e setBuffer:x_last offset:last_tok_byte_off atIndex:1];
+                        [e setBuffer:impl_->stateLogits offset:0 atIndex:2];
+                        [e setBytes:&pc length:sizeof(pc) atIndex:3];
+                        [e setBuffer:impl_->dummyF32 offset:0 atIndex:4];
+                        const uint32_t n_tg = (lm.rows + rows_per_tg - 1u) / rows_per_tg;
+                        [e dispatchThreadgroups:MTLSizeMake(std::max(1u, n_tg), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(tg_threads, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                    })) return false;
+                } else {
+                    if (!runPrefillOp("output_rmsnorm", "F32", "[" + std::to_string(hp.n_embd) + "]",
+                                      "[" + std::to_string(hp.n_embd) + "]", [&](id<MTLComputeCommandEncoder> e) {
+                        RmsPC pc{hp.n_embd, hp.rms_norm_eps};
+                        [e setComputePipelineState:impl_->psoRmsSimd];
+                        [e setBuffer:impl_->stateBatchHidden offset:last_tok_byte_off atIndex:0];
+                        [e setBuffer:impl_->bindOutputNorm.buf offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateNormed offset:0 atIndex:2];
+                        [e setBytes:&pc length:sizeof(pc) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                    })) return false;
 
-                if (!runPrefillOp("lm_head", ggmlTypeShortName(impl_->bindLmHead.type),
-                                  "[" + std::to_string(hp.n_embd) + "]", "[" + std::to_string(hp.vocab_size) + "]",
-                                  [&](id<MTLComputeCommandEncoder> e) {
-                    impl_->encodeQMatvec(e, impl_->bindLmHead, impl_->stateNormed, impl_->stateLogits, nil, 0xFFFFFFFFu);
-                })) return false;
+                    if (!runPrefillOp("lm_head", ggmlTypeShortName(impl_->bindLmHead.type),
+                                      "[" + std::to_string(hp.n_embd) + "]", "[" + std::to_string(hp.vocab_size) + "]",
+                                      [&](id<MTLComputeCommandEncoder> e) {
+                        impl_->encodeQMatvec(e, impl_->bindLmHead, impl_->stateNormed, impl_->stateLogits, nil, 0xFFFFFFFFu);
+                    })) return false;
+                }
 
                 if (greedy_token_out != nullptr) {
                     if (!runPrefillOp("argmax_f32", "F32", "[" + std::to_string(hp.vocab_size) + "]", "[1]",
@@ -4028,6 +6729,17 @@ void MetalTensorOps::shutdown() {
         impl_->psoMoeDecodeGateUp = impl_->psoMoeDecodeDown = impl_->psoMoeDecodeReduce = nil;
         impl_->psoMoeBuildGroups = impl_->psoMoeGroupedGateUp = impl_->psoMoeGroupedDown = impl_->psoMoeBatchReduce = nil;
         impl_->psoArgmaxF32 = nil;
+        impl_->psoQMatvecIQ4XSNr2 = impl_->psoQMatvecIQ4XSNr4 = nil;
+        impl_->psoQMatvecQ8_0Nr2 = impl_->psoQMatvecQ4KNr2 = impl_->psoQMatvecQ5KNr2 = impl_->psoQMatvecQ6KNr2 = nil;
+        impl_->psoQMatvecQ8_0Nr4 = impl_->psoQMatvecQ4KNr4 = impl_->psoQMatvecQ5KNr4 = nil;
+        impl_->psoMatvecF32Nr4 = impl_->psoMoeRouteWarp32 = impl_->psoMoeRouteWarp32B = nil;
+        impl_->psoMoeDecodeGateUpNr2 = impl_->psoMoeDecodeDownNr2 = nil;
+        impl_->psoMoeDecodeGateUpNr4 = impl_->psoMoeDecodeDownNr4 = nil;
+        impl_->psoMoeBuildGroupsPar = impl_->psoMoeGroupedGateUp8 = impl_->psoMoeGroupedDown8 = nil;
+        impl_->psoMoeGroupedGateUpMma = impl_->psoMoeGroupedDownMma = nil;
+        impl_->psoMoeReduceRmsSimd = impl_->psoMoeBatchReduceRms = nil;
+        impl_->psoAttnF16Online = impl_->psoAttnF16OnlineB = impl_->psoResRmsSimd = impl_->psoResRmsSimdB = nil;
+        impl_->psoQMatmulQ8_0 = impl_->psoQMatmulMma64x32 = nil;
 
         impl_->library = nil;
         impl_->queue   = nil;

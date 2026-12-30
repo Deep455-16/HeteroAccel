@@ -17,11 +17,28 @@ namespace agr {
 // CPU
 // ---------------------------------------------------------------------
 struct CPUInfo {
-    std::string vendor;          // e.g. "GenuineIntel", "AuthenticAMD"
+    std::string vendor;          // e.g. "GenuineIntel", "AuthenticAMD", "Apple"
     std::string model_name;      // e.g. "Intel(R) Core(TM) i5-1235U"
     uint32_t logical_processors = 0;
     uint32_t physical_cores = 0; // 0 if it could not be determined
     std::string architecture;    // "x86_64", "arm64", "unknown"
+
+    // Phase 39: Performance-oriented topology & SIMD/ISA feature detection (additive)
+    uint32_t performance_cores = 0;   // Super+Performance cores on Apple Silicon; else physical_cores
+    uint32_t cache_line_bytes = 64;   // 128 on Apple Silicon, 64 typical x86
+    bool has_neon = false;
+    bool has_arm_dotprod = false;
+    bool has_arm_i8mm = false;
+    bool has_fp16 = false;
+    bool has_apple_accelerate = false;
+    bool has_avx = false;
+    bool has_avx2 = false;
+    bool has_fma = false;
+    bool has_f16c = false;
+    bool has_avx512f = false;
+    bool has_avx512bw = false;
+    bool has_avx512vnni = false;
+    bool has_cblas = false;
 };
 
 // ---------------------------------------------------------------------

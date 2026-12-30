@@ -792,6 +792,28 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
     raw_buf_.clear();
     raw_buf_.shrink_to_fit();
 
+    // When all weights have been expanded into F32 vectors (!use_quant_mmap),
+    // close the mmap immediately so Windows does not hold an open file handle
+    // (which blocks deletion while the HydroXLModel instance is still alive),
+    // and clear raw view pointers so nothing can dangle.
+    if (!use_quant_mmap) {
+        tok_embd_view_ = QuantTensorView{};
+        lm_head_view_  = QuantTensorView{};
+        for (auto& w : layers_) {
+            w.attn_q_view        = QuantTensorView{};
+            w.attn_k_view        = QuantTensorView{};
+            w.attn_v_view        = QuantTensorView{};
+            w.attn_out_view      = QuantTensorView{};
+            w.ffn_gate_view      = QuantTensorView{};
+            w.ffn_up_view        = QuantTensorView{};
+            w.ffn_down_view      = QuantTensorView{};
+            w.ffn_gate_exps_view = QuantTensorView{};
+            w.ffn_up_exps_view   = QuantTensorView{};
+            w.ffn_down_exps_view = QuantTensorView{};
+        }
+        mmap_.reset();
+    }
+
     loaded_ = true;
     return true;
 }

@@ -1,0 +1,157 @@
+#version 450
+// HydroXL Phase 39 — Portable Quantized Matrix-Vector Multiply
+// Supports F32 (0), F16 (1), Q4_0 (2), Q5_1 (7), Q8_0 (8), IQ4_NL (20), IQ4_XS (23)
+// using raw 32-bit word buffer reads (no VK_KHR_shader_float16_int8 required).
+// One workgroup (256 threads) per output row.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer MatW   { uint w_words[]; };
+layout(set = 0, binding = 1) readonly  buffer VecX   { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer VecOut { float result[]; };
+
+layout(push_constant) uniform PC {
+    uint m_rows;
+    uint k_cols;
+    uint qtype;
+    uint row_bytes;
+} pc;
+
+shared float partials[256];
+
+const int kIQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+);
+
+uint read_u8(uint byte_off) {
+    uint word = w_words[byte_off >> 2];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+uint read_u16(uint byte_off) {
+    return read_u8(byte_off) | (read_u8(byte_off + 1u) << 8);
+}
+
+uint read_u32(uint byte_off) {
+    return read_u8(byte_off)
+         | (read_u8(byte_off + 1u) << 8)
+         | (read_u8(byte_off + 2u) << 16)
+         | (read_u8(byte_off + 3u) << 24);
+}
+
+float read_f16(uint byte_off) {
+    return unpackHalf2x16(read_u16(byte_off)).x;
+}
+
+float read_f32(uint byte_off) {
+    return uintBitsToFloat(w_words[byte_off >> 2]);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.m_rows) return;
+
+    uint row_base = row * pc.row_bytes;
+    float sum = 0.0;
+
+    if (pc.qtype == 0u) { // F32
+        for (uint k = tid; k < pc.k_cols; k += 256u) {
+            sum += read_f32(row_base + k * 4u) * x[k];
+        }
+    } else if (pc.qtype == 1u) { // F16
+        for (uint k = tid; k < pc.k_cols; k += 256u) {
+            sum += read_f16(row_base + k * 2u) * x[k];
+        }
+    } else if (pc.qtype == 2u) { // Q4_0 (32 elems, 18 B)
+        uint nb = pc.k_cols >> 5;
+        for (uint b = tid; b < nb; b += 256u) {
+            uint blk = row_base + b * 18u;
+            float d = read_f16(blk);
+            uint xb = b * 32u;
+            float bsum = 0.0;
+            for (uint j = 0u; j < 16u; ++j) {
+                uint q = read_u8(blk + 2u + j);
+                bsum += float(int(q & 0xFu) - 8) * x[xb + j];
+                bsum += float(int(q >> 4) - 8) * x[xb + j + 16u];
+            }
+            sum += d * bsum;
+        }
+    } else if (pc.qtype == 7u) { // Q5_1 (32 elems, 24 B)
+        uint nb = pc.k_cols >> 5;
+        for (uint b = tid; b < nb; b += 256u) {
+            uint blk = row_base + b * 24u;
+            float d = read_f16(blk);
+            float m = read_f16(blk + 2u);
+            uint qh = read_u32(blk + 4u);
+            uint xb = b * 32u;
+            float bsum = 0.0;
+            for (uint j = 0u; j < 16u; ++j) {
+                uint q = read_u8(blk + 8u + j);
+                uint q0 = (q & 0xFu) | (((qh >> j) << 4) & 0x10u);
+                uint q1 = (q >> 4)   | ((qh >> (j + 12u)) & 0x10u);
+                bsum += (d * float(q0) + m) * x[xb + j];
+                bsum += (d * float(q1) + m) * x[xb + j + 16u];
+            }
+            sum += bsum;
+        }
+    } else if (pc.qtype == 8u) { // Q8_0 (32 elems, 34 B)
+        uint nb = pc.k_cols >> 5;
+        for (uint b = tid; b < nb; b += 256u) {
+            uint blk = row_base + b * 34u;
+            float d = read_f16(blk);
+            uint xb = b * 32u;
+            float bsum = 0.0;
+            for (uint j = 0u; j < 32u; ++j) {
+                int q = int(read_u8(blk + 2u + j));
+                if (q >= 128) q -= 256;
+                bsum += float(q) * x[xb + j];
+            }
+            sum += d * bsum;
+        }
+    } else if (pc.qtype == 20u) { // IQ4_NL (32 elems, 18 B)
+        uint nb = pc.k_cols >> 5;
+        for (uint b = tid; b < nb; b += 256u) {
+            uint blk = row_base + b * 18u;
+            float d = read_f16(blk);
+            uint xb = b * 32u;
+            float bsum = 0.0;
+            for (uint j = 0u; j < 16u; ++j) {
+                uint q = read_u8(blk + 2u + j);
+                bsum += float(kIQ4NL[q & 0xFu]) * x[xb + j];
+                bsum += float(kIQ4NL[q >> 4]) * x[xb + j + 16u];
+            }
+            sum += d * bsum;
+        }
+    } else if (pc.qtype == 23u) { // IQ4_XS (256 elems, 136 B)
+        uint nb = pc.k_cols >> 8;
+        for (uint b = tid; b < nb; b += 256u) {
+            uint blk = row_base + b * 136u;
+            float d = read_f16(blk);
+            uint sh = read_u16(blk + 2u);
+            for (uint sub = 0u; sub < 8u; ++sub) {
+                uint sl = read_u8(blk + 4u + (sub >> 1));
+                int ls = int((sl >> (4u * (sub & 1u))) & 0xFu) | (int((sh >> (2u * sub)) & 3u) << 4);
+                float dl = d * float(ls - 32);
+                uint qbase = blk + 8u + sub * 16u;
+                uint xb = b * 256u + sub * 32u;
+                float ssum = 0.0;
+                for (uint j = 0u; j < 16u; ++j) {
+                    uint q = read_u8(qbase + j);
+                    ssum += float(kIQ4NL[q & 0xFu]) * x[xb + j];
+                    ssum += float(kIQ4NL[q >> 4]) * x[xb + j + 16u];
+                }
+                sum += dl * ssum;
+            }
+        }
+    }
+
+    partials[tid] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) partials[tid] += partials[tid + s];
+        barrier();
+    }
+    if (tid == 0u) result[row] = partials[0];
+}

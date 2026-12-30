@@ -24,6 +24,7 @@
 
 #include "hydroxl/HydroXLModel.h"
 #include "hydroxl/HydroXLKVCache.h"
+#include "hydroxl/HydroXLDebugTrace.h"
 
 #include <cstdint>
 #include <vector>
@@ -50,11 +51,24 @@ public:
                  std::vector<float>& logits,
                  bool compute_logits = true);
 
+    /// Phase 39: Batched prefill forward pass for `count` consecutive tokens
+    /// starting at `pos_start`. Uses matmul_quant / matmul, parallel batched
+    /// attention, and expert-grouped MoE dispatch. When `compute_logits` is true,
+    /// writes final-token logits into `logits[0..vocab_size-1]`.
+    bool forwardBatch(const uint32_t* tokens, uint32_t count, uint32_t pos_start,
+                      std::vector<float>& logits,
+                      bool compute_logits = true);
+
+    /// Attach optional stage-tracing instrumentation (zero overhead when null or disabled).
+    void setDebugTrace(HydroXLDebugTrace* trace) noexcept { debug_trace_ = trace; }
+    HydroXLDebugTrace* debugTrace() const noexcept { return debug_trace_; }
+
     std::string lastError() const { return last_error_; }
 
 private:
-    const HydroXLModel* model_    = nullptr;
-    HydroXLKVCache*     kv_cache_ = nullptr;
+    const HydroXLModel* model_       = nullptr;
+    HydroXLKVCache*     kv_cache_    = nullptr;
+    HydroXLDebugTrace*  debug_trace_ = nullptr;
 
     mutable std::string last_error_;
 

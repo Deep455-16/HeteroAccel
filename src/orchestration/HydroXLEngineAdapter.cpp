@@ -4,9 +4,11 @@
 #include "orchestration/HydroXLEngineAdapter.h"
 #include "compat/ModelValidator.h"
 #include "generation/GenerationBudget.h"
+#include "hardware/CPUDetector.h"
 #include "hardware/MemoryTelemetry.h"
 #include "hydroxl/GGUFLoader.h"
 #include "hydroxl/HydroXLOps.h"
+#include "hydroxl/KernelSelector.h"
 
 #include <algorithm>
 #include <chrono>
@@ -240,7 +242,9 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     uint32_t pos = 0;
 
     auto t_prefill_start = std::chrono::steady_clock::now();
-    for (size_t pi = 0; pi < prompt_tokens.size(); ++pi) {
+    constexpr size_t kCpuPrefillChunk = 32;
+    std::vector<uint32_t> chunk_ids;
+    for (size_t pi = 0; pi < prompt_tokens.size(); ) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
             res.success = false;
             res.error = "Cancelled";
@@ -252,19 +256,73 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
             res.finish_reason = generation::finish::kTimeBudget;
             return true;
         }
-        const bool compute_logits = (pi + 1 == prompt_tokens.size());
-        if (!forward_pass_->forward(static_cast<uint32_t>(prompt_tokens[pi]), pos, logits, compute_logits)) {
+        const size_t cnt = std::min(kCpuPrefillChunk, prompt_tokens.size() - pi);
+        const bool compute_logits = (pi + cnt == prompt_tokens.size());
+        chunk_ids.resize(cnt);
+        for (size_t k = 0; k < cnt; ++k) chunk_ids[k] = static_cast<uint32_t>(prompt_tokens[pi + k]);
+        if (!forward_pass_->forwardBatch(chunk_ids.data(), static_cast<uint32_t>(cnt), pos, logits, compute_logits)) {
             res.success = false;
             res.error = "Prefill failed: " + forward_pass_->lastError();
             return false;
         }
-        ++pos;
+        pos += static_cast<uint32_t>(cnt);
+        pi += cnt;
     }
     auto t_prefill_end = std::chrono::steady_clock::now();
     res.prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
     if (res.prompt_eval_ms > 0.0 && res.prompt_tokens > 0) {
         res.prompt_tokens_per_second = static_cast<float>(
             static_cast<double>(res.prompt_tokens) / (res.prompt_eval_ms / 1000.0));
+    }
+
+    // Phase 39: Record CPU kernel selection transparency.
+    if (model_ && model_->hparams().n_layers > 0) {
+        const auto& hp = model_->hparams();
+        const auto& l0 = model_->layer(0);
+        const auto cpu_info = CPUDetector::detect();
+        hydroxl::KernelContext kctx;
+        kctx.backend = hydroxl::KernelBackend::CPU;
+        kctx.cpu_info = cpu_info;
+        kctx.batch = static_cast<uint32_t>(std::min<size_t>(kCpuPrefillChunk, prompt_tokens.size()));
+        kctx.m_rows = hp.n_heads * hp.n_head_dim;
+        kctx.k_cols = hp.n_embd;
+        kctx.quant_type = static_cast<uint32_t>(l0.attn_q_view.isValid() ? l0.attn_q_view.type : hydroxl::GGMLType::F32);
+        kctx.op = (kctx.batch > 1) ? hydroxl::KernelOpKind::MATMUL_QUANT : hydroxl::KernelOpKind::MATVEC_QUANT;
+        const auto prefill_kd = hydroxl::KernelSelector::select(kctx);
+
+        kctx.batch = 1;
+        kctx.op = hydroxl::KernelOpKind::MATVEC_QUANT;
+        const auto decode_kd = hydroxl::KernelSelector::select(kctx);
+
+        res.transparency.pipeline_mode = "cpu_batched_prefill+q8_decode";
+        res.transparency.op_timing_mode = "host_wall_clock";
+        res.transparency.prefill_batched = (prompt_tokens.size() > 1);
+        res.transparency.prefill_batch_size_used = static_cast<uint32_t>(std::min<size_t>(kCpuPrefillChunk, prompt_tokens.size()));
+        res.transparency.fallback_count = 0;
+
+        hydroxl::OpExecutionRecord rec_p;
+        rec_p.op_name = "cpu_prefill_matmul";
+        rec_p.stage = "prefill";
+        rec_p.selected_backend = "hydroxl_cpu";
+        rec_p.actual_backend = "cpu";
+        rec_p.dtype = hydroxl::KernelSelector::quantName(kctx.quant_type);
+        rec_p.call_count = 1;
+        rec_p.execution_ms = res.prompt_eval_ms;
+        rec_p.executed_on_gpu = false;
+        rec_p.selected_kernel = prefill_kd.kernel_name;
+        rec_p.kernel_reason = prefill_kd.reason;
+        res.transparency.op_records.push_back(std::move(rec_p));
+
+        hydroxl::OpExecutionRecord rec_d;
+        rec_d.op_name = "cpu_decode_matvec";
+        rec_d.stage = "decode";
+        rec_d.selected_backend = "hydroxl_cpu";
+        rec_d.actual_backend = "cpu";
+        rec_d.dtype = hydroxl::KernelSelector::quantName(kctx.quant_type);
+        rec_d.executed_on_gpu = false;
+        rec_d.selected_kernel = decode_kd.kernel_name;
+        rec_d.kernel_reason = decode_kd.reason;
+        res.transparency.op_records.push_back(std::move(rec_d));
     }
 
     hydroxl::SamplerParams sp;
@@ -470,6 +528,24 @@ bool HydroXLVulkanEngineAdapter::initialize(const std::string& model_path, std::
         return false;
     }
 
+    // Upload layer weights (prefer raw quantized SSBOs when quantized shaders are loaded)
+    auto uploadLayerMat = [&](const std::string& name, const hydroxl::QuantTensorView& view,
+                              const std::vector<float>& f32_fallback) -> bool {
+        if (vk_ops_.hasQuantShaders() && view.isValid() &&
+            hydroxl::VulkanTensorOps::supportsQuantType(static_cast<uint32_t>(view.type))) {
+            if (vk_ops_.uploadQuantTensor(name, view.data, view.n_bytes,
+                                          static_cast<uint32_t>(view.type),
+                                          static_cast<uint32_t>(view.row_bytes),
+                                          view.rows, view.cols)) {
+                return true;
+            }
+        }
+        if (!f32_fallback.empty()) {
+            return vk_ops_.uploadTensor(name, f32_fallback.data(), static_cast<uint32_t>(f32_fallback.size()));
+        }
+        return true;
+    };
+
     // Upload output norm and LM head
     if (!model_->outputNorm().empty()) {
         if (!vk_ops_.uploadTensor("output_norm", model_->outputNorm().data(), static_cast<uint32_t>(model_->outputNorm().size()))) {
@@ -478,15 +554,12 @@ bool HydroXLVulkanEngineAdapter::initialize(const std::string& model_path, std::
             return false;
         }
     }
-    if (!model_->lmHead().empty()) {
-        if (!vk_ops_.uploadTensor("output.weight", model_->lmHead().data(), static_cast<uint32_t>(model_->lmHead().size()))) {
-            error = "Failed to upload output.weight: " + vk_ops_.lastError();
-            model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
-            return false;
-        }
+    if (!uploadLayerMat("output.weight", model_->lmHeadView(), model_->lmHead())) {
+        error = "Failed to upload output.weight: " + vk_ops_.lastError();
+        model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
+        return false;
     }
 
-    // Upload layer weights
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
         const auto& w = model_->layer(l);
         std::string pfx = "blk." + std::to_string(l) + ".";
@@ -497,33 +570,25 @@ bool HydroXLVulkanEngineAdapter::initialize(const std::string& model_path, std::
                 return false;
             }
         }
-        if (!w.attn_q.empty()) {
-            if (!vk_ops_.uploadTensor(pfx + "attn_q", w.attn_q.data(), static_cast<uint32_t>(w.attn_q.size()))) {
-                error = "Failed to upload " + pfx + "attn_q: " + vk_ops_.lastError();
-                model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
-                return false;
-            }
+        if (!uploadLayerMat(pfx + "attn_q", w.attn_q_view, w.attn_q)) {
+            error = "Failed to upload " + pfx + "attn_q: " + vk_ops_.lastError();
+            model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
+            return false;
         }
-        if (!w.attn_k.empty()) {
-            if (!vk_ops_.uploadTensor(pfx + "attn_k", w.attn_k.data(), static_cast<uint32_t>(w.attn_k.size()))) {
-                error = "Failed to upload " + pfx + "attn_k: " + vk_ops_.lastError();
-                model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
-                return false;
-            }
+        if (!uploadLayerMat(pfx + "attn_k", w.attn_k_view, w.attn_k)) {
+            error = "Failed to upload " + pfx + "attn_k: " + vk_ops_.lastError();
+            model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
+            return false;
         }
-        if (!w.attn_v.empty()) {
-            if (!vk_ops_.uploadTensor(pfx + "attn_v", w.attn_v.data(), static_cast<uint32_t>(w.attn_v.size()))) {
-                error = "Failed to upload " + pfx + "attn_v: " + vk_ops_.lastError();
-                model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
-                return false;
-            }
+        if (!uploadLayerMat(pfx + "attn_v", w.attn_v_view, w.attn_v)) {
+            error = "Failed to upload " + pfx + "attn_v: " + vk_ops_.lastError();
+            model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
+            return false;
         }
-        if (!w.attn_out.empty()) {
-            if (!vk_ops_.uploadTensor(pfx + "attn_output", w.attn_out.data(), static_cast<uint32_t>(w.attn_out.size()))) {
-                error = "Failed to upload " + pfx + "attn_output: " + vk_ops_.lastError();
-                model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
-                return false;
-            }
+        if (!uploadLayerMat(pfx + "attn_output", w.attn_out_view, w.attn_out)) {
+            error = "Failed to upload " + pfx + "attn_output: " + vk_ops_.lastError();
+            model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
+            return false;
         }
         if (!w.ffn_norm.empty()) {
             if (!vk_ops_.uploadTensor(pfx + "ffn_norm", w.ffn_norm.data(), static_cast<uint32_t>(w.ffn_norm.size()))) {
@@ -532,26 +597,20 @@ bool HydroXLVulkanEngineAdapter::initialize(const std::string& model_path, std::
                 return false;
             }
         }
-        if (!w.ffn_gate.empty()) {
-            if (!vk_ops_.uploadTensor(pfx + "ffn_gate", w.ffn_gate.data(), static_cast<uint32_t>(w.ffn_gate.size()))) {
-                error = "Failed to upload " + pfx + "ffn_gate: " + vk_ops_.lastError();
-                model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
-                return false;
-            }
+        if (!uploadLayerMat(pfx + "ffn_gate", w.ffn_gate_view, w.ffn_gate)) {
+            error = "Failed to upload " + pfx + "ffn_gate: " + vk_ops_.lastError();
+            model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
+            return false;
         }
-        if (!w.ffn_up.empty()) {
-            if (!vk_ops_.uploadTensor(pfx + "ffn_up", w.ffn_up.data(), static_cast<uint32_t>(w.ffn_up.size()))) {
-                error = "Failed to upload " + pfx + "ffn_up: " + vk_ops_.lastError();
-                model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
-                return false;
-            }
+        if (!uploadLayerMat(pfx + "ffn_up", w.ffn_up_view, w.ffn_up)) {
+            error = "Failed to upload " + pfx + "ffn_up: " + vk_ops_.lastError();
+            model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
+            return false;
         }
-        if (!w.ffn_down.empty()) {
-            if (!vk_ops_.uploadTensor(pfx + "ffn_down", w.ffn_down.data(), static_cast<uint32_t>(w.ffn_down.size()))) {
-                error = "Failed to upload " + pfx + "ffn_down: " + vk_ops_.lastError();
-                model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
-                return false;
-            }
+        if (!uploadLayerMat(pfx + "ffn_down", w.ffn_down_view, w.ffn_down)) {
+            error = "Failed to upload " + pfx + "ffn_down: " + vk_ops_.lastError();
+            model_.reset(); tokenizer_.reset(); kv_cache_.reset(); vk_ops_.shutdown(); is_ready_ = false;
+            return false;
         }
     }
 
@@ -607,9 +666,8 @@ bool HydroXLVulkanEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
         logits.resize(vocab);
     }
 
-    // Step 1: Embedding lookup on CPU (+ Gemma sqrt(n_embd) scaling)
-    if (!hydroxl::embed_lookup(model_->tokenEmbedding().data(), token_id,
-                               vocab, n_embd, hidden_.data())) {
+    // Step 1: Embedding lookup on CPU (supports both F32 and quantized_mmap modes)
+    if (!model_->embedToken(token_id, hidden_.data())) {
         err = "Invalid token_id=" + std::to_string(token_id);
         return false;
     }
@@ -618,6 +676,13 @@ bool HydroXLVulkanEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
             hidden_[i] *= hp.embedding_scale;
         }
     }
+
+    auto runMatvec = [&](const std::string& name, const float* x, float* out, uint32_t m, uint32_t k) -> bool {
+        if (vk_ops_.hasQuantTensor(name)) {
+            return vk_ops_.qmatvecHost(name, x, out, m, k);
+        }
+        return vk_ops_.matvecHost(name, x, out, m, k);
+    };
 
     // Step 2: Transformer layers
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
@@ -630,16 +695,16 @@ bool HydroXLVulkanEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
             return false;
         }
 
-        // 2b. QKV projections on GPU
-        if (!vk_ops_.matvecHost(pfx + "attn_q", normed_.data(), q_buf_.data(), n_heads * head_dim, n_embd)) {
+        // 2b. QKV projections on GPU (quantized SSBO fast path when available)
+        if (!runMatvec(pfx + "attn_q", normed_.data(), q_buf_.data(), n_heads * head_dim, n_embd)) {
             err = "GPU matvec attn_q failed at layer " + std::to_string(l) + ": " + vk_ops_.lastError();
             return false;
         }
-        if (!vk_ops_.matvecHost(pfx + "attn_k", normed_.data(), k_buf_.data(), n_kv * head_dim, n_embd)) {
+        if (!runMatvec(pfx + "attn_k", normed_.data(), k_buf_.data(), n_kv * head_dim, n_embd)) {
             err = "GPU matvec attn_k failed at layer " + std::to_string(l) + ": " + vk_ops_.lastError();
             return false;
         }
-        if (!vk_ops_.matvecHost(pfx + "attn_v", normed_.data(), v_buf_.data(), n_kv * head_dim, n_embd)) {
+        if (!runMatvec(pfx + "attn_v", normed_.data(), v_buf_.data(), n_kv * head_dim, n_embd)) {
             err = "GPU matvec attn_v failed at layer " + std::to_string(l) + ": " + vk_ops_.lastError();
             return false;
         }
@@ -656,6 +721,16 @@ bool HydroXLVulkanEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
         if (!w.attn_v_bias.empty()) {
             for (uint32_t i = 0; i < n_kv * head_dim; ++i)
                 v_buf_[i] += w.attn_v_bias[i];
+        }
+
+        // Optional Qwen3 / Qwen3-MoE per-head QK RMSNorm before RoPE
+        if (!w.attn_q_norm.empty()) {
+            hydroxl::per_head_rms_norm(q_buf_.data(), w.attn_q_norm.data(),
+                                       n_heads, head_dim, hp.rms_norm_eps);
+        }
+        if (!w.attn_k_norm.empty()) {
+            hydroxl::per_head_rms_norm(k_buf_.data(), w.attn_k_norm.data(),
+                                       n_kv, head_dim, hp.rms_norm_eps);
         }
 
         // 2c. RoPE on CPU (NORM or NEOX, partial rope_dim)
@@ -688,7 +763,7 @@ bool HydroXLVulkanEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
         }
 
         // 2f. Output projection on GPU (+ optional Gemma 2 post-attention norm)
-        if (!vk_ops_.matvecHost(pfx + "attn_output", attn_out_.data(), proj_out_.data(), n_embd, n_heads * head_dim)) {
+        if (!runMatvec(pfx + "attn_output", attn_out_.data(), proj_out_.data(), n_embd, n_heads * head_dim)) {
             err = "GPU matvec attn_output failed at layer " + std::to_string(l) + ": " + vk_ops_.lastError();
             return false;
         }
@@ -709,11 +784,11 @@ bool HydroXLVulkanEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
         }
 
         // 2i. SwiGLU / GeGLU FFN on GPU (+ optional Gemma 2 post-FFN norm)
-        if (!vk_ops_.matvecHost(pfx + "ffn_gate", normed_.data(), gate_buf_.data(), n_ff, n_embd)) {
+        if (!runMatvec(pfx + "ffn_gate", normed_.data(), gate_buf_.data(), n_ff, n_embd)) {
             err = "GPU matvec ffn_gate failed at layer " + std::to_string(l) + ": " + vk_ops_.lastError();
             return false;
         }
-        if (!vk_ops_.matvecHost(pfx + "ffn_up", normed_.data(), up_buf_.data(), n_ff, n_embd)) {
+        if (!runMatvec(pfx + "ffn_up", normed_.data(), up_buf_.data(), n_ff, n_embd)) {
             err = "GPU matvec ffn_up failed at layer " + std::to_string(l) + ": " + vk_ops_.lastError();
             return false;
         }
@@ -725,7 +800,7 @@ bool HydroXLVulkanEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
                 return false;
             }
         }
-        if (!vk_ops_.matvecHost(pfx + "ffn_down", ffn_buf_.data(), ffn_out_.data(), n_embd, n_ff)) {
+        if (!runMatvec(pfx + "ffn_down", ffn_buf_.data(), ffn_out_.data(), n_embd, n_ff)) {
             err = "GPU matvec ffn_down failed at layer " + std::to_string(l) + ": " + vk_ops_.lastError();
             return false;
         }
@@ -750,8 +825,8 @@ bool HydroXLVulkanEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
         return false;
     }
 
-    // Step 4: LM head on GPU (+ optional Gemma 2 final logit softcapping)
-    if (!vk_ops_.matvecHost("output.weight", normed_.data(), logits.data(), vocab, n_embd)) {
+    // Step 4: LM head on GPU (supports both quantized SSBO and F32)
+    if (!runMatvec("output.weight", normed_.data(), logits.data(), vocab, n_embd)) {
         err = "GPU LM head matvec failed: " + vk_ops_.lastError();
         return false;
     }
@@ -775,7 +850,37 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
 
     res = InferenceResult();
     res.backend_used = "hydroxl_vulkan";
-    res.gpu_used = true;
+    const bool is_sw_vk = vk_ops_.isSoftwareDevice();
+    res.gpu_used = !is_sw_vk;
+
+    // Phase 39: Explicit Vulkan kernel selection and software-ICD telemetry.
+    {
+        hydroxl::KernelContext kctx;
+        kctx.backend = hydroxl::KernelBackend::VULKAN;
+        kctx.op = vk_ops_.hasQuantShaders() ? hydroxl::KernelOpKind::MATVEC_QUANT
+                                            : hydroxl::KernelOpKind::MATVEC_F32;
+        kctx.is_vulkan_software_icd = is_sw_vk;
+        const auto kd = hydroxl::KernelSelector::select(kctx);
+
+        res.transparency.pipeline_mode = is_sw_vk ? "vulkan_software_icd" : "vulkan_compute";
+        res.transparency.op_timing_mode = "host_wall_clock";
+        hydroxl::OpExecutionRecord rec;
+        rec.op_name = "vulkan_matvec";
+        rec.stage = "decode";
+        rec.selected_backend = "hydroxl_vulkan";
+        rec.actual_backend = is_sw_vk ? "vulkan_software_icd" : "vulkan_gpu";
+        rec.dtype = vk_ops_.hasQuantShaders() ? "QUANT" : "F32";
+        rec.executed_on_gpu = !is_sw_vk;
+        rec.fallback_occurred = is_sw_vk;
+        if (is_sw_vk) {
+            rec.fallback_reason = "SOFTWARE_ICD: " + vk_ops_.deviceName();
+            res.transparency.fallback_count = 1;
+            res.transparency.fallback_reasons.push_back(rec.fallback_reason);
+        }
+        rec.selected_kernel = kd.kernel_name;
+        rec.kernel_reason = kd.reason;
+        res.transparency.op_records.push_back(std::move(rec));
+    }
 
     if (!is_ready_ || !model_ || !tokenizer_ || !kv_cache_ || !vk_ops_.isReady()) {
         res.success = false;
@@ -1704,7 +1809,13 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
             }
         }
 
-        const uint32_t batch_cap = unbatched_ ? 1u : std::max<uint32_t>(1u, feasibility_.recommended_prefill_batch);
+        uint32_t batch_cap = unbatched_ ? 1u : std::max<uint32_t>(1u, feasibility_.recommended_prefill_batch);
+        // Phase 39: allow batch_cap=64 under NORMAL pressure with >= 2 GiB headroom
+        // so hardware simdgroup_matrix 64x32 MMA stays saturated and MoE scratch fits in SLC.
+        if (!unbatched_ && feasibility_.recommended_prefill_batch >= 32u &&
+            feasibility_.full_residency_feasible) {
+            batch_cap = 64u;
+        }
         if (!metal_ops_.prepareTransformerState(hp, max_seq, batch_cap, feasibility_.full_residency_feasible)) {
             error = "Failed to prepare Metal transformer state: " + metal_ops_.lastError();
             model_.reset();

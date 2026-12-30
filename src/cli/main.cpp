@@ -16,8 +16,14 @@
 #include "scheduler/CostModel.h"
 #include "inference/HeteroRuntime.h"
 #include "generation/GenerationBudget.h"
+#include "generation/PromptTemplates.h"
+#include "hydroxl/HydroXLDebugTrace.h"
 #include "hydroxl/HydroXLEngine.h"
+#include "hydroxl/HydroXLForwardPass.h"
+#include "hydroxl/HydroXLKVCache.h"
+#include "hydroxl/HydroXLModel.h"
 #include "hydroxl/HydroXLOps.h"
+#include "hydroxl/HydroXLTokenizer.h"
 #include "hydroxl/MetalTensorOps.h"
 #include "hydroxl/GGUFLoader.h"
 #include "orchestration/EngineOrchestrator.h"
@@ -1240,7 +1246,7 @@ int runInferenceCommand(const std::vector<std::string>& args) {
 int runChatCommand(const std::vector<std::string>& args) {
     std::string model_path;
     agr::GenerationOptions opts;
-    opts.max_tokens = 24;
+    opts.max_tokens = 512;
     bool collaborative_mode = true;
 
     for (size_t i = 0; i < args.size(); ++i) {
@@ -1711,9 +1717,13 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
     float temperature = 0.8f;
     float top_p = 0.95f;
     bool use_chat = false;
+    bool force_raw = false;
     bool no_think = false;
+    bool force_think = false;
     bool greedy = false;
     bool trace_ops = false;
+    bool debug_stages = false;
+    std::string debug_stages_path;
     bool dump_telemetry_json = false;
     std::string telemetry_json_path;
 
@@ -1736,10 +1746,19 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
         if (parseFloatArg(args, i, "--temp", temperature))            continue;
         if (parseFloatArg(args, i, "--temperature", temperature))     continue;
         if (parseFloatArg(args, i, "--top-p", top_p))                 continue;
-        if (args[i] == "--chat")     { use_chat = true; continue; }
-        if (args[i] == "--no-think") { no_think = true; use_chat = true; continue; }
+        if (args[i] == "--chat")     { use_chat = true; force_raw = false; continue; }
+        if (args[i] == "--raw" || args[i] == "--no-chat") { force_raw = true; use_chat = false; continue; }
+        if (args[i] == "--no-think") { no_think = true; force_think = false; use_chat = true; force_raw = false; continue; }
+        if (args[i] == "--think")    { force_think = true; no_think = false; continue; }
         if (args[i] == "--greedy")   { greedy = true; temperature = 0.0f; continue; }
         if (args[i] == "--trace-ops") { trace_ops = true; continue; }
+        if (args[i] == "--debug-stages") {
+            debug_stages = true;
+            if (i + 1 < args.size() && args[i + 1].rfind("--", 0) != 0) {
+                debug_stages_path = args[++i];
+            }
+            continue;
+        }
         if (args[i] == "--telemetry-json") {
             dump_telemetry_json = true;
             if (i + 1 < args.size() && args[i + 1].rfind("--", 0) != 0) {
@@ -1749,6 +1768,22 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
         }
     }
     if (greedy) temperature = 0.0f;
+
+    // Inspect GGUF header for embedded chat template before resolving default budget.
+    std::string gguf_chat_template;
+    std::string gguf_arch;
+    if (!model_path.empty()) {
+        agr::hydroxl::GGUFLoader hdr;
+        if (hdr.open(model_path)) {
+            gguf_chat_template = hdr.kvString("tokenizer.chat_template", "");
+            gguf_arch = hdr.kvString("general.architecture", "");
+        }
+    }
+
+    const bool is_qwen3_arch = (gguf_arch == "qwen3" || gguf_arch == "qwen3moe");
+    if (max_tokens == 0 && is_qwen3_arch && !force_raw && !no_think) {
+        max_tokens = 512;
+    }
 
     agr::generation::TaskProfile profile = agr::generation::TaskProfile::AUTO;
     if (!agr::generation::profileFromString(profile_name, profile)) {
@@ -1771,8 +1806,16 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
         std::cerr << "ERROR: No model path provided.\n"
                   << "  Usage: adaptive-gpu infer --model <path.gguf> [--prompt <text>]\n"
                   << "                            [--backend hydroxl_metal|metal|hydroxl_cpu|vulkan|cuda]\n"
-                  << "                            [--max-tokens <N>] [--n-ctx <N>] [--temp <f>] [--chat] [--no-think]\n";
+                  << "                            [--max-tokens <N>] [--n-ctx <N>] [--temp <f>] [--greedy]\n"
+                  << "                            [--chat|--raw] [--think|--no-think] [--debug-stages [out.json]]\n";
         return 1;
+    }
+    if (gguf_chat_template.empty() && gguf_arch.empty()) {
+        agr::hydroxl::GGUFLoader hdr;
+        if (hdr.open(model_path)) {
+            gguf_chat_template = hdr.kvString("tokenizer.chat_template", "");
+            gguf_arch = hdr.kvString("general.architecture", "");
+        }
     }
     if (forced_backend == "cpu") forced_backend = "hydroxl_cpu";
     else if (forced_backend == "vulkan") forced_backend = "hydroxl_vulkan";
@@ -1814,26 +1857,27 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
 
     EngineOrchestrator::SelectionResult sel = orch.select_backend(req);
 
-    std::string rendered_prompt = prompt;
+    const bool eff_no_think = force_think ? false : no_think;
+    const auto formatted = agr::generation::formatModelChatPrompt(
+        prompt, system_prompt,
+        gguf_arch.empty() ? req.model_arch : gguf_arch,
+        gguf_chat_template,
+        use_chat, force_raw, eff_no_think);
+    std::string rendered_prompt = formatted.text;
     std::vector<std::string> eff_stops = bres.budget.stop_sequences;
-    bool parse_special = false;
-    if (use_chat) {
-        std::ostringstream chat;
-        if (!system_prompt.empty()) {
-            chat << "<|im_start|>system\n" << system_prompt << "<|im_end|>\n";
+    for (const auto& s : formatted.stop_sequences) {
+        if (std::find(eff_stops.begin(), eff_stops.end(), s) == eff_stops.end()) {
+            eff_stops.push_back(s);
         }
-        chat << "<|im_start|>user\n" << prompt << "<|im_end|>\n<|im_start|>assistant\n";
-        if (no_think) {
-            chat << "<think>\n\n</think>\n\n";
-        }
-        rendered_prompt = chat.str();
-        parse_special = true;
-        eff_stops.push_back("<|im_end|>");
     }
+    bool parse_special = formatted.parse_special;
 
     std::cout << "=== HeteroAccel Orchestrated Inference ===\n";
     std::cout << "Model:   " << model_path << "\n";
     std::cout << "Arch:    " << req.model_arch << " (n_ctx=" << req.n_ctx << ", quant=" << req.quant_type << ")\n";
+    std::cout << "Format:  " << formatted.format_name
+              << (formatted.applied_template && !use_chat ? " (auto from GGUF tokenizer.chat_template; pass --raw for raw completion)" : "")
+              << "\n";
     std::cout << "Backend: " << sel.selected_backend << "\n";
     std::cout << "Reason:  " << sel.reason << "\n";
     if (!sel.rejected_backends.empty()) {
@@ -1979,6 +2023,44 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
             }
         }
     }
+    if (debug_stages) {
+        engine.reset(); // Release live engine allocations before capturing stage trace
+        agr::hydroxl::HydroXLModel dmodel;
+        agr::hydroxl::HydroXLTokenizer dtok;
+        agr::hydroxl::GGUFLoader dg;
+        if (dmodel.load(model_path) && dg.open(model_path) && dtok.loadFromGGUF(dg)) {
+            const auto& dhp = dmodel.hparams();
+            const uint32_t dctx = static_cast<uint32_t>(std::min<int>(effective_ctx, static_cast<int>(dhp.n_ctx_max)));
+            agr::hydroxl::HydroXLKVCache dkv;
+            if (dkv.allocate(dhp.n_layers, dhp.n_kv_heads, dctx, dhp.n_head_dim)) {
+                agr::hydroxl::HydroXLForwardPass dfp;
+                agr::hydroxl::HydroXLDebugTrace dtrace;
+                dtrace.enabled = true;
+                dfp.attach(&dmodel, &dkv);
+                dfp.setDebugTrace(&dtrace);
+                auto dids = dtok.encode(rendered_prompt, dtok.addsBos(), parse_special);
+                std::vector<uint32_t> uids(dids.begin(), dids.end());
+                std::vector<float> dlogits;
+                if (!uids.empty() && dfp.forwardBatch(uids.data(), static_cast<uint32_t>(uids.size()), 0u, dlogits, true)) {
+                    const std::string dj = dtrace.toJson();
+                    if (!debug_stages_path.empty()) {
+                        std::ofstream df(debug_stages_path);
+                        if (df) {
+                            df << dj << "\n";
+                            std::cout << "Stage debug trace JSON written to: " << debug_stages_path << "\n";
+                        } else {
+                            std::cerr << "WARNING: Could not write stage debug JSON to " << debug_stages_path << "\n";
+                        }
+                    } else {
+                        std::cout << "\n" << dtrace.toTextReport();
+                    }
+                } else {
+                    std::cerr << "WARNING: Stage debug trace failed: " << dfp.lastError() << "\n";
+                }
+            }
+        }
+    }
+
     std::cout << "Total time:   " << (int)total_ms << " ms\n";
 
     return 0;
@@ -2172,26 +2254,55 @@ int main(int argc, char** argv) {
         // Register the engine so the registry picks it up
         HydroXLEngine::registerInRegistry();
 
-        std::string model_path, prompt = "Hello, world!";
-        int max_tokens = 128;
+        std::string model_path, prompt = "Hello, world!", system_prompt;
+        int max_tokens = 256;
+        int n_ctx = 2048;
         float temperature = 0.8f;
+        bool use_chat = false;
+        bool force_raw = false;
+        bool no_think = false;
+        bool force_think = false;
+        bool greedy = false;
 
         for (size_t i = 1; i < args.size(); ++i) {
             if ((args[i] == "--model" || args[i] == "-m") && i + 1 < args.size())
                 model_path = args[++i];
             else if ((args[i] == "--prompt" || args[i] == "-p") && i + 1 < args.size())
                 prompt = args[++i];
+            else if (args[i] == "--system" && i + 1 < args.size())
+                system_prompt = args[++i];
             else if ((args[i] == "--max-tokens" || args[i] == "-n") && i + 1 < args.size())
                 max_tokens = std::stoi(args[++i]);
-            else if ((args[i] == "--temperature" || args[i] == "-t") && i + 1 < args.size())
+            else if (args[i] == "--n-ctx" && i + 1 < args.size())
+                n_ctx = std::stoi(args[++i]);
+            else if ((args[i] == "--temperature" || args[i] == "-t" || args[i] == "--temp") && i + 1 < args.size())
                 temperature = std::stof(args[++i]);
+            else if (args[i] == "--chat") { use_chat = true; force_raw = false; }
+            else if (args[i] == "--raw" || args[i] == "--no-chat") { force_raw = true; use_chat = false; }
+            else if (args[i] == "--no-think") { no_think = true; force_think = false; use_chat = true; force_raw = false; }
+            else if (args[i] == "--think") { force_think = true; no_think = false; }
+            else if (args[i] == "--greedy") { greedy = true; temperature = 0.0f; }
         }
+        if (greedy) temperature = 0.0f;
 
         if (model_path.empty()) {
             std::cerr << "Usage: adaptive-gpu hydroxl --model <path.gguf> [--prompt <text>]\n"
-                         "                             [--max-tokens <N>] [--temperature <f>]\n";
+                         "                             [--max-tokens <N>] [--n-ctx <N>] [--temperature <f>] [--greedy]\n"
+                         "                             [--chat|--raw] [--think|--no-think] [--system <text>]\n";
             return 1;
         }
+
+        std::string gguf_chat_template, gguf_arch;
+        {
+            agr::hydroxl::GGUFLoader hdr;
+            if (hdr.open(model_path)) {
+                gguf_chat_template = hdr.kvString("tokenizer.chat_template", "");
+                gguf_arch = hdr.kvString("general.architecture", "");
+            }
+        }
+        const auto formatted = agr::generation::formatModelChatPrompt(
+            prompt, system_prompt, gguf_arch, gguf_chat_template,
+            use_chat, force_raw, force_think ? false : no_think);
 
         HydroXLEngine engine;
         if (!engine.initialize()) {
@@ -2211,14 +2322,17 @@ int main(int argc, char** argv) {
         }
         double load_ms = std::chrono::duration<double,std::milli>(
             std::chrono::steady_clock::now() - t0).count();
-        std::cout << "HydroXL: loaded in " << (int)load_ms << " ms\n";
+        std::cout << "HydroXL: loaded in " << (int)load_ms << " ms (format=" << formatted.format_name << ")\n";
         std::cout << "HydroXL: generating...\n";
 
         ExecutionContext ctx;
-        ctx.prompt      = prompt;
-        ctx.max_tokens  = max_tokens;
-        ctx.temperature = temperature;
-        ctx.seed        = 42;
+        ctx.prompt         = formatted.text;
+        ctx.parse_special  = formatted.parse_special;
+        ctx.stop_sequences = formatted.stop_sequences;
+        ctx.max_tokens     = max_tokens;
+        ctx.n_ctx          = n_ctx;
+        ctx.temperature    = temperature;
+        ctx.seed           = 42;
 
         auto result = engine.executeStreaming(ctx, [](const std::string& tok){
             std::cout << tok << std::flush;

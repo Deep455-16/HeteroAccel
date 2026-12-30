@@ -1,0 +1,43 @@
+#version 450
+// HydroXL Phase 39 — Deterministic Greedy GPU Argmax
+// Lowest index wins ties. Grid: (1, 1, 1), local_size_x = 256.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufLogits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer BufBest   { uint  best_token[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+} pc;
+
+shared float tv[256];
+shared uint  ti[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float bv = -1e38;
+    uint  bi = 0u;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        float v = logits[i];
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    tv[tid] = bv;
+    ti[tid] = bi;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            float rv = tv[tid + s];
+            uint  ri = ti[tid + s];
+            if (rv > tv[tid] || (rv == tv[tid] && ri < ti[tid])) {
+                tv[tid] = rv;
+                ti[tid] = ri;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) best_token[0] = ti[0];
+}

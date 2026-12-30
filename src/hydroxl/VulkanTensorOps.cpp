@@ -8,6 +8,7 @@
 #include "gpu/ShaderLocator.h"
 
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 
@@ -34,6 +35,7 @@ bool VulkanTensorOps::initialize(std::string& error_out) {
     queue_ = vk_.computeQueue();
     cmd_pool_ = vk_.commandPool();
     device_name_ = vk_.deviceName();
+    is_software_device_ = vk_.isSoftwareDevice();
 
     if (device_ == VK_NULL_HANDLE || queue_ == VK_NULL_HANDLE || cmd_pool_ == VK_NULL_HANDLE) {
         error_out = "Invalid Vulkan handles from VulkanBackend";
@@ -42,15 +44,41 @@ bool VulkanTensorOps::initialize(std::string& error_out) {
         return false;
     }
 
-    // Create shared descriptor pool
+    // Phase 39: Create VkPipelineCache, persistent fence, and reusable primary VkCommandBuffer.
+    VkPipelineCacheCreateInfo cacheInfo{};
+    cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    (void)vkCreatePipelineCache(device_, &cacheInfo, nullptr, &pipeline_cache_);
+
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(device_, &fenceInfo, nullptr, &submit_fence_) != VK_SUCCESS) {
+        error_out = "Failed to create VkFence";
+        last_error_ = error_out;
+        shutdown();
+        return false;
+    }
+
+    VkCommandBufferAllocateInfo cmdAllocInfo{};
+    cmdAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cmdAllocInfo.commandPool = cmd_pool_;
+    cmdAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cmdAllocInfo.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(device_, &cmdAllocInfo, &cmd_buf_) != VK_SUCCESS) {
+        error_out = "Failed to allocate persistent VkCommandBuffer";
+        last_error_ = error_out;
+        shutdown();
+        return false;
+    }
+
+    // Create shared descriptor pool (sized for batched multi-op recording)
     VkDescriptorPoolSize poolSizes[1]{};
     poolSizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSizes[0].descriptorCount = 128;
+    poolSizes[0].descriptorCount = 1024;
 
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    poolInfo.maxSets = 32;
+    poolInfo.maxSets = 256;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = poolSizes;
 
@@ -93,6 +121,19 @@ bool VulkanTensorOps::initialize(std::string& error_out) {
         return false;
     }
     p_softmax_.valid = true;
+
+    // Phase 39: Optionally load new quantized/fused/MoE/argmax pipelines if .spv exists.
+    auto tryLoad = [this](const char* spv, uint32_t nb, uint32_t pc, Pipeline& out) {
+        if (loadPipeline(spv, nb, pc, out.pipeline, out.dsl, out.pll)) {
+            out.valid = true;
+        }
+    };
+    tryLoad("hydroxl_qmatvec.comp.spv",        3, 4 * sizeof(uint32_t),  p_qmatvec_);
+    tryLoad("hydroxl_qmatmul.comp.spv",        3, 5 * sizeof(uint32_t),  p_qmatmul_);
+    tryLoad("hydroxl_qknorm_rope_kv.comp.spv", 7, 12 * sizeof(uint32_t), p_qknorm_rope_kv_);
+    tryLoad("hydroxl_gqa_attention.comp.spv",  4, 8 * sizeof(uint32_t),  p_gqa_attn_);
+    tryLoad("hydroxl_moe_topk.comp.spv",       3, 4 * sizeof(uint32_t),  p_moe_topk_);
+    tryLoad("hydroxl_argmax.comp.spv",         2, 1 * sizeof(uint32_t),  p_argmax_);
 
     ready_ = true;
     return true;
@@ -182,7 +223,7 @@ bool VulkanTensorOps::loadPipeline(const std::string& spv_name,
     pipelineInfo.stage = stageInfo;
     pipelineInfo.layout = pll_out;
 
-    VkResult res = vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline_out);
+    VkResult res = vkCreateComputePipelines(device_, pipeline_cache_, 1, &pipelineInfo, nullptr, &pipeline_out);
     vkDestroyShaderModule(device_, shaderModule, nullptr);
 
     if (res != VK_SUCCESS) {
@@ -192,6 +233,45 @@ bool VulkanTensorOps::loadPipeline(const std::string& spv_name,
         return false;
     }
 
+    return true;
+}
+
+bool VulkanTensorOps::beginBatch() {
+    if (!ready_ || in_batch_ || cmd_buf_ == VK_NULL_HANDLE) return false;
+    vkResetCommandBuffer(cmd_buf_, 0);
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd_buf_, &beginInfo) != VK_SUCCESS) {
+        last_error_ = "vkBeginCommandBuffer failed in beginBatch";
+        return false;
+    }
+    in_batch_ = true;
+    return true;
+}
+
+bool VulkanTensorOps::endBatchAndSubmit() {
+    if (!ready_ || !in_batch_) return false;
+    in_batch_ = false;
+    if (vkEndCommandBuffer(cmd_buf_) != VK_SUCCESS) {
+        vkResetDescriptorPool(device_, desc_pool_, 0);
+        last_error_ = "vkEndCommandBuffer failed in endBatchAndSubmit";
+        return false;
+    }
+    vkResetFences(device_, 1, &submit_fence_);
+    VkSubmitInfo submitInfo{};
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &cmd_buf_;
+    VkResult res = vkQueueSubmit(queue_, 1, &submitInfo, submit_fence_);
+    if (res == VK_SUCCESS) {
+        res = vkWaitForFences(device_, 1, &submit_fence_, VK_TRUE, UINT64_MAX);
+    }
+    vkResetDescriptorPool(device_, desc_pool_, 0);
+    if (res != VK_SUCCESS) {
+        last_error_ = "Batched Vulkan submit/wait failed (VkResult=" + std::to_string(res) + ")";
+        return false;
+    }
     return true;
 }
 
@@ -240,52 +320,52 @@ bool VulkanTensorOps::runPipeline(VkPipeline pipeline,
     }
     vkUpdateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 
-    VkCommandBufferAllocateInfo cmdAllocInfo{};
-    cmdAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cmdAllocInfo.commandPool = cmd_pool_;
-    cmdAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cmdAllocInfo.commandBufferCount = 1;
-
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    res = vkAllocateCommandBuffers(device_, &cmdAllocInfo, &cmd);
-    if (res != VK_SUCCESS) {
-        vkResetDescriptorPool(device_, desc_pool_, 0);
-        last_error_ = "vkAllocateCommandBuffers failed (VkResult=" + std::to_string(res) + ")";
-        return false;
+    if (in_batch_) {
+        vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pll, 0, 1, &desc_set, 0, nullptr);
+        if (push_data && push_bytes > 0) {
+            vkCmdPushConstants(cmd_buf_, pll, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_data);
+        }
+        vkCmdDispatch(cmd_buf_, group_x, group_y, group_z);
+        VkMemoryBarrier memBarrier{};
+        memBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        memBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        memBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd_buf_,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &memBarrier, 0, nullptr, 0, nullptr);
+        return true;
     }
 
+    vkResetCommandBuffer(cmd_buf_, 0);
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &beginInfo);
+    vkBeginCommandBuffer(cmd_buf_, &beginInfo);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pll, 0, 1, &desc_set, 0, nullptr);
+    vkCmdBindPipeline(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, pll, 0, 1, &desc_set, 0, nullptr);
     if (push_data && push_bytes > 0) {
-        vkCmdPushConstants(cmd, pll, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_data);
+        vkCmdPushConstants(cmd_buf_, pll, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes, push_data);
     }
-    vkCmdDispatch(cmd, group_x, group_y, group_z);
-    vkEndCommandBuffer(cmd);
+    vkCmdDispatch(cmd_buf_, group_x, group_y, group_z);
+    vkEndCommandBuffer(cmd_buf_);
 
+    vkResetFences(device_, 1, &submit_fence_);
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &cmd;
+    submitInfo.pCommandBuffers = &cmd_buf_;
 
-    res = vkQueueSubmit(queue_, 1, &submitInfo, VK_NULL_HANDLE);
-    if (res != VK_SUCCESS) {
-        vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
-        vkResetDescriptorPool(device_, desc_pool_, 0);
-        last_error_ = "vkQueueSubmit failed (VkResult=" + std::to_string(res) + ")";
-        return false;
+    res = vkQueueSubmit(queue_, 1, &submitInfo, submit_fence_);
+    if (res == VK_SUCCESS) {
+        res = vkWaitForFences(device_, 1, &submit_fence_, VK_TRUE, UINT64_MAX);
     }
-
-    res = vkQueueWaitIdle(queue_);
-    vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
     vkResetDescriptorPool(device_, desc_pool_, 0);
 
     if (res != VK_SUCCESS) {
-        last_error_ = "vkQueueWaitIdle failed (VkResult=" + std::to_string(res) + ")";
+        last_error_ = "Vulkan compute submit/wait failed (VkResult=" + std::to_string(res) + ")";
         return false;
     }
 
@@ -335,6 +415,164 @@ bool VulkanTensorOps::downloadTensor(const std::string& name, float* dst, uint32
     }
 
     return vk_.download(it->second.buf, dst, n_elements, nullptr);
+}
+
+bool VulkanTensorOps::uploadQuantTensor(const std::string& name, const void* raw_data, size_t n_bytes,
+                                        uint32_t qtype, uint32_t row_bytes, uint32_t rows, uint32_t cols) {
+    if (!ready_ || !raw_data || n_bytes == 0 || !supportsQuantType(qtype)) return false;
+
+    const size_t padded_bytes = (n_bytes + 3u) & ~size_t(3u);
+    const uint32_t n_words = static_cast<uint32_t>(padded_bytes / sizeof(uint32_t));
+    std::vector<uint8_t> padded(padded_bytes, 0);
+    std::memcpy(padded.data(), raw_data, n_bytes);
+
+    auto it = quant_tensors_.find(name);
+    if (it != quant_tensors_.end() && it->second.valid) {
+        vk_.destroyBuffer(it->second.buf);
+        quant_tensors_.erase(it);
+    }
+
+    GPUBackend::Buffer buf = vk_.createBuffer(padded_bytes);
+    if (buf.id == 0) {
+        last_error_ = "Failed to create quantized buffer for tensor: " + name;
+        return false;
+    }
+    if (!vk_.upload(buf, reinterpret_cast<const float*>(padded.data()), n_words, nullptr)) {
+        vk_.destroyBuffer(buf);
+        last_error_ = "Failed to upload quantized data for tensor: " + name;
+        return false;
+    }
+    quant_tensors_[name] = {buf, n_bytes, qtype, row_bytes, rows, cols, true};
+    return true;
+}
+
+bool VulkanTensorOps::hasQuantTensor(const std::string& name) const {
+    auto it = quant_tensors_.find(name);
+    return it != quant_tensors_.end() && it->second.valid;
+}
+
+bool VulkanTensorOps::qmatvecDevice(const std::string& W_name, const GPUBackend::Buffer& x_buf,
+                                    GPUBackend::Buffer& out_buf, uint32_t m_rows, uint32_t k_cols) {
+    if (!ready_ || !p_qmatvec_.valid || m_rows == 0 || k_cols == 0) return false;
+    auto it = quant_tensors_.find(W_name);
+    if (it == quant_tensors_.end() || !it->second.valid) return false;
+    struct PC { uint32_t m_rows, k_cols, qtype, row_bytes; } pc{m_rows, k_cols, it->second.qtype, it->second.row_bytes};
+    static_assert(sizeof(PC) == 4 * sizeof(uint32_t), "qmatvec push constant size mismatch");
+    return runPipeline(p_qmatvec_.pipeline, p_qmatvec_.pll, p_qmatvec_.dsl,
+                       {getVkBuffer(it->second.buf), getVkBuffer(x_buf), getVkBuffer(out_buf)},
+                       &pc, sizeof(pc), m_rows, 1, 1);
+}
+
+bool VulkanTensorOps::qmatvecHost(const std::string& W_name, const float* x_host, float* out_host,
+                                  uint32_t m_rows, uint32_t k_cols) {
+    if (!ready_ || !p_qmatvec_.valid || !x_host || !out_host || m_rows == 0 || k_cols == 0) return false;
+    if (tmp_x_elems_ < k_cols || tmp_x_.id == 0) {
+        if (tmp_x_.id != 0) vk_.destroyBuffer(tmp_x_);
+        tmp_x_ = vk_.createBuffer(k_cols * sizeof(float));
+        tmp_x_elems_ = k_cols;
+    }
+    if (tmp_out_elems_ < m_rows || tmp_out_.id == 0) {
+        if (tmp_out_.id != 0) vk_.destroyBuffer(tmp_out_);
+        tmp_out_ = vk_.createBuffer(m_rows * sizeof(float));
+        tmp_out_elems_ = m_rows;
+    }
+    if (!vk_.upload(tmp_x_, x_host, k_cols, nullptr)) return false;
+    if (!qmatvecDevice(W_name, tmp_x_, tmp_out_, m_rows, k_cols)) return false;
+    return vk_.download(tmp_out_, out_host, m_rows, nullptr);
+}
+
+bool VulkanTensorOps::qmatmulDevice(const std::string& W_name, const GPUBackend::Buffer& X_buf,
+                                    GPUBackend::Buffer& out_buf, uint32_t m_rows, uint32_t k_cols, uint32_t batch_n) {
+    if (!ready_ || !p_qmatmul_.valid || m_rows == 0 || k_cols == 0 || batch_n == 0) return false;
+    auto it = quant_tensors_.find(W_name);
+    if (it == quant_tensors_.end() || !it->second.valid) return false;
+    struct PC { uint32_t m_rows, k_cols, qtype, row_bytes, batch_n; } pc{
+        m_rows, k_cols, it->second.qtype, it->second.row_bytes, batch_n
+    };
+    static_assert(sizeof(PC) == 5 * sizeof(uint32_t), "qmatmul push constant size mismatch");
+    const uint32_t gy = (batch_n + 3u) / 4u;
+    return runPipeline(p_qmatmul_.pipeline, p_qmatmul_.pll, p_qmatmul_.dsl,
+                       {getVkBuffer(it->second.buf), getVkBuffer(X_buf), getVkBuffer(out_buf)},
+                       &pc, sizeof(pc), m_rows, gy, 1);
+}
+
+bool VulkanTensorOps::rmsnormDevice(const GPUBackend::Buffer& x_buf, const std::string& weight_name,
+                                    GPUBackend::Buffer& out_buf, uint32_t n, float eps) {
+    if (!ready_ || !p_rmsnorm_.valid || n == 0) return false;
+    auto it = tensors_.find(weight_name);
+    if (it == tensors_.end() || !it->second.valid) return false;
+    struct PC { uint32_t n; float eps; } pc{n, eps};
+    return runPipeline(p_rmsnorm_.pipeline, p_rmsnorm_.pll, p_rmsnorm_.dsl,
+                       {getVkBuffer(x_buf), getVkBuffer(it->second.buf), getVkBuffer(out_buf)},
+                       &pc, sizeof(pc), 1, 1, 1);
+}
+
+bool VulkanTensorOps::elemwiseDevice(const GPUBackend::Buffer& a_buf, const GPUBackend::Buffer& b_buf,
+                                     GPUBackend::Buffer& out_buf, uint32_t n, uint32_t op_type) {
+    if (!ready_ || !p_elemwise_.valid || n == 0) return false;
+    struct PC { uint32_t n, op_type; } pc{n, op_type};
+    return runPipeline(p_elemwise_.pipeline, p_elemwise_.pll, p_elemwise_.dsl,
+                       {getVkBuffer(a_buf), getVkBuffer(b_buf), getVkBuffer(out_buf)},
+                       &pc, sizeof(pc), (n + 255u) / 256u, 1, 1);
+}
+
+bool VulkanTensorOps::qkNormRopeKvDevice(GPUBackend::Buffer& q_buf, GPUBackend::Buffer& k_buf,
+                                         const GPUBackend::Buffer& v_buf,
+                                         const GPUBackend::Buffer& q_norm_buf, const GPUBackend::Buffer& k_norm_buf,
+                                         GPUBackend::Buffer& k_cache_buf, GPUBackend::Buffer& v_cache_buf,
+                                         uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim, uint32_t rope_dim,
+                                         uint32_t max_seq_len, uint32_t pos, uint32_t neox,
+                                         uint32_t has_q_norm, uint32_t has_k_norm,
+                                         float eps, float rope_base, float rope_scale) {
+    if (!ready_ || !p_qknorm_rope_kv_.valid) return false;
+    struct PC {
+        uint32_t n_heads, n_kv_heads, head_dim, rope_dim, max_seq_len, pos, neox, has_q_norm, has_k_norm;
+        float eps, rope_base, rope_scale;
+    } pc{n_heads, n_kv_heads, head_dim, rope_dim, max_seq_len, pos, neox, has_q_norm, has_k_norm,
+         eps, rope_base, rope_scale};
+    static_assert(sizeof(PC) == 12 * sizeof(uint32_t), "qknorm_rope_kv push constant size mismatch");
+    return runPipeline(p_qknorm_rope_kv_.pipeline, p_qknorm_rope_kv_.pll, p_qknorm_rope_kv_.dsl,
+                       {getVkBuffer(q_buf), getVkBuffer(k_buf), getVkBuffer(v_buf),
+                        getVkBuffer(q_norm_buf), getVkBuffer(k_norm_buf),
+                        getVkBuffer(k_cache_buf), getVkBuffer(v_cache_buf)},
+                       &pc, sizeof(pc), n_heads + n_kv_heads, 1, 1);
+}
+
+bool VulkanTensorOps::gqaAttentionDevice(const GPUBackend::Buffer& q_buf, const GPUBackend::Buffer& k_cache_buf,
+                                         const GPUBackend::Buffer& v_cache_buf, GPUBackend::Buffer& out_buf,
+                                         uint32_t seq_len, uint32_t start_t, uint32_t n_heads, uint32_t n_kv_heads,
+                                         uint32_t head_dim, uint32_t max_seq_len, float scale, float softcap) {
+    if (!ready_ || !p_gqa_attn_.valid) return false;
+    struct PC {
+        uint32_t seq_len, start_t, n_heads, n_kv_heads, head_dim, max_seq_len;
+        float scale, softcap;
+    } pc{seq_len, start_t, n_heads, n_kv_heads, head_dim, max_seq_len, scale, softcap};
+    static_assert(sizeof(PC) == 8 * sizeof(uint32_t), "gqa_attention push constant size mismatch");
+    return runPipeline(p_gqa_attn_.pipeline, p_gqa_attn_.pll, p_gqa_attn_.dsl,
+                       {getVkBuffer(q_buf), getVkBuffer(k_cache_buf), getVkBuffer(v_cache_buf), getVkBuffer(out_buf)},
+                       &pc, sizeof(pc), n_heads, 1, 1);
+}
+
+bool VulkanTensorOps::moeTopKDevice(const GPUBackend::Buffer& logits_buf, GPUBackend::Buffer& top_experts_buf,
+                                    GPUBackend::Buffer& top_weights_buf, uint32_t batch_n,
+                                    uint32_t n_experts, uint32_t k_used, uint32_t norm_weights, float weight_scale) {
+    if (!ready_ || !p_moe_topk_.valid || batch_n == 0) return false;
+    struct PC { uint32_t n_experts, k_used, norm_weights; float weight_scale; } pc{
+        n_experts, k_used, norm_weights, weight_scale
+    };
+    static_assert(sizeof(PC) == 4 * sizeof(uint32_t), "moe_topk push constant size mismatch");
+    return runPipeline(p_moe_topk_.pipeline, p_moe_topk_.pll, p_moe_topk_.dsl,
+                       {getVkBuffer(logits_buf), getVkBuffer(top_experts_buf), getVkBuffer(top_weights_buf)},
+                       &pc, sizeof(pc), batch_n, 1, 1);
+}
+
+bool VulkanTensorOps::argmaxDevice(const GPUBackend::Buffer& logits_buf, GPUBackend::Buffer& best_token_buf, uint32_t n) {
+    if (!ready_ || !p_argmax_.valid || n == 0) return false;
+    struct PC { uint32_t n; } pc{n};
+    static_assert(sizeof(PC) == sizeof(uint32_t), "argmax push constant size mismatch");
+    return runPipeline(p_argmax_.pipeline, p_argmax_.pll, p_argmax_.dsl,
+                       {getVkBuffer(logits_buf), getVkBuffer(best_token_buf)},
+                       &pc, sizeof(pc), 1, 1, 1);
 }
 
 GPUBackend::Buffer VulkanTensorOps::allocTransient(uint32_t n_elements) {
@@ -530,6 +768,27 @@ void VulkanTensorOps::shutdown() {
         destroyPipeline(p_rmsnorm_);
         destroyPipeline(p_elemwise_);
         destroyPipeline(p_softmax_);
+        destroyPipeline(p_qmatvec_);
+        destroyPipeline(p_qmatmul_);
+        destroyPipeline(p_qknorm_rope_kv_);
+        destroyPipeline(p_gqa_attn_);
+        destroyPipeline(p_moe_topk_);
+        destroyPipeline(p_argmax_);
+
+        if (cmd_buf_ != VK_NULL_HANDLE) {
+            vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd_buf_);
+            cmd_buf_ = VK_NULL_HANDLE;
+        }
+        if (submit_fence_ != VK_NULL_HANDLE) {
+            vkDestroyFence(device_, submit_fence_, nullptr);
+            submit_fence_ = VK_NULL_HANDLE;
+        }
+        if (pipeline_cache_ != VK_NULL_HANDLE) {
+            vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
+            pipeline_cache_ = VK_NULL_HANDLE;
+        }
+        in_batch_ = false;
+        is_software_device_ = false;
 
         if (desc_pool_ != VK_NULL_HANDLE) {
             vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
@@ -549,6 +808,13 @@ void VulkanTensorOps::shutdown() {
             }
         }
         tensors_.clear();
+
+        for (auto& kv : quant_tensors_) {
+            if (kv.second.valid && kv.second.buf.id != 0) {
+                vk_.destroyBuffer(kv.second.buf);
+            }
+        }
+        quant_tensors_.clear();
     }
 
     vk_.shutdown();

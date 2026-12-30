@@ -30,6 +30,9 @@ struct OpExecutionRecord {
     bool     executed_on_gpu = false;
     bool     fallback_occurred = false;
     std::string fallback_reason;
+    // Phase 39: kernel selection auditability
+    std::string selected_kernel;
+    std::string kernel_reason;
 };
 
 struct MetalMemoryBreakdown {
@@ -158,6 +161,12 @@ struct ExecutionTransparencyReport {
                   << " | dtype=" << r.dtype
                   << " | shape=" << r.input_shape << "->" << r.output_shape
                   << " | exec=" << r.execution_ms << " ms";
+                if (!r.selected_kernel.empty()) {
+                    o << " | kernel=" << r.selected_kernel;
+                    if (!r.kernel_reason.empty()) {
+                        o << " (" << r.kernel_reason << ")";
+                    }
+                }
                 if (r.sync_or_transfer_ms > 0.0) {
                     o << " | sync=" << r.sync_or_transfer_ms << " ms";
                 }
@@ -244,7 +253,9 @@ struct ExecutionTransparencyReport {
               << "\"sync_or_transfer_ms\": " << r.sync_or_transfer_ms << ", "
               << "\"executed_on_gpu\": " << (r.executed_on_gpu ? "true" : "false") << ", "
               << "\"fallback_occurred\": " << (r.fallback_occurred ? "true" : "false") << ", "
-              << "\"fallback_reason\": \"" << jsonEsc(r.fallback_reason) << "\""
+              << "\"fallback_reason\": \"" << jsonEsc(r.fallback_reason) << "\", "
+              << "\"selected_kernel\": \"" << jsonEsc(r.selected_kernel) << "\", "
+              << "\"kernel_reason\": \"" << jsonEsc(r.kernel_reason) << "\""
               << "}" << (i + 1 < op_records.size() ? "," : "") << "\n";
         }
         o << "  ]\n";

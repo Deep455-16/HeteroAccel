@@ -1,0 +1,76 @@
+#version 450
+// HydroXL Phase 39 — MoE Softmax + Top-K Expert Routing
+// Grid: (batch_n, 1, 1), local_size_x = 128.
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly  buffer BufLogits     { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer BufTopExperts { uint  top_experts[]; };
+layout(set = 0, binding = 2) writeonly buffer BufTopWeights { float top_weights[]; };
+
+layout(push_constant) uniform PC {
+    uint  n_experts;
+    uint  k_used;
+    uint  norm_weights;
+    float weight_scale;
+} pc;
+
+shared float probs[512];
+shared float red[128];
+
+void main() {
+    uint tok = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint ne = min(pc.n_experts, 512u);
+    uint k_used = min(pc.k_used, ne);
+    uint base = tok * pc.n_experts;
+
+    float lmax = -1e30;
+    for (uint i = tid; i < ne; i += 128u) lmax = max(lmax, logits[base + i]);
+    red[tid] = lmax;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) red[tid] = max(red[tid], red[tid + s]);
+        barrier();
+    }
+    float mx = red[0];
+
+    float lsum = 0.0;
+    for (uint i = tid; i < ne; i += 128u) {
+        float e = exp(logits[base + i] - mx);
+        probs[i] = e;
+        lsum += e;
+    }
+    red[tid] = lsum;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float inv = (red[0] > 0.0) ? (1.0 / red[0]) : 0.0;
+    for (uint i = tid; i < ne; i += 128u) probs[i] *= inv;
+    barrier();
+
+    if (tid == 0u) {
+        uint out_base = tok * k_used;
+        float wsum = 0.0;
+        for (uint slot = 0u; slot < k_used; ++slot) {
+            uint best_id = 0u;
+            float best_p = -1.0;
+            for (uint e = 0u; e < ne; ++e) {
+                if (probs[e] > best_p) {
+                    best_p = probs[e];
+                    best_id = e;
+                }
+            }
+            top_experts[out_base + slot] = best_id;
+            top_weights[out_base + slot] = best_p;
+            wsum += best_p;
+            probs[best_id] = -2.0;
+        }
+        float div = (pc.norm_weights != 0u) ? max(wsum, 6.103515625e-5) : 1.0;
+        for (uint slot = 0u; slot < k_used; ++slot) {
+            top_weights[out_base + slot] = (top_weights[out_base + slot] / div) * pc.weight_scale;
+        }
+    }
+}

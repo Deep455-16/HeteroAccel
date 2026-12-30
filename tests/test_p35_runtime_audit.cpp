@@ -397,7 +397,7 @@ void testCancellationPropagation() {
         }
     }
     CHECK(saw_cancelled, "Downstream tasks in constrained wave cancelled immediately upon cancel_flag");
-    std::filesystem::remove(gguf_path);
+    { std::error_code ec; std::filesystem::remove(gguf_path, ec); }
 }
 
 // 4. Single-Engine Memory Estimation & Tied Embeddings Accounting
@@ -435,8 +435,8 @@ void testSingleEngineMemoryEstimation() {
     CHECK(qa_res.resource_telemetry.peak_resident_bytes < 1000ULL * 1024ULL * 1024ULL,
           "Single-engine factual query under 2500 MB reports llama.cpp peak resident (~748 MB), not 2657 MB");
 
-    std::filesystem::remove(untied_path);
-    std::filesystem::remove(tied_path);
+    { std::error_code ec; std::filesystem::remove(untied_path, ec); }
+    { std::error_code ec; std::filesystem::remove(tied_path, ec); }
 }
 
 // 5. Collaborative Response Relevance (No GQA 7:1 Leak in Algorithm Queries)
@@ -484,7 +484,7 @@ void testCollaborativeResponseRelevance() {
     CHECK(model_res.unified_response.find("Grouped-Query Attention (GQA 7:1)") != std::string::npos,
           "Model metadata query explicitly includes Grouped-Query Attention (GQA 7:1)");
 
-    std::filesystem::remove(gqa_gguf);
+    { std::error_code ec; std::filesystem::remove(gqa_gguf, ec); }
 }
 
 // 6. Unsupported Claim Rejection
@@ -703,7 +703,7 @@ void testHydroXLGenerationPerformance() {
     CHECK(ires.tokens_per_second > 0.0f, "tokens_per_second > 0 recorded");
     adapter.shutdown();
 
-    std::filesystem::remove(gguf_path);
+    { std::error_code ec; std::filesystem::remove(gguf_path, ec); }
 }
 
 } // namespace
