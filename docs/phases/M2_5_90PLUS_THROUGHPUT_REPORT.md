@@ -27,13 +27,13 @@ Before modifying any code, we ran controlled pure-greedy benchmarks (`256` vs `1
 
 | File | Key Changes |
 |---|---|
-| [`src/hydroxl/MetalTensorOps.h`](file:///Users/apple/Downloads/HeteroAccel-main/src/hydroxl/MetalTensorOps.h) | Added portable plain-C++ `GpuSampleFilter` struct (zero Apple headers) and optional `GpuSampleFilter* sample_filter = nullptr` parameter to `forwardTokenGpu` and `forwardBatchGpu`. |
-| [`src/hydroxl/MetalTensorOps.mm`](file:///Users/apple/Downloads/HeteroAccel-main/src/hydroxl/MetalTensorOps.mm) | Added `AttnF16FlashPC`, `RepeatPenaltyPC`, `FilterLogitsPC`; MSL kernels `hydroxl_gqa_attention_f16kv_flash_s1`, `hydroxl_gqa_attention_f16kv_flash_s2`, `hydroxl_apply_repeat_penalty_f32`, `hydroxl_argmax_val_stage2`, `hydroxl_filter_logits_f32`; private scratch buffers (`stateFlash{M,L,O}`), shared filter buffers (`stateBestVal`, `stateCand{Count,Vals,Idxs}`, `stateRecentTokens`); env toggles `HETEROACCEL_METAL_FLASH_GQA` and `HETEROACCEL_METAL_GPU_SAMPLE_FILTER` (default ON); dispatch in `forwardTokenGpu()` and `forwardBatchGpu()`. |
-| [`src/hydroxl/MetalTensorOpsStub.cpp`](file:///Users/apple/Downloads/HeteroAccel-main/src/hydroxl/MetalTensorOpsStub.cpp) | Matched optional `GpuSampleFilter*` parameter on non-Metal stub definitions for portable `HETEROACCEL_ENABLE_METAL=OFF` builds. |
-| [`src/hydroxl/HydroXLSampler.h`](file:///Users/apple/Downloads/HeteroAccel-main/src/hydroxl/HydroXLSampler.h) / [`.cpp`](file:///Users/apple/Downloads/HeteroAccel-main/src/hydroxl/HydroXLSampler.cpp) | Eliminated per-token `std::unordered_set<TokenID>` allocation (replaced with reusable sorted `seen_tokens_` vector); added `HydroXLSampler::sampleCandidates()` for zero-vocab-scan sampling on pre-filtered GPU candidates. |
-| [`src/orchestration/HydroXLEngineAdapter.h`](file:///Users/apple/Downloads/HeteroAccel-main/src/orchestration/HydroXLEngineAdapter.h) / [`.cpp`](file:///Users/apple/Downloads/HeteroAccel-main/src/orchestration/HydroXLEngineAdapter.cpp) | Wired `GpuSampleFilter` into `HydroXLMetalEngineAdapter::run_stream()` and `runHydroXLStreamLoopEx()` with lossless CPU fallback; fixed exact `decode_steps` throughput denominator across CPU, Vulkan, and Metal adapters. |
-| [`tests/test_m1_m2_metal_kernels.cpp`](file:///Users/apple/Downloads/HeteroAccel-main/tests/test_m1_m2_metal_kernels.cpp) | Added multi-step `pos = 0..70` FlashDecoding GQA parity (`n_splits=1` and `n_splits>1`), bit-identical `GpuSampleFilter` (`temp=0.6`) parity, and penalized greedy (`temp=0.0, repeat_penalty=1.05`) parity tests. |
-| [`tests/test_conversational_intelligence.cpp`](file:///Users/apple/Downloads/HeteroAccel-main/tests/test_conversational_intelligence.cpp) | Added `HydroXLSampler::sampleCandidates()` bit-identical parity tests across 5 seeds × 3 temperatures. |
+| [`src/hydroxl/MetalTensorOps.h`](../../src/hydroxl/MetalTensorOps.h) | Added portable plain-C++ `GpuSampleFilter` struct (zero Apple headers) and optional `GpuSampleFilter* sample_filter = nullptr` parameter to `forwardTokenGpu` and `forwardBatchGpu`. |
+| [`src/hydroxl/MetalTensorOps.mm`](../../src/hydroxl/MetalTensorOps.mm) | Added `AttnF16FlashPC`, `RepeatPenaltyPC`, `FilterLogitsPC`; MSL kernels `hydroxl_gqa_attention_f16kv_flash_s1`, `hydroxl_gqa_attention_f16kv_flash_s2`, `hydroxl_apply_repeat_penalty_f32`, `hydroxl_argmax_val_stage2`, `hydroxl_filter_logits_f32`; private scratch buffers (`stateFlash{M,L,O}`), shared filter buffers (`stateBestVal`, `stateCand{Count,Vals,Idxs}`, `stateRecentTokens`); env toggles `HETEROACCEL_METAL_FLASH_GQA` and `HETEROACCEL_METAL_GPU_SAMPLE_FILTER` (default ON); dispatch in `forwardTokenGpu()` and `forwardBatchGpu()`. |
+| [`src/hydroxl/MetalTensorOpsStub.cpp`](../../src/hydroxl/MetalTensorOpsStub.cpp) | Matched optional `GpuSampleFilter*` parameter on non-Metal stub definitions for portable `HETEROACCEL_ENABLE_METAL=OFF` builds. |
+| [`src/hydroxl/HydroXLSampler.h`](../../src/hydroxl/HydroXLSampler.h) / [`.cpp`](../../src/hydroxl/HydroXLSampler.cpp) | Eliminated per-token `std::unordered_set<TokenID>` allocation (replaced with reusable sorted `seen_tokens_` vector); added `HydroXLSampler::sampleCandidates()` for zero-vocab-scan sampling on pre-filtered GPU candidates. |
+| [`src/orchestration/HydroXLEngineAdapter.h`](../../src/orchestration/HydroXLEngineAdapter.h) / [`.cpp`](../../src/orchestration/HydroXLEngineAdapter.cpp) | Wired `GpuSampleFilter` into `HydroXLMetalEngineAdapter::run_stream()` and `runHydroXLStreamLoopEx()` with lossless CPU fallback; fixed exact `decode_steps` throughput denominator across CPU, Vulkan, and Metal adapters. |
+| [`tests/test_m1_m2_metal_kernels.cpp`](../../tests/test_m1_m2_metal_kernels.cpp) | Added multi-step `pos = 0..70` FlashDecoding GQA parity (`n_splits=1` and `n_splits>1`), bit-identical `GpuSampleFilter` (`temp=0.6`) parity, and penalized greedy (`temp=0.0, repeat_penalty=1.05`) parity tests. |
+| [`tests/test_conversational_intelligence.cpp`](../../tests/test_conversational_intelligence.cpp) | Added `HydroXLSampler::sampleCandidates()` bit-identical parity tests across 5 seeds × 3 temperatures. |
 
 ---
 
@@ -61,17 +61,58 @@ Before modifying any code, we ran controlled pure-greedy benchmarks (`256` vs `1
 
 ## 4. Before-and-After Benchmark Results
 
-### A. Controlled Greedy Benchmarks (`./hydroxl bench --backend metal`)
+### A. Latest Verified Idle (`NORMAL` Pressure) 5-Run Baselines (`./hydroxl bench --backend metal`, commit `bf6c48a`)
 
-| Benchmark | Before | After | Improvement | Artifact |
+| Benchmark | Command | Decode Median | Decode Mean ± Std | Min / Max | Prefill Median | TTFT Median | Peak RSS | Pressure | Swap Δ | Artifact |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|---|
+| **256-token** | `./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256` | **`100.97 tok/s`** (`100.9750`) | `100.94 ± 0.07` | `100.86 / 100.99` | `112.38 tok/s` | `88.99 ms` | `15.20 GiB` | `NORMAL` | `0 MiB` | [`hydroxl_bench_20261231_120932.json`](../benchmarks/hydroxl_bench_20261231_120932.json) |
+| **1024-token** | `./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 1024` | **`95.37 tok/s`** (`95.3723`) | `95.22 ± 0.28` | `94.78 / 95.44` | `112.07 tok/s` | `89.23 ms` | `15.07 GiB` | `NORMAL` | `0 MiB` | [`hydroxl_bench_20261231_121026.json`](../benchmarks/hydroxl_bench_20261231_121026.json) |
+
+*Individual measured runs (`hydroxl_bench_20261231_120932.json` — 256 tokens, `NORMAL` pressure, `0 MiB` swap Δ):*
+
+| Phase / Run | Decode (tok/s) | Prefill (tok/s) | TTFT (ms) | Pressure | Swap Δ |
+|---|---:|---:|---:|---|---:|
+| Warmup *(excluded)* | `100.67` | `100.89` | `99.12` | `NORMAL` | `0 MiB` |
+| Run 1 | `100.98` (`100.975`) | `112.06` | `89.24` | `NORMAL` | `0 MiB` |
+| Run 2 | `100.98` (`100.981`) | `115.24` | `86.78` | `NORMAL` | `0 MiB` |
+| Run 3 | `100.99` (`100.994`) | `111.94` | `89.34` | `NORMAL` | `0 MiB` |
+| Run 4 | `100.86` (`100.855`) | `112.42` | `88.95` | `NORMAL` | `0 MiB` |
+| Run 5 | `100.87` (`100.872`) | `112.38` | `88.99` | `NORMAL` | `0 MiB` |
+
+*Individual measured runs (`hydroxl_bench_20261231_121026.json` — 1024 tokens, `NORMAL` pressure, `0 MiB` swap Δ):*
+
+| Phase / Run | Decode (tok/s) | Prefill (tok/s) | TTFT (ms) | Pressure | Swap Δ |
+|---|---:|---:|---:|---|---:|
+| Warmup *(excluded)* | `95.24` | `96.00` | `104.17` | `NORMAL` | `0 MiB` |
+| Run 1 | `95.44` (`95.439`) | `111.49` | `89.70` | `NORMAL` | `0 MiB` |
+| Run 2 | `95.37` (`95.372`) | `112.00` | `89.29` | `NORMAL` | `0 MiB` |
+| Run 3 | `95.40` (`95.403`) | `112.07` | `89.23` | `NORMAL` | `0 MiB` |
+| Run 4 | `94.78` (`94.780`) | `114.21` | `87.56` | `NORMAL` | `0 MiB` |
+| Run 5 | `95.10` (`95.101`) | `112.29` | `89.06` | `NORMAL` | `0 MiB` |
+
+*Improvement vs pre-change baselines:* `+5.44 tok/s` (`+5.69%`) over pre-change 256-tok (`95.53 tok/s`, and `+5.10 tok/s` / `+5.32%` over prior M2.5 best `95.87 tok/s`), and **`+19.32 tok/s` (`+25.40%`)** over pre-change 1024-tok (`76.05 tok/s`).
+
+### B. Earlier Post-Change Benchmarks (`WARNING` Pressure, Background Browser Active — Preserved History)
+
+| Benchmark | Before | Earlier Post-Change (`WARNING`) | Improvement | Artifact |
 |---|---:|---:|---:|---|
-| 256-tok 5-run median | `95.53 tok/s` (`95.87` prior M2.5 best) | **`99.77 tok/s`** (`mean=99.77 ± 0.51`, min `98.95`, **max `100.23`**) | **+4.24 tok/s (+4.4%)** | [`hydroxl_bench_20261231_115829.json`](file:///Users/apple/Downloads/HeteroAccel-main/docs/benchmarks/hydroxl_bench_20261231_115829.json) |
-| 256-tok prefill / TTFT | `112.92 tok/s` / `88.56 ms` | **`113.24 tok/s` / `88.31 ms`** | Preserved | [`hydroxl_bench_20261231_115829.json`](file:///Users/apple/Downloads/HeteroAccel-main/docs/benchmarks/hydroxl_bench_20261231_115829.json) |
-| 1024-tok greedy | `76.05 tok/s` (`13.15 ms/tok`) | **`94.52 tok/s`** (`10.58 ms/tok`) | **+18.47 tok/s (+24.3%)** | [`hydroxl_bench_20261231_115851.json`](file:///Users/apple/Downloads/HeteroAccel-main/docs/benchmarks/hydroxl_bench_20261231_115851.json) |
+| 256-tok 5-run median | `95.53 tok/s` (`95.87` prior M2.5 best) | `99.77 tok/s` (`mean=99.77 ± 0.51`, min `98.95`, max `100.23`) | +4.24 tok/s (+4.4%) | [`hydroxl_bench_20261231_115829.json`](../benchmarks/hydroxl_bench_20261231_115829.json) |
+| 256-tok prefill / TTFT | `112.92 tok/s` / `88.56 ms` | `113.24 tok/s` / `88.31 ms` | Preserved | [`hydroxl_bench_20261231_115829.json`](../benchmarks/hydroxl_bench_20261231_115829.json) |
+| 1024-tok greedy | `76.05 tok/s` (`13.15 ms/tok`) | `94.52 tok/s` (`10.58 ms/tok`) | +18.47 tok/s (+24.3%) | [`hydroxl_bench_20261231_115851.json`](../benchmarks/hydroxl_bench_20261231_115851.json) |
 
-*Memory telemetry:* Both post-change runs ran with background browser processes active (`pressure=WARNING` on the 24 GiB host; 256-tok peak RSS `12.96 GiB`, `swap_d=+9.19 MiB` / `-6.81 MiB` across runs; 1024-tok peak RSS `160.08 MiB`, `swap_d=+161.19 MiB` from OS page eviction). On a quiet host (`NORMAL` pressure), throughput may be slightly higher.
+*Memory telemetry (historical `WARNING`-pressure runs):* Active background browser processes caused `pressure=WARNING` on the 24 GiB host (256-tok peak RSS `12.96 GiB`, `swap_d=+9.19 MiB` / `-6.81 MiB` across runs; 1024-tok peak RSS `160.08 MiB`, `swap_d=+161.19 MiB`). Those figures were subsequently surpassed on an idle host (`NORMAL` pressure, `0 MiB` swap Δ) in Section 4A above.
 
-### B. Interactive `temp=0.6` 1000-Token Windowed Profile (`"Explain GPU architecture and parallel computing in detail, around 1000 words."`)
+### C. Latest Observed Interactive Conversational Validation (`./hydroxl chat`)
+
+Observed during live interactive chat covering greetings, GPU explanation, ~1000-word GPU explanation, HydroXL inference engine explanation, 500-word follow-up, assistant identity/capability questions, and long-form responses:
+- Short responses: approximately `95–98 tok/s`
+- Long responses: approximately `91–97 tok/s`
+- 1000-word GPU response: `91.39 tok/s`
+- 1000-word identity response: `91.15 tok/s`
+
+*Note: These are single-session interactive measurements, not five-run statistical benchmark medians.*
+
+### D. Interactive `temp=0.6` 1000-Token Windowed Profile (`"Explain GPU architecture and parallel computing in detail, around 1000 words."`)
 
 - **Overall:** Before **`70.99 tok/s` (`14.09 ms/tok`)** → After **`92.96 tok/s` (`10.76 ms/tok`)** (**+21.97 tok/s / +30.9%**)
 
@@ -85,7 +126,7 @@ Before modifying any code, we ran controlled pure-greedy benchmarks (`256` vs `1
 | `4400..4800` | `326.7` (~81.7) | **`500.2`** (~125.1) | +53.1% |
 | `4800..5200` | `339.5` (~84.9) | **`526.1`** (~131.5) | +55.0% |
 
-### C. All 7 User Interactive Prompts (`./hydroxl chat --backend metal`)
+### E. All 7 User Interactive Prompts (`./hydroxl chat --backend metal`)
 
 | # | Prompt | Before TG | After TG | Tokens | Improvement | Prefill / TTFT |
 |---|---|---:|---:|---:|---:|---|
@@ -122,5 +163,5 @@ Before modifying any code, we ran controlled pure-greedy benchmarks (`256` vs `1
 
 1. **Multi-turn context above 1500–2048 tokens:** Even with 8× KV bandwidth reduction, KV cache reads still grow linearly with `seq_len` (just 8× slower), so at `seq_len = 2048–4096+` decode throughput will gradually drift below `90 tok/s` without further attention tiling or quantized KV cache (`Q8_0`/`Q4_0` KV).
 2. **`head_dim > 128` or `gqa_ratio == 1`:** Falls back cleanly to `hydroxl_gqa_attention_f16kv_online` / `hydroxl_gqa_attention_f16kv`.
-3. **Host memory pressure:** Benchmark runs reported `pressure=WARNING` due to active background browser apps on the `24 GiB` unified-memory MacBook Pro; an idle host re-run can confirm even cleaner `NORMAL` pressure and slightly higher sustained numbers.
+3. **Host memory pressure:** The earlier Section 4B runs (`115829` / `115851`) reported `pressure=WARNING` due to active background browser apps on the `24 GiB` unified-memory MacBook Pro; the subsequent idle re-runs in Section 4A (`120932` / `121026`) completed with `NORMAL` pressure and `0 MiB` swap Δ.
 4. **Prompt 5 identity phrasing (`"who are you?"`):** Replied cleanly as a helpful AI assistant without mentioning HydroXL unprompted (matches the opt-in runtime note instruction `"Mention this only when asked or directly relevant."`).
