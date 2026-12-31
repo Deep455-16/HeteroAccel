@@ -59,7 +59,7 @@ HydroXL parses GGUF v2/v3 files directly and executes full transformer and spars
 
 ### Supported Architectures & Quantizations (Phase 39)
 
-- **Architectures (`OrchestratorInit.cpp`):** `llama`, `qwen2`, `qwen2_vl`, `qwen3`, `qwen3moe` (validated end-to-end on `Qwen3-30B-A3B` 128-expert top-8), `mistral`, `mistral3`, `phi2`, `phi3`, `gemma`, `gemma2`.
+- **Architectures (`src/hydroxl/ArchRegistry.cpp`, the single list):** see [ARCHITECTURE_REGISTRY.md](ARCHITECTURE_REGISTRY.md) and the generated [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md).
 - **HydroXL CPU / Metal Quant IDs:** `{0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 20, 23}` (`F32`, `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ4_NL`, `IQ4_XS`).
 - **HydroXL Vulkan Default Quant Gate:** `{0, 1, 7, 8}` (`F32`, `F16`, `Q5_1`, `Q8_0`); see `docs/COMPATIBILITY_MATRIX.md`.
 - **Vulkan Shaders (`shaders/*.comp`):** `hydroxl_matvec`, `hydroxl_rmsnorm`, `hydroxl_elemwise`, `hydroxl_softmax`, `vector_add`, plus Phase 39 `hydroxl_qmatvec`, `hydroxl_qmatmul`, `hydroxl_qknorm_rope_kv`, `hydroxl_gqa_attention`, `hydroxl_moe_topk`, `hydroxl_argmax`.

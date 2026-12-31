@@ -142,9 +142,16 @@ Full specifications and test coverage are documented in [docs/SUPPORTED_MODELS_A
 | `qwen2`, `qwen2_vl` | Qwen2 / Qwen2.5 | Standard RMSNorm | GQA + QKV biases (`attn_q/k/v.bias`), NeoX half-split RoPE ($\theta = 10^6$) | SwiGLU | None |
 | `qwen3` | Qwen3 Dense | Standard RMSNorm | GQA + per-head QK-Norm (`attn_q_norm`/`attn_k_norm`), explicit `head_dim`, NeoX RoPE ($\theta = 10^6$) | SwiGLU | None |
 | `qwen3moe` | Qwen3 MoE *(e.g. `Qwen3-30B-A3B`)* | Standard RMSNorm | GQA + QK-Norm (`head_dim=128`), NeoX RoPE ($\theta = 10^6$) | Top-K Softmax Routed MoE SwiGLU (`ffn_{gate,up,down}_exps`) | None |
-| `phi3`, `phi2` | Phi-3 Mini / Medium | Standard RMSNorm | Combined `attn_qkv.weight` (split into Q/K/V) or separate Q/K/V, NeoX RoPE | Combined `ffn_up` `[2*n_ff, n_embd]` or separate `ffn_gate` + `ffn_up` | None |
+| `phi3` | Phi-3 Mini / Medium | Standard RMSNorm | Combined `attn_qkv.weight` (split into Q/K/V) or separate Q/K/V, NeoX RoPE | Combined `ffn_up` `[2*n_ff, n_embd]` or separate `ffn_gate` + `ffn_up` | None |
 | `gemma` | Gemma 1 | Gemma `(1 + w)` RMSNorm + $\sqrt{d_{\text{model}}}$ embedding scale | GQA, NeoX RoPE | GeGLU (tanh-approximated GELU gate) | None |
 | `gemma2` | Gemma 2 | Gemma `(1 + w)` RMSNorm + post-attention & post-FFN norms + $\sqrt{d_{\text{model}}}$ scale | GQA, Attention logit softcapping (`attn_logit_softcapping`) | GeGLU | `final_logit_softcapping` ($\tanh(\text{logit}/cap) \cdot cap$) |
+| `gemma3` | Gemma 3 (text) | As Gemma 2 + QK-Norm | Every 6th layer global, the rest windowed with their own RoPE base | GeGLU | Optional |
+| `qwen2moe` | Qwen1.5 / Qwen2 MoE | Standard RMSNorm | GQA + QKV biases, NeoX RoPE | Top-K MoE + gated shared expert | None |
+| `granite`, `granitemoe` | Granite 3 | Standard RMSNorm | GQA, Normal RoPE, embedding/residual/attention/logit scales | SwiGLU or Top-K MoE (+ shared expert) | None |
+| `internlm2`, `xverse`, `ernie4_5`, `seed_oss`, `smollm3` | InternLM2, XVERSE, ERNIE 4.5, Seed-OSS, SmolLM3 | Standard RMSNorm | GQA, Normal RoPE (`seed_oss`: NeoX; `smollm3`: none on every 4th layer) | SwiGLU | None |
+| `qwen3next` | Qwen3-Next / Qwen3-Coder-Next | Standard RMSNorm | Gated DeltaNet recurrence; gated QK-Norm attention every 4th layer | Top-K MoE + gated shared expert | None |
+
+`llama` files with experts (Mixtral) are also supported. `granite`, `granitemoe`, `gemma3`, `qwen2moe`, `smollm3` and `qwen3next` run on `hydroxl_cpu` only. Llama 3.1+ files (`rope_freqs.weight`) also need `hydroxl_cpu` or a llama.cpp backend, because the Metal and Vulkan graphs do not implement per-frequency RoPE factors. Architectures are defined in [`ArchRegistry.cpp`](src/hydroxl/ArchRegistry.cpp); see [docs/ARCHITECTURE_REGISTRY.md](docs/ARCHITECTURE_REGISTRY.md).
 
 ### Supported GGML Quantization Types (15 Reference-Validated Decoders / 16 Registry IDs)
 
