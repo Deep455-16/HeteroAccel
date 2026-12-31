@@ -486,6 +486,7 @@ target_sources(test_hydroxl_updater PRIVATE ${HYDROXL_UPDATER_SOURCES})
 target_include_directories(test_hydroxl_updater PRIVATE
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src ${llama_cpp_SOURCE_DIR}/vendor)
 
+find_package(Threads REQUIRED)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     set(_fixtures)
