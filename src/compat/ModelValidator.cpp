@@ -1,6 +1,7 @@
 // src/compat/ModelValidator.cpp
 #include "compat/ModelValidator.h"
 
+#include "hydroxl/ArchRegistry.h"
 #include "hydroxl/GGUFLoader.h"
 #include "hydroxl/HydroXLTypes.h"
 
@@ -100,21 +101,18 @@ private:
     std::map<std::string, int> suppressed_;
 };
 
-std::vector<std::string> keyPrefixes(const std::string& arch) {
-    const std::string primary = (arch == "qwen2_vl") ? "qwen2" : arch;
-    std::vector<std::string> p{primary};
-    if (arch != primary) p.push_back(arch);
-    if (arch == "mistral" || arch == "mistral3") { p.push_back("mistral"); p.push_back("mistral3"); p.push_back("llama"); }
-    if (arch == "phi3" || arch == "phi2")        { p.push_back("phi3"); p.push_back("phi2"); }
-    return p;
-}
-
 void classifyOpenFailure(const std::string& err, Collector& c) {
     const std::string remedy_regen =
         "Re-download or re-convert the model (for example with llama.cpp's convert_hf_to_gguf.py) and verify its checksum.";
     if (err.find("bad magic") != std::string::npos) {
         c.add("GGUF_BAD_MAGIC", Severity::ERR, "file", err,
               "The file is not GGUF. Pass a .gguf model; other formats (safetensors, ggml v1, .bin) are not supported.");
+    } else if (err.find("Missing GGUF shard") != std::string::npos) {
+        c.add("GGUF_SHARD_MISSING", Severity::ERR, "file", err,
+              "Put every shard of the split model in one directory with its original file name, then pass any of them.");
+    } else if (err.find("GGUF shard") != std::string::npos) {
+        c.add("GGUF_SHARD_MISMATCH", Severity::ERR, "file", err,
+              "The shards do not belong together. Re-download the complete set, or merge it with llama.cpp's llama-gguf-split.");
     } else if (err.find("Unsupported GGUF version") != std::string::npos) {
         c.add("GGUF_BAD_VERSION", Severity::ERR, "file", err,
               "Only GGUF versions 2 and 3 are supported. Re-export the model with a current llama.cpp.");
@@ -135,7 +133,8 @@ void classifyOpenFailure(const std::string& err, Collector& c) {
 }
 
 void finalizeVerdicts(ValidationReport& r, const ArchEntry* arch, bool probe_ok, bool probed,
-                      const std::set<uint32_t>& weight_types) {
+                      const std::set<uint32_t>& weight_types, const std::string& metal_gap,
+                      const std::string& vulkan_gap) {
     const auto& reg = CapabilityRegistry::instance();
     auto blocked = [&](const char* scope) -> const Issue* {
         for (const auto& i : r.issues) {
@@ -181,6 +180,10 @@ void finalizeVerdicts(ValidationReport& r, const ArchEntry* arch, bool probe_ok,
                 break;
             }
         }
+        if (vk.usable && !vulkan_gap.empty()) {
+            vk.usable = false;
+            vk.reason = "the hydroxl_vulkan graph does not implement " + vulkan_gap;
+        }
         if (vk.usable) vk.reason = "quant types pass the hydroxl_vulkan gate (a physical Vulkan GPU is still required at run time)";
         if (!vk.usable) vk.level = SupportLevel::UNSUPPORTED;
     }
@@ -204,6 +207,10 @@ void finalizeVerdicts(ValidationReport& r, const ArchEntry* arch, bool probe_ok,
                              " is not in the hydroxl_metal gate; the orchestrator routes it to hydroxl_cpu or metal (llama.cpp)";
                 break;
             }
+        }
+        if (mtl.usable && !metal_gap.empty()) {
+            mtl.usable = false;
+            mtl.reason = "the hydroxl_metal graph does not implement " + metal_gap;
         }
         if (mtl.usable) mtl.reason = "quant types pass the hydroxl_metal gate (an Apple Metal GPU is still required at run time)";
         if (!mtl.usable) mtl.level = SupportLevel::UNSUPPORTED;
@@ -278,10 +285,11 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
     std::set<uint32_t> weight_types;
     const ArchEntry* arch_entry = nullptr;
     bool probed = false, probe_ok = false;
+    std::string metal_gap, vulkan_gap;
 
     auto finish = [&]() -> ValidationReport {
         c.flush();
-        finalizeVerdicts(r, arch_entry, probe_ok, probed, weight_types);
+        finalizeVerdicts(r, arch_entry, probe_ok, probed, weight_types, metal_gap, vulkan_gap);
         return r;
     };
 
@@ -310,7 +318,7 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
         return finish();
     }
 
-    const uint64_t file_size = g.fileSize();
+    r.info.file_size_bytes = g.fileSize();  // all shards
     r.info.n_tensors = g.tensors().size();
 
     // ---- Tensor-level structure common to all engines -------------------
@@ -320,7 +328,8 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
         tmap[t.name] = &t;
         r.info.quant_histogram[typeName(static_cast<uint32_t>(t.type))]++;
         if (t.n_bytes > 0) {
-            const uint64_t base = g.dataOffset() + t.offset;
+            const uint64_t base = g.tensorFileOffset(t);
+            const uint64_t file_size = g.shardFileSize(t.shard);
             if (base > file_size || t.n_bytes > file_size - base) {
                 c.add("TENSOR_TRUNCATED", Severity::ERR, "file",
                       "Tensor '" + t.name + "' needs bytes [" + std::to_string(base) + ", " +
@@ -345,10 +354,13 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
         r.info.chat_family = arch_entry->chat_family;
     } else {
         r.info.chat_family = "plain";
+        const auto& known = hydroxl::ArchRegistry::instance();
+        const auto* rec = known.recognized(arch);
         c.add("ARCH_UNSUPPORTED", Severity::ERR, "hydroxl",
-              "Architecture '" + arch + "' is not supported by HydroXL.",
-              "Use the llama.cpp engine (llamacpp_cpu / llamacpp_vulkan), or choose a model from: "
-              "llama, mistral, qwen2, phi3, gemma, gemma2. See docs/COMPATIBILITY_MATRIX.md.");
+              rec ? "Architecture '" + arch + "' is recognized (" + rec->kind + ") but HydroXL has no execution graph for it."
+                  : "Architecture '" + arch + "' is not supported by HydroXL.",
+              "Use the llama.cpp engine (llamacpp_cpu / llamacpp_vulkan / metal), or choose a model from: " +
+                  known.executableList() + ". See docs/COMPATIBILITY_MATRIX.md.");
     }
 
     // ---- Tokenizer -------------------------------------------------------
@@ -369,104 +381,80 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
     }
 
     // ---- Hyper-parameters --------------------------------------------------
-    const auto prefixes = keyPrefixes(arch);
-    auto u32 = [&](const std::string& suffix, uint32_t def, bool* found) -> uint32_t {
-        for (const auto& p : prefixes) {
-            const std::string key = p + "." + suffix;
-            if (g.kv(key)) { if (found) *found = true; return g.kvUInt32(key, def); }
-        }
-        if (found) *found = false;
-        return def;
-    };
-    const bool qwen_fallback = (arch_entry && arch_entry->name == "qwen2");
-    auto required = [&](const char* suffix, uint32_t qwen_def) -> uint32_t {
-        bool found = false;
-        uint32_t v = u32(suffix, qwen_fallback ? qwen_def : 0u, &found);
-        if (!found) {
-            if (qwen_fallback) {
+    // Parsed by the same code the loader uses, so preflight cannot disagree with it.
+    const hydroxl::ArchDescriptor* desc = hydroxl::ArchRegistry::instance().find(arch);
+    hydroxl::ModelHParams hp;
+    std::string hp_error;
+    bool hparams_ok = desc && hydroxl::parseModelHParams(g, hp, hp_error);
+
+    if (desc) {
+        std::vector<std::string> prefixes{arch};
+        prefixes.insert(prefixes.end(), desc->kv_prefixes.begin(), desc->kv_prefixes.end());
+        auto present = [&](const std::string& suffix) {
+            return std::any_of(prefixes.begin(), prefixes.end(),
+                               [&](const std::string& p) { return g.kv(p + "." + suffix) != nullptr; });
+        };
+        auto required = [&](const char* suffix, uint32_t used) {
+            if (present(suffix)) return;
+            if (desc->legacy_qwen_defaults) {
                 c.add("HPARAM_DEFAULTED", Severity::WARNING, "hydroxl",
                       std::string("Metadata key '") + arch + "." + suffix + "' is missing; HydroXL falls back to Qwen2.5-0.5B defaults (" +
-                          std::to_string(qwen_def) + ").",
+                          std::to_string(used) + ").",
                       "Re-export the model so the real hyper-parameters are stored.");
-            } else if (arch_entry) {
+            } else {
+                hparams_ok = false;
                 c.add("HPARAM_MISSING", Severity::ERR, "hydroxl",
                       std::string("Required metadata key '") + arch + "." + suffix + "' is missing.",
                       "Re-export the model with a current converter that writes complete hyper-parameters.");
             }
-        }
-        return v;
-    };
+        };
+        required("embedding_length", hp.n_embd);
+        required("attention.head_count", hp.n_heads);
+        required("block_count", hp.n_layers);
+        if (!hp.is_moe) required("feed_forward_length", hp.n_ff);
+    }
 
     auto& info = r.info;
-    const bool is_qwen3     = (arch == "qwen3");
-    const bool is_qwen3_moe = (arch == "qwen3moe");
-    info.n_embd    = required("embedding_length", 896);
-    info.n_heads   = required("attention.head_count", 14);
-    info.n_layers  = required("block_count", 24);
-    info.n_ff      = is_qwen3_moe
-                         ? u32("feed_forward_length", 0, nullptr)
-                         : required("feed_forward_length", 4864);
-    info.n_kv_heads = u32("attention.head_count_kv", qwen_fallback ? 2u : info.n_heads, nullptr);
-    info.context_length = u32("context_length", (qwen_fallback || is_qwen3 || is_qwen3_moe) ? 32768u : 4096u, nullptr);
+    info.n_embd = hp.n_embd;
+    info.n_heads = hp.n_heads;
+    info.n_kv_heads = hp.n_kv_heads;
+    info.n_layers = hp.n_layers;
+    info.n_ff = hp.n_ff;
+    info.context_length = desc ? hp.n_ctx_max : g.kvUInt32(arch + ".context_length", 0);
+    info.vocab_size = hp.vocab_size;
+    const uint32_t head_dim = hp.n_head_dim;
+    const uint32_t vocab = hp.vocab_size;
 
-    const uint32_t n_experts      = is_qwen3_moe ? u32("expert_count", 0, nullptr) : 0;
-    const uint32_t n_experts_used = is_qwen3_moe ? u32("expert_used_count", 0, nullptr) : 0;
-    const uint32_t n_ff_exp       = is_qwen3_moe ? u32("expert_feed_forward_length", 0, nullptr) : 0;
-    if (is_qwen3_moe && info.n_ff == 0) info.n_ff = n_ff_exp;
-
-    uint32_t head_dim = info.n_heads ? info.n_embd / info.n_heads : 0;
-    head_dim = u32("attention.key_length", head_dim, nullptr);
-    uint32_t rope_dim = u32("rope.dimension_count", head_dim, nullptr);
-
-    // Vocabulary: same derivation order as HydroXLModel::loadHParams
-    uint32_t vocab = g.kvUInt32("llm.vocab_size", 0);
-    if (vocab == 0) vocab = u32("vocab_size", 0, nullptr);
-    if (vocab == 0) {
-        auto it = tmap.find("token_embd.weight");
-        if (it != tmap.end() && it->second->shape.size() >= 2) vocab = static_cast<uint32_t>(it->second->shape[1]);
+    if (desc && !hp_error.empty() && !r.firstError("hydroxl")) {
+        if (hp_error.find("RoPE scaling") != std::string::npos) {
+            c.add("ROPE_SCALING_UNSUPPORTED", Severity::ERR, "hydroxl", hp_error + ".",
+                  "Use the llama.cpp engine for this model.");
+        } else if (hp_error.rfind("Unsupported", 0) == 0) {
+            c.add("HPARAM_UNSUPPORTED", Severity::ERR, "hydroxl", hp_error + ".",
+                  "Use the llama.cpp engine for this model.");
+        } else {
+            c.add("HPARAM_INVALID", Severity::ERR, "hydroxl",
+                  hp_error + " (embd=" + std::to_string(hp.n_embd) + ", heads=" + std::to_string(hp.n_heads) + "/" +
+                      std::to_string(hp.n_kv_heads) + ", head_dim=" + std::to_string(head_dim) + ", rope_dim=" +
+                      std::to_string(hp.n_rope_dim) + ", layers=" + std::to_string(hp.n_layers) + ", ff=" +
+                      std::to_string(hp.n_ff) + ", experts=" + std::to_string(hp.n_experts_used) + "/" +
+                      std::to_string(hp.n_experts) + ", vocab=" + std::to_string(vocab) + ").",
+                  "The model metadata is incomplete or inconsistent. Re-export the model.");
+        }
     }
-    if (vocab == 0 && !tokens.empty()) vocab = static_cast<uint32_t>(tokens.size());
-    if (vocab == 0 && qwen_fallback) vocab = 151936;
-    info.vocab_size = vocab;
-
-    bool hparams_ok = arch_entry != nullptr;
-    if (arch_entry) {
-        if (info.n_embd == 0 || info.n_heads == 0 || info.n_layers == 0 ||
-            (!is_qwen3_moe && info.n_ff == 0) || vocab == 0) {
-            hparams_ok = false;
-            if (!r.firstError("hydroxl")) {
-                c.add("HPARAM_INVALID", Severity::ERR, "hydroxl",
-                      "Hyper-parameters contain a zero (embd=" + std::to_string(info.n_embd) +
-                          ", heads=" + std::to_string(info.n_heads) + ", layers=" + std::to_string(info.n_layers) +
-                          ", ff=" + std::to_string(info.n_ff) + ", vocab=" + std::to_string(vocab) + ").",
-                      "The model metadata is incomplete or corrupt. Re-export the model.");
-            }
-        } else if (is_qwen3_moe && (n_experts < 2 || n_experts_used == 0 || n_experts_used > n_experts || n_ff_exp == 0)) {
-            hparams_ok = false;
-            c.add("HPARAM_INVALID", Severity::ERR, "hydroxl",
-                  "Invalid MoE hyperparameters (expert_count=" + std::to_string(n_experts) +
-                      ", expert_used_count=" + std::to_string(n_experts_used) +
-                      ", expert_feed_forward_length=" + std::to_string(n_ff_exp) + ").",
-                  "The qwen3moe GGUF metadata is incomplete or inconsistent.");
-        } else if (info.n_kv_heads == 0 || info.n_heads % info.n_kv_heads != 0) {
-            hparams_ok = false;
-            c.add("HPARAM_INVALID", Severity::ERR, "hydroxl",
-                  "attention.head_count (" + std::to_string(info.n_heads) + ") is not a multiple of head_count_kv (" +
-                      std::to_string(info.n_kv_heads) + ").",
-                  "The model metadata is inconsistent. Re-export the model.");
-        } else if (head_dim == 0 || head_dim % 2 != 0) {
-            hparams_ok = false;
-            c.add("HPARAM_INVALID", Severity::ERR, "hydroxl",
-                  "Attention head dimension " + std::to_string(head_dim) + " is zero or odd (RoPE needs an even size).",
-                  "The model metadata is inconsistent. Re-export the model.");
-        } else if (rope_dim % 2 != 0) {
-            hparams_ok = false;
-            c.add("HPARAM_INVALID", Severity::ERR, "hydroxl",
-                  "rope.dimension_count " + std::to_string(rope_dim) + " is odd.",
-                  "The model metadata is inconsistent. Re-export the model.");
-        } else if (rope_dim > head_dim) {
-            c.add("HPARAM_CLAMPED", Severity::WARNING, "hydroxl",
-                  "rope.dimension_count exceeds the head dimension and will be clamped.", "");
+    if (hparams_ok) {
+        const uint32_t ctx = opt.requested_ctx ? opt.requested_ctx : std::min(hp.n_ctx_max, 2048u);
+        metal_gap  = hydroxl::gpuGraphGap(hp, /*vulkan=*/false, ctx);
+        vulkan_gap = hydroxl::gpuGraphGap(hp, /*vulkan=*/true, ctx);
+        if (g.shardCount() > 1) {
+            if (metal_gap.empty())  metal_gap  = "split GGUF files";
+            if (vulkan_gap.empty()) vulkan_gap = "split GGUF files";
+        }
+        if (const std::string extra = hydroxl::firstUnhandledTensor(g, hp); !extra.empty()) {
+            c.add("TENSOR_UNHANDLED", Severity::ERR, "hydroxl",
+                  "Tensor '" + extra + "' is not used by HydroXL's '" + arch +
+                      "' graph; running without it would give wrong output.",
+                  "Use the llama.cpp engine for this model.");
         }
     }
 
@@ -527,13 +515,25 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
         for (uint32_t l = 0; l < info.n_layers; ++l) {
             const std::string b = "blk." + std::to_string(l) + ".";
             need(b + "attn_norm.weight", E, true);
-            need(b + "ffn_norm.weight", E, true);
-            if (is_qwen3 || is_qwen3_moe) {
+            need(b + desc->ffn_norm_tensor, E, true);
+            if (hp.isRecurrentLayer(l)) {
+                const uint64_t kd = static_cast<uint64_t>(hp.gdn_k_heads) * hp.gdn_head_dim;
+                const uint64_t vd = static_cast<uint64_t>(hp.gdn_v_heads) * hp.gdn_head_dim;
+                need(b + "attn_qkv.weight", (2 * kd + vd) * E, true);
+                need(b + "attn_gate.weight", vd * E, true);
+                need(b + "ssm_ba.weight", 2ull * hp.gdn_v_heads * E, true);
+                need(b + "ssm_out.weight", vd * E, true);
+                need(b + "ssm_conv1d.weight", (2 * kd + vd) * hp.gdn_conv, true);
+                need(b + "ssm_a", hp.gdn_v_heads, true);
+                need(b + "ssm_dt.bias", hp.gdn_v_heads, true);
+                need(b + "ssm_norm.weight", hp.gdn_head_dim, true);
+            } else {
+            if (desc->qk_norm) {
                 need(b + "attn_q_norm.weight", head_dim, true);
                 need(b + "attn_k_norm.weight", head_dim, true);
             }
             if (tmap.count(b + "attn_q.weight")) {
-                need(b + "attn_q.weight", q_rows * E, true);
+                need(b + "attn_q.weight", (hp.graph == hydroxl::GraphKind::GATED_DELTA_HYBRID ? 2 : 1) * q_rows * E, true);
                 need(b + "attn_k.weight", kv_rows * E, true);
                 need(b + "attn_v.weight", kv_rows * E, true);
             } else if (tmap.count(b + "attn_qkv.weight")) {
@@ -544,10 +544,18 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
                       "The model uses an unsupported attention tensor layout. Re-export it, or use llama.cpp.");
             }
             need(b + "attn_output.weight", q_rows * E, true);
-            if (is_qwen3_moe) {
-                const uint64_t exp_in  = static_cast<uint64_t>(n_ff_exp) * E * n_experts;
-                const uint64_t exp_out = static_cast<uint64_t>(E) * n_ff_exp * n_experts;
-                need(b + "ffn_gate_inp.weight", static_cast<uint64_t>(n_experts) * E, true);
+            } // attention layer
+            if (hp.is_moe) {
+                const uint64_t exp_in  = static_cast<uint64_t>(hp.n_ff_exp) * E * hp.n_experts;
+                const uint64_t exp_out = exp_in;
+                if (hp.n_ff_shexp > 0) {
+                    const uint64_t sh = static_cast<uint64_t>(hp.n_ff_shexp) * E;
+                    need(b + "ffn_gate_shexp.weight", sh, true);
+                    need(b + "ffn_up_shexp.weight", sh, true);
+                    need(b + "ffn_down_shexp.weight", sh, true);
+                    if (hp.shexp_gated) need(b + "ffn_gate_inp_shexp.weight", E, true);
+                }
+                need(b + "ffn_gate_inp.weight", static_cast<uint64_t>(hp.n_experts) * E, true);
                 need(b + "ffn_gate_exps.weight", exp_in, true);
                 need(b + "ffn_up_exps.weight", exp_in, true);
                 need(b + "ffn_down_exps.weight", exp_out, true);
@@ -594,12 +602,30 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
         }
         const uint32_t ctx_eff = opt.requested_ctx ? opt.requested_ctx
                                                    : std::min<uint32_t>(info.context_length ? info.context_length : 2048, 2048);
-        const uint64_t kv_elems = 2ull * info.n_layers * info.n_kv_heads * head_dim * ctx_eff;
-        const bool quant_mmap = is_qwen3_moe || (r.info.file_size_bytes >= (128ull << 20));
+        const uint64_t kv_elems = 2ull * (hparams_ok ? hp.kvLayers() : info.n_layers) * info.n_kv_heads * head_dim * ctx_eff;
+        const bool quant_mmap = hp.is_moe || (r.info.file_size_bytes >= (128ull << 20));
         if (quant_mmap) {
             const uint64_t f32_aux = static_cast<uint64_t>(info.n_layers) *
-                                     (info.n_embd * 2ull + head_dim * 2ull + n_experts * info.n_embd) * 4ull;
-            r.estimated_hydroxl_bytes = r.info.file_size_bytes + f32_aux + kv_elems * 2 + (128ull << 20);
+                                     (info.n_embd * 2ull + head_dim * 2ull + hp.n_experts * info.n_embd) * 4ull;
+            uint64_t state = 0;
+            for (uint32_t l = 0; hparams_ok && l < hp.n_layers; ++l) {
+                if (hp.isRecurrentLayer(l)) {
+                    state += 4ull * hp.gdn_head_dim *
+                             (static_cast<uint64_t>(hp.gdn_v_heads) * hp.gdn_head_dim +
+                              (hp.gdn_conv - 1ull) * (2ull * hp.gdn_k_heads + hp.gdn_v_heads));
+                }
+            }
+            r.estimated_hydroxl_bytes = r.info.file_size_bytes + f32_aux + state + kv_elems * 2 + (128ull << 20);
+            if (hparams_ok && hp.is_moe) {
+                // Expert tensors are mapped read-only and paged on demand: each token touches only
+                // n_experts_used of n_experts. Everything else has to stay resident.
+                uint64_t experts = 0;
+                for (const auto& t : g.tensors()) {
+                    if (t.name.find("_exps.") != std::string::npos) experts += t.n_bytes;
+                }
+                r.estimated_hydroxl_min_bytes = r.estimated_hydroxl_bytes - experts +
+                                                experts / hp.n_experts * std::min(hp.n_experts_used, hp.n_experts);
+            }
         } else {
             r.estimated_hydroxl_bytes = f32_bytes + max_raw + kv_elems * 4;
         }
@@ -607,7 +633,15 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
 
         if (opt.available_ram_bytes > 0) {
             const std::string avail = humanBytes(opt.available_ram_bytes);
-            if (r.estimated_hydroxl_bytes > opt.available_ram_bytes) {
+            if (r.estimated_hydroxl_bytes > opt.available_ram_bytes && r.estimated_hydroxl_min_bytes > 0 &&
+                r.estimated_hydroxl_min_bytes <= opt.available_ram_bytes / 10 * 8) {
+                c.add("MEMORY_PAGED", Severity::WARNING, "hydroxl",
+                      "The model needs about " + humanBytes(r.estimated_hydroxl_bytes) + " but only " + avail +
+                          " is available; at least " + humanBytes(r.estimated_hydroxl_min_bytes) +
+                          " must stay resident and the remaining expert weights will be paged from disk on every token.",
+                      "Expect very low speed. Use a smaller quantization or a machine with more memory for interactive use.");
+                if (metal_gap.empty()) metal_gap = "paging expert weights that exceed available memory";
+            } else if (r.estimated_hydroxl_bytes > opt.available_ram_bytes) {
                 c.add("MEMORY_INSUFFICIENT", Severity::ERR, "hydroxl",
                       "HydroXL needs about " + humanBytes(r.estimated_hydroxl_bytes) +
                           (quant_mmap ? " (quantized mmap + KV cache)" : " (weights expand to F32)") +

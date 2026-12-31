@@ -462,7 +462,10 @@ target_link_libraries(agr_primitives PUBLIC agr_core)
 # =============================================================================
 
 add_library(agr_hydroxl STATIC
+    src/hydroxl/ArchRegistry.cpp
     src/hydroxl/GGUFLoader.cpp
+    src/hydroxl/GatedDeltaGraph.cpp
+    src/hydroxl/HydroXLMoE.cpp
     src/hydroxl/HydroXLDequant.cpp
     src/hydroxl/HydroXLOps.cpp
     src/hydroxl/HydroXLKVCache.cpp

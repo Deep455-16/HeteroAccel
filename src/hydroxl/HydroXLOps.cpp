@@ -589,7 +589,8 @@ bool rope_apply_ext(float* q, uint32_t n_heads,
                     uint32_t head_dim, uint32_t rope_dim,
                     uint32_t pos,
                     float freq_base, float freq_scale,
-                    bool neox_style) noexcept {
+                    bool neox_style,
+                    const float* freq_factors) noexcept {
     if (!q || !k || head_dim == 0 || head_dim % 2 != 0) return false;
     if (rope_dim == 0 || rope_dim > head_dim || rope_dim % 2 != 0) return false;
     if (n_heads == 0 || n_kv_heads == 0) return false;
@@ -609,6 +610,7 @@ bool rope_apply_ext(float* q, uint32_t n_heads,
     }
     for (uint32_t i = 0; i < half; ++i) {
         float theta = freq_scale / std::pow(freq_base, static_cast<float>(2 * i) / static_cast<float>(rope_dim));
+        if (freq_factors) theta /= freq_factors[i];
         float angle = static_cast<float>(pos) * theta;
         cos_tab[i] = std::cos(angle);
         sin_tab[i] = std::sin(angle);

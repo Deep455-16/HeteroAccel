@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include "hydroxl/GatedDeltaGraph.h"
 #include "hydroxl/HydroXLModel.h"
 #include "hydroxl/HydroXLKVCache.h"
 #include "hydroxl/HydroXLDebugTrace.h"
@@ -59,6 +60,11 @@ public:
                       std::vector<float>& logits,
                       bool compute_logits = true);
 
+    /// Whether the next token may be fed at `pos`. Always true without recurrent state.
+    bool canResumeAt(uint32_t pos) const {
+        return !model_ || !model_->hparams().hasRecurrentState() || delta_graph_.nextPosition() == pos;
+    }
+
     /// Attach optional stage-tracing instrumentation (zero overhead when null or disabled).
     void setDebugTrace(HydroXLDebugTrace* trace) noexcept { debug_trace_ = trace; }
     HydroXLDebugTrace* debugTrace() const noexcept { return debug_trace_; }
@@ -69,6 +75,8 @@ private:
     const HydroXLModel* model_       = nullptr;
     HydroXLKVCache*     kv_cache_    = nullptr;
     HydroXLDebugTrace*  debug_trace_ = nullptr;
+
+    GatedDeltaGraph delta_graph_;  ///< used when hparams().graph == GATED_DELTA_HYBRID
 
     mutable std::string last_error_;
 

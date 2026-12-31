@@ -15,17 +15,29 @@ Support levels (each level is a separate, evidenced claim):
 
 | Family | `general.architecture` | Chat template | RoPE | FFN | hydroxl_cpu | hydroxl_vulkan | hydroxl_metal | llama.cpp |
 |---|---|---|---|---|---|---|---|---|
-| Llama / Llama 2 / Llama 3 | `llama` | plain | NORM (interleaved) | SwiGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | generates-correctly (test_p36_metal_backend) | generates-correctly (test_p27_architectures) |
+| Llama / Llama 2 / Llama 3 / Mixtral | `llama` | plain | NORM (interleaved) | SwiGLU (or Top-K MoE) | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | generates-correctly (test_p36_metal_backend) | generates-correctly (test_p27_architectures) |
 | Mistral / Ministral | `mistral`, `mistral3` | plain | NORM (interleaved) | SwiGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
 | Qwen2 / Qwen2.5 | `qwen2`, `qwen2_vl` | chatml | NEOX (half-split) | SwiGLU | performance-validated (test_p27_architectures, docs/benchmarks/p29_after_i5-1235U_IrisXe.json) | generates-correctly (test_p22_vulkan_engine) | generates-correctly (test_p36_metal_backend) | performance-validated (test_p27_architectures, docs/benchmarks/p29_after_i5-1235U_IrisXe.json) |
 | Qwen3 | `qwen3` | chatml | NEOX (half-split) | SwiGLU + QK-Norm | generates-correctly (test_p37_qwen3_moe_and_scalability) | recognized (test_p32_release_validation) | generates-correctly (test_p37_qwen3_moe_and_scalability) | generates-correctly (test_p37_qwen3_moe_and_scalability) |
-| Qwen3 MoE | `qwen3moe` | chatml | NEOX (half-split) | Top-K MoE SwiGLU + QK-Norm | generates-correctly (test_p37_qwen3_moe_and_scalability) | recognized (test_p32_release_validation) | generates-correctly (test_p37_qwen3_moe_and_scalability) | generates-correctly (test_p37_qwen3_moe_and_scalability) |
-| Phi-3 | `phi3`, `phi2` | plain | NEOX (half-split) | SwiGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
+| Qwen3 MoE | `qwen3moe` | chatml | NEOX (half-split) | Top-K MoE SwiGLU + QK-Norm | generates-correctly (test_p37_qwen3_moe_and_scalability) | unsupported | generates-correctly (test_p37_qwen3_moe_and_scalability) | generates-correctly (test_p37_qwen3_moe_and_scalability) |
+| Phi-3 / Phi-4 | `phi3` | plain | NEOX (half-split) | SwiGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
 | Gemma | `gemma` | plain | NEOX (half-split) | GeGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
 | Gemma 2 | `gemma2` | plain | NEOX (half-split) | GeGLU | generates-correctly (test_p27_architectures) | recognized (test_p32_release_validation) | recognized (test_p32_release_validation) | generates-correctly (test_p27_architectures) |
+| Gemma 3 (text) | `gemma3` | plain | NEOX (half-split) | GeGLU + QK-Norm | generates-correctly (test_arch_parity) | unsupported | unsupported | generates-correctly (test_arch_parity) |
+| Qwen1.5 / Qwen2 MoE | `qwen2moe` | chatml | NEOX (half-split) | Top-K MoE SwiGLU + shared expert | generates-correctly (test_arch_parity) | unsupported | unsupported | generates-correctly (test_arch_parity) |
+| Granite 3 | `granite` | plain | NORM (interleaved) | SwiGLU | generates-correctly (test_arch_parity) | unsupported | unsupported | generates-correctly (test_arch_parity) |
+| Granite 3 MoE | `granitemoe` | plain | NORM (interleaved) | Top-K MoE SwiGLU + shared expert | generates-correctly (test_arch_parity) | unsupported | unsupported | generates-correctly (test_arch_parity) |
+| InternLM2 / InternLM2.5 | `internlm2` | plain | NORM (interleaved) | SwiGLU | generates-correctly (test_arch_parity) | recognized (test_p32_release_validation) | generates-correctly (test_arch_parity) | generates-correctly (test_arch_parity) |
+| XVERSE | `xverse` | plain | NORM (interleaved) | SwiGLU | generates-correctly (test_arch_parity) | recognized (test_p32_release_validation) | generates-correctly (test_arch_parity) | generates-correctly (test_arch_parity) |
+| ERNIE 4.5 (dense) | `ernie4_5` | plain | NORM (interleaved) | SwiGLU | generates-correctly (test_arch_parity) | recognized (test_p32_release_validation) | generates-correctly (test_arch_parity) | generates-correctly (test_arch_parity) |
+| Seed-OSS | `seed_oss` | plain | NEOX (half-split) | SwiGLU | generates-correctly (test_arch_parity) | recognized (test_p32_release_validation) | generates-correctly (test_arch_parity) | generates-correctly (test_arch_parity) |
+| SmolLM3 | `smollm3` | chatml | NORM (interleaved) | SwiGLU | generates-correctly (test_arch_parity) | unsupported | unsupported | generates-correctly (test_arch_parity) |
+| Qwen3-Next / Qwen3-Coder-Next | `qwen3next` | chatml | NEOX (half-split) | Top-K MoE SwiGLU + shared expert + QK-Norm + Gated DeltaNet | generates-correctly (test_arch_parity) | unsupported | unsupported | generates-correctly (test_arch_parity) |
 
-`qwen2`, `qwen3`, and `qwen3moe` use the native ChatML chat template. Every other family uses the plain `System/User/Assistant` fallback; no Llama-3, Gemma or Phi chat template is implemented.
+Families marked `chatml` use the native ChatML chat template. Every other family uses the plain `System/User/Assistant` fallback; no Llama-3, Gemma or Phi chat template is implemented.
 Supported tokenizer models (`tokenizer.ggml.model`): `gpt2`, `llama`.
+
+A further 251 architectures are recognized but **not executable** by HydroXL. They are listed in [ARCHITECTURE_INVENTORY.md](ARCHITECTURE_INVENTORY.md) and rejected before any weight allocation.
 
 ## Quantization types
 
@@ -62,10 +74,21 @@ GGUF presets such as `Q4_K_M` mix several tensor types; each tensor is classifie
 | phi3 | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
 | gemma | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
 | gemma2 | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
+| gemma3 | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
+| qwen2moe | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
+| granite | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
+| granitemoe | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
+| internlm2 | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
+| xverse | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
+| ernie4_5 | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
+| seed_oss | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
+| smollm3 | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
+| qwen3next | generates-correctly | generates-correctly | generates-correctly | loadable | loadable | loadable | generates-correctly | recognized | loadable | loadable | loadable | loadable | loadable | loadable | loadable | loadable |
 
 ## Evidence index
 
 - `docs/benchmarks/p29_after_i5-1235U_IrisXe.json`
+- `test_arch_parity`
 - `test_p19_dequant_ref`
 - `test_p22_vulkan_engine`
 - `test_p27_architectures`

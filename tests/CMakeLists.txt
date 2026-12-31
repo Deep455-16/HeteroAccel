@@ -293,6 +293,10 @@ if(Python3_FOUND)
         ENVIRONMENT "HETEROACCEL_LIB_PATH=$<TARGET_FILE:heteroaccel>"
         TIMEOUT 180
     )
+    # Generated architecture catalog is in sync with its cached metadata (offline).
+    add_test(NAME test_arch_catalog
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/arch_discovery.py check
+    )
 endif()
 
 # Phase 25 — Release Readiness
@@ -486,3 +490,11 @@ target_include_directories(test_conversational_intelligence PRIVATE
 )
 set_tests_properties(test_conversational_intelligence PROPERTIES TIMEOUT 60)
 
+# Architecture registry: every executable graph against llama.cpp
+agr_add_test(test_arch_parity test_arch_parity.cpp)
+target_link_libraries(test_arch_parity PRIVATE agr_compat llama ggml)
+target_include_directories(test_arch_parity PRIVATE
+    ${llama_cpp_SOURCE_DIR}/include
+    ${llama_cpp_SOURCE_DIR}/ggml/include
+)
+set_tests_properties(test_arch_parity PROPERTIES TIMEOUT 300)

@@ -1,0 +1,896 @@
+{
+ "afmoe": {
+  "hf_classes": [
+   "AfmoeForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "apertus": {
+  "hf_classes": [
+   "ApertusForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "arcee": {
+  "hf_classes": [
+   "ArceeForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "arctic": {
+  "hf_classes": [
+   "ArcticForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "arwkv7": {
+  "hf_classes": [
+   "RwkvHybridForCausalLM"
+  ],
+  "kind": "recurrent"
+ },
+ "baichuan": {
+  "hf_classes": [
+   "BaiChuanForCausalLM",
+   "BaichuanForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "bailingmoe": {
+  "hf_classes": [
+   "BailingMoeForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "bailingmoe2": {
+  "hf_classes": [
+   "BailingMoeV2ForCausalLM",
+   "SarvamMoEForCausalLM",
+   "modeling_sarvam_moe.SarvamMoEForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "bert": {
+  "hf_classes": [
+   "BertForMaskedLM",
+   "BertForSequenceClassification",
+   "BertModel",
+   "CamembertModel",
+   "DistilBertForMaskedLM",
+   "DistilBertForSequenceClassification",
+   "DistilBertModel",
+   "NomicBertModel",
+   "RobertaForSequenceClassification",
+   "RobertaModel",
+   "XLMRobertaForSequenceClassification",
+   "XLMRobertaModel"
+  ],
+  "kind": "encoder"
+ },
+ "bitnet": {
+  "hf_classes": [
+   "BitnetForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "bloom": {
+  "hf_classes": [
+   "BloomForCausalLM",
+   "BloomModel"
+  ],
+  "kind": "dense"
+ },
+ "chameleon": {
+  "hf_classes": [
+   "#",
+   "ChameleonForCausalLM",
+   "ChameleonForConditionalGeneration",
+   "obsolete"
+  ],
+  "kind": "multimodal"
+ },
+ "chatglm": {
+  "hf_classes": [
+   "ChatGLMForConditionalGeneration",
+   "ChatGLMModel",
+   "GlmForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "codeshell": {
+  "hf_classes": [
+   "CodeShellForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "cogvlm": {
+  "hf_classes": [
+   "CogVLMForCausalLM"
+  ],
+  "kind": "multimodal"
+ },
+ "cohere2": {
+  "hf_classes": [
+   "Cohere2ForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "cohere2moe": {
+  "hf_classes": [
+   "Cohere2MoeForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "command-r": {
+  "hf_classes": [
+   "CohereForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "dbrx": {
+  "hf_classes": [
+   "DbrxForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "deci": {
+  "hf_classes": [
+   "DeciLMForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "deepseek": {
+  "hf_classes": [
+   "DeepseekForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "deepseek2": {
+  "hf_classes": [
+   "DeepseekOCRForCausalLM",
+   "DeepseekV2ForCausalLM",
+   "DeepseekV3ForCausalLM",
+   "Glm4MoeLiteForCausalLM",
+   "KimiK25ForConditionalGeneration",
+   "KimiVLForConditionalGeneration",
+   "UnlimitedOCRForCausalLM",
+   "YoutuForCausalLM",
+   "YoutuVLForConditionalGeneration"
+  ],
+  "kind": "moe"
+ },
+ "deepseek2-ocr": {
+  "hf_classes": [],
+  "kind": "multimodal"
+ },
+ "deepseek32": {
+  "hf_classes": [
+   "DeepseekV32ForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "deepseek4": {
+  "hf_classes": [
+   "DeepseekV4ForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "dflash": {
+  "hf_classes": [
+   "DFlashDraftModel"
+  ],
+  "kind": "diffusion"
+ },
+ "dots1": {
+  "hf_classes": [
+   "Dots1ForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "dream": {
+  "hf_classes": [
+   "DreamModel"
+  ],
+  "kind": "diffusion"
+ },
+ "eagle3": {
+  "hf_classes": [],
+  "kind": "dense"
+ },
+ "ernie4_5": {
+  "hf_classes": [
+   "Ernie4_5ForCausalLM",
+   "Ernie4_5_ForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "ernie4_5-moe": {
+  "hf_classes": [
+   "Ernie4_5_MoeForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "eurobert": {
+  "hf_classes": [
+   "EuroBertModel",
+   "JinaEmbeddingsV5Model"
+  ],
+  "kind": "encoder"
+ },
+ "exaone": {
+  "hf_classes": [
+   "ExaoneForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "exaone-moe": {
+  "hf_classes": [
+   "ExaoneMoEForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "exaone4": {
+  "hf_classes": [
+   "Exaone4ForCausalLM",
+   "Exaone4_5_ForConditionalGeneration"
+  ],
+  "kind": "dense"
+ },
+ "falcon": {
+  "hf_classes": [
+   "FalconForCausalLM",
+   "RWForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "falcon-h1": {
+  "hf_classes": [
+   "FalconH1ForCausalLM"
+  ],
+  "kind": "hybrid"
+ },
+ "gemma": {
+  "hf_classes": [
+   "GemmaForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "gemma-embedding": {
+  "hf_classes": [
+   "Gemma3TextModel"
+  ],
+  "kind": "encoder"
+ },
+ "gemma2": {
+  "hf_classes": [
+   "Gemma2ForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "gemma3": {
+  "hf_classes": [
+   "Gemma3ForCausalLM",
+   "Gemma3ForConditionalGeneration"
+  ],
+  "kind": "dense"
+ },
+ "gemma3n": {
+  "hf_classes": [
+   "Gemma3nForCausalLM",
+   "Gemma3nForConditionalGeneration"
+  ],
+  "kind": "dense"
+ },
+ "gemma4": {
+  "hf_classes": [
+   "Gemma4ForCausalLM",
+   "Gemma4ForConditionalGeneration",
+   "Gemma4UnifiedForConditionalGeneration"
+  ],
+  "kind": "dense"
+ },
+ "gemma4-assistant": {
+  "hf_classes": [
+   "Gemma4AssistantForCausalLM",
+   "Gemma4UnifiedAssistantForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "glm-dsa": {
+  "hf_classes": [
+   "GlmMoeDsaForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "glm4": {
+  "hf_classes": [
+   "Glm4ForCausalLM",
+   "Glm4vForConditionalGeneration",
+   "GlmOcrForConditionalGeneration"
+  ],
+  "kind": "dense"
+ },
+ "glm4moe": {
+  "hf_classes": [
+   "Glm4MoeForCausalLM",
+   "Glm4vMoeForConditionalGeneration",
+   "SolarOpenForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "gpt-oss": {
+  "hf_classes": [
+   "GptOssForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "gpt2": {
+  "hf_classes": [
+   "GPT2LMHeadModel",
+   "RuGPT3XLForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "gptj": {
+  "hf_classes": [],
+  "kind": "dense"
+ },
+ "gptneox": {
+  "hf_classes": [
+   "GPTNeoXForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "granite": {
+  "hf_classes": [
+   "GraniteForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "granitehybrid": {
+  "hf_classes": [
+   "BambaForCausalLM",
+   "GraniteMoeHybridForCausalLM"
+  ],
+  "kind": "hybrid"
+ },
+ "granitemoe": {
+  "hf_classes": [
+   "GraniteMoeForCausalLM",
+   "GraniteMoeSharedForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "grok": {
+  "hf_classes": [
+   "Grok1ForCausalLM",
+   "GrokForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "grovemoe": {
+  "hf_classes": [
+   "GroveMoeForCausalLM",
+   "modeling_grove_moe.GroveMoeForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "hunyuan-dense": {
+  "hf_classes": [
+   "HunYuanDenseV1ForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "hunyuan-moe": {
+  "hf_classes": [
+   "HunYuanMoEV1ForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "hunyuan_vl": {
+  "hf_classes": [
+   "HunYuanVLForConditionalGeneration"
+  ],
+  "kind": "multimodal"
+ },
+ "hy_v3": {
+  "hf_classes": [
+   "HYV3ForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "internlm2": {
+  "hf_classes": [
+   "InternLM2ForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "jais": {
+  "hf_classes": [
+   "JAISLMHeadModel"
+  ],
+  "kind": "dense"
+ },
+ "jais2": {
+  "hf_classes": [
+   "Jais2ForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "jamba": {
+  "hf_classes": [
+   "JambaForCausalLM"
+  ],
+  "kind": "hybrid"
+ },
+ "jina-bert-v2": {
+  "hf_classes": [
+   "JinaBertForMaskedLM",
+   "JinaBertModel"
+  ],
+  "kind": "encoder"
+ },
+ "jina-bert-v3": {
+  "hf_classes": [],
+  "kind": "encoder"
+ },
+ "kimi-linear": {
+  "hf_classes": [
+   "KimiLinearForCausalLM",
+   "KimiLinearModel"
+  ],
+  "kind": "hybrid"
+ },
+ "lfm2": {
+  "hf_classes": [
+   "LFM2ForCausalLM",
+   "Lfm25AudioTokenizer",
+   "Lfm2BidirectionalModel",
+   "Lfm2ForCausalLM",
+   "Lfm2Model"
+  ],
+  "kind": "hybrid"
+ },
+ "lfm2moe": {
+  "hf_classes": [
+   "Lfm2MoeForCausalLM"
+  ],
+  "kind": "hybrid"
+ },
+ "llada": {
+  "hf_classes": [
+   "LLaDAModelLM"
+  ],
+  "kind": "diffusion"
+ },
+ "llada-moe": {
+  "hf_classes": [
+   "LLaDAMoEModel",
+   "LLaDAMoEModelLM"
+  ],
+  "kind": "diffusion"
+ },
+ "llama": {
+  "hf_classes": [
+   "Eagle3DraftModel",
+   "Eagle3LlamaForCausalLM",
+   "Eagle3Speculator",
+   "IQuestCoderForCausalLM",
+   "InternLM3ForCausalLM",
+   "JanusForConditionalGeneration",
+   "LLaMAForCausalLM",
+   "LlamaForCausalLM",
+   "LlamaForCausalLMEagle3",
+   "LlamaModel",
+   "LlavaForConditionalGeneration",
+   "MistralForCausalLM",
+   "MixtralForCausalLM",
+   "Sarashina2VisionForCausalLM",
+   "UltravoxModel",
+   "VLlama3ForCausalLM",
+   "VoxtralForConditionalGeneration"
+  ],
+  "kind": "dense"
+ },
+ "llama-embed": {
+  "hf_classes": [
+   "LlamaBidirectionalModel"
+  ],
+  "kind": "encoder"
+ },
+ "llama4": {
+  "hf_classes": [
+   "Llama4ForCausalLM",
+   "Llama4ForConditionalGeneration"
+  ],
+  "kind": "moe"
+ },
+ "maincoder": {
+  "hf_classes": [
+   "MaincoderForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "mamba": {
+  "hf_classes": [
+   "FalconMambaForCausalLM",
+   "MambaForCausalLM",
+   "MambaLMHeadModel"
+  ],
+  "kind": "recurrent"
+ },
+ "mamba2": {
+  "hf_classes": [
+   "Mamba2ForCausalLM"
+  ],
+  "kind": "recurrent"
+ },
+ "mellum": {
+  "hf_classes": [
+   "MellumForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "mimo2": {
+  "hf_classes": [
+   "MiMoV2FlashForCausalLM",
+   "MiMoV2ForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "minicpm": {
+  "hf_classes": [
+   "MiniCPMForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "minicpm3": {
+  "hf_classes": [
+   "MiniCPM3ForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "minimax-m2": {
+  "hf_classes": [
+   "MiniMaxM2ForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "mistral3": {
+  "hf_classes": [
+   "Ministral3ForCausalLM",
+   "Mistral3ForConditionalGeneration"
+  ],
+  "kind": "dense"
+ },
+ "mistral4": {
+  "hf_classes": [],
+  "kind": "moe"
+ },
+ "modern-bert": {
+  "hf_classes": [
+   "ModernBertForMaskedLM",
+   "ModernBertForSequenceClassification",
+   "ModernBertModel"
+  ],
+  "kind": "encoder"
+ },
+ "mpt": {
+  "hf_classes": [
+   "MPTForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "nemotron": {
+  "hf_classes": [
+   "NemotronForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "nemotron_h": {
+  "hf_classes": [
+   "NemotronHForCausalLM"
+  ],
+  "kind": "hybrid"
+ },
+ "nemotron_h_moe": {
+  "hf_classes": [],
+  "kind": "hybrid"
+ },
+ "neo-bert": {
+  "hf_classes": [
+   "NeoBERT",
+   "NeoBERTForSequenceClassification",
+   "NeoBERTLMHead"
+  ],
+  "kind": "encoder"
+ },
+ "nomic-bert": {
+  "hf_classes": [],
+  "kind": "encoder"
+ },
+ "nomic-bert-moe": {
+  "hf_classes": [],
+  "kind": "encoder"
+ },
+ "olmo": {
+  "hf_classes": [
+   "OLMoForCausalLM",
+   "OlmoForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "olmo2": {
+  "hf_classes": [
+   "Olmo2ForCausalLM",
+   "Olmo3ForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "olmoe": {
+  "hf_classes": [
+   "OlmoeForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "openelm": {
+  "hf_classes": [
+   "OpenELMForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "orion": {
+  "hf_classes": [
+   "OrionForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "paddleocr": {
+  "hf_classes": [
+   "PaddleOCRVLForConditionalGeneration"
+  ],
+  "kind": "multimodal"
+ },
+ "pangu-embedded": {
+  "hf_classes": [
+   "PanguEmbeddedForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "phi2": {
+  "hf_classes": [
+   "PhiForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "phi3": {
+  "hf_classes": [
+   "Phi3ForCausalLM",
+   "Phi4ForCausalLMV"
+  ],
+  "kind": "dense"
+ },
+ "phimoe": {
+  "hf_classes": [
+   "PhiMoEForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "plamo": {
+  "hf_classes": [
+   "PlamoForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "plamo2": {
+  "hf_classes": [
+   "PLaMo2ForCausalLM",
+   "Plamo2ForCausalLM"
+  ],
+  "kind": "hybrid"
+ },
+ "plamo3": {
+  "hf_classes": [
+   "PLaMo3ForCausalLM",
+   "Plamo3ForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "plm": {
+  "hf_classes": [
+   "PLMForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "qwen": {
+  "hf_classes": [
+   "QWenLMHeadModel"
+  ],
+  "kind": "dense"
+ },
+ "qwen2": {
+  "hf_classes": [
+   "AudioFlamingo3ForConditionalGeneration",
+   "DotsOCRForCausalLM",
+   "KORMoForCausalLM",
+   "Qwen2AudioForConditionalGeneration",
+   "Qwen2ForCausalLM",
+   "Qwen2Model"
+  ],
+  "kind": "dense"
+ },
+ "qwen2moe": {
+  "hf_classes": [
+   "Qwen2MoeForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "qwen2vl": {
+  "hf_classes": [
+   "Qwen2VLForConditionalGeneration",
+   "Qwen2VLModel",
+   "Qwen2_5OmniModel",
+   "Qwen2_5_VLForConditionalGeneration"
+  ],
+  "kind": "multimodal"
+ },
+ "qwen3": {
+  "hf_classes": [
+   "Qwen3ForCausalLM",
+   "Qwen3Model",
+   "StepVLForConditionalGeneration"
+  ],
+  "kind": "dense"
+ },
+ "qwen35": {
+  "hf_classes": [
+   "MiniCPMV4_6ForConditionalGeneration",
+   "Qwen3_5ForCausalLM",
+   "Qwen3_5ForConditionalGeneration"
+  ],
+  "kind": "hybrid"
+ },
+ "qwen35moe": {
+  "hf_classes": [
+   "Qwen3_5MoeForCausalLM",
+   "Qwen3_5MoeForConditionalGeneration"
+  ],
+  "kind": "hybrid"
+ },
+ "qwen3moe": {
+  "hf_classes": [
+   "Qwen3MoeForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "qwen3next": {
+  "hf_classes": [
+   "Qwen3NextForCausalLM"
+  ],
+  "kind": "hybrid"
+ },
+ "qwen3vl": {
+  "hf_classes": [
+   "Qwen3ASRForConditionalGeneration",
+   "Qwen3VLForConditionalGeneration"
+  ],
+  "kind": "multimodal"
+ },
+ "qwen3vlmoe": {
+  "hf_classes": [
+   "Qwen3OmniMoeForConditionalGeneration",
+   "Qwen3VLMoeForConditionalGeneration"
+  ],
+  "kind": "multimodal"
+ },
+ "refact": {
+  "hf_classes": [
+   "GPTRefactForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "rnd1": {
+  "hf_classes": [
+   "RND1"
+  ],
+  "kind": "diffusion"
+ },
+ "rwkv6": {
+  "hf_classes": [
+   "Rwkv6ForCausalLM"
+  ],
+  "kind": "recurrent"
+ },
+ "rwkv6qwen2": {
+  "hf_classes": [
+   "RWKV6Qwen2ForCausalLM"
+  ],
+  "kind": "recurrent"
+ },
+ "rwkv7": {
+  "hf_classes": [
+   "RWKV7ForCausalLM",
+   "Rwkv7ForCausalLM"
+  ],
+  "kind": "recurrent"
+ },
+ "seed_oss": {
+  "hf_classes": [
+   "SeedOssForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "smallthinker": {
+  "hf_classes": [
+   "SmallThinkerForCausalLM"
+  ],
+  "kind": "moe"
+ },
+ "smollm3": {
+  "hf_classes": [
+   "SmolLM3ForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "stablelm": {
+  "hf_classes": [
+   "LlavaStableLMEpochForCausalLM",
+   "StableLMEpochForCausalLM",
+   "StableLmForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "starcoder": {
+  "hf_classes": [
+   "GPTBigCodeForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "starcoder2": {
+  "hf_classes": [
+   "Starcoder2ForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "step35": {
+  "hf_classes": [
+   "Step3p5ForCausalLM",
+   "Step3p7ForConditionalGeneration"
+  ],
+  "kind": "moe"
+ },
+ "t5": {
+  "hf_classes": [
+   "MT5ForConditionalGeneration",
+   "T5ForConditionalGeneration",
+   "T5WithLMHeadModel",
+   "UMT5ForConditionalGeneration",
+   "UMT5Model"
+  ],
+  "kind": "encoder-decoder"
+ },
+ "t5encoder": {
+  "hf_classes": [
+   "T5EncoderModel"
+  ],
+  "kind": "encoder"
+ },
+ "talkie": {
+  "hf_classes": [
+   "TalkieForCausalLM"
+  ],
+  "kind": "dense"
+ },
+ "wavtokenizer-dec": {
+  "hf_classes": [
+   "WavTokenizerDec"
+  ],
+  "kind": "audio"
+ },
+ "xverse": {
+  "hf_classes": [
+   "XverseForCausalLM"
+  ],
+  "kind": "dense"
+ }
+}

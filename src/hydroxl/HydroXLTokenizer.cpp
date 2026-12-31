@@ -186,7 +186,7 @@ bool HydroXLTokenizer::loadFromGGUF(GGUFLoader& gguf) {
 
         std::string arch = gguf.kvString("general.architecture", "");
         add_bos_ = true;
-        add_space_prefix_ = (arch != "gemma" && arch != "gemma2");
+        add_space_prefix_ = (arch != "gemma" && arch != "gemma2" && arch != "gemma3");
         if (auto* v = gguf.kv("tokenizer.ggml.add_space_prefix")) {
             if (auto* b = std::get_if<bool>(v)) add_space_prefix_ = *b;
         }
@@ -218,7 +218,7 @@ bool HydroXLTokenizer::loadFromGGUF(GGUFLoader& gguf) {
                pre_tokenizer_name_ == "exaone4" || pre_tokenizer_name_ == "trillion") {
         pre_tok_type_ = PreTokenizerType::GPT2;
     } else if (pre_tokenizer_name_.empty() &&
-               (arch == "qwen2" || arch == "qwen2_vl" || arch == "qwen3" || arch == "qwen3moe")) {
+               arch.rfind("qwen", 0) == 0) {
         pre_tok_type_ = PreTokenizerType::QWEN2;
     } else {
         pre_tok_type_ = PreTokenizerType::LLAMA3_DEFAULT;

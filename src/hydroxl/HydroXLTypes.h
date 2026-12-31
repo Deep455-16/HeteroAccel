@@ -1,13 +1,8 @@
 // src/hydroxl/HydroXLTypes.h
 // Phase 19 / Phase 27: HydroXL Native Inference Engine — shared types.
 //
-// Supported architectures:
-//   - Llama / Llama 3   ("llama")
-//   - Mistral           ("mistral", "mistral3")
-//   - Qwen2 / Qwen2.5   ("qwen2", "qwen2_vl")
-//   - Qwen3 / Qwen3-MoE ("qwen3", "qwen3moe")
-//   - Phi-3             ("phi3", "phi2")
-//   - Gemma / Gemma 2   ("gemma", "gemma2")
+// Supported architectures: see ArchRegistry.cpp (the single list) and the
+// generated docs/COMPATIBILITY_MATRIX.md.
 //
 // Supported quantization (15 GGML tensor types):
 //   F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
@@ -199,6 +194,22 @@ enum class ModelArch : uint32_t {
     GEMMA2   = 6,
     QWEN3    = 7,
     QWEN3MOE = 8,
+    GEMMA3     = 9,
+    QWEN2MOE   = 10,
+    GRANITE    = 11,
+    GRANITEMOE = 12,
+    INTERNLM2  = 13,
+    XVERSE     = 14,
+    ERNIE4_5   = 15,
+    SEED_OSS   = 16,
+    SMOLLM3    = 17,
+    QWEN3NEXT  = 18,
+};
+
+/// Which computation graph executes a model.
+enum class GraphKind : uint32_t {
+    TRANSFORMER        = 0, ///< pre-norm attention + FFN/MoE (HydroXLForwardPass)
+    GATED_DELTA_HYBRID = 1, ///< Gated DeltaNet recurrence + periodic gated attention (GatedDeltaGraph)
 };
 
 enum class RoPEType : uint32_t {
@@ -211,17 +222,8 @@ enum class FFNActivation : uint32_t {
     GEGLU  = 1, ///< gelu(gate) * up — Gemma, Gemma 2
 };
 
-inline ModelArch parse_model_arch(const std::string& arch) noexcept {
-    if (arch == "llama")                           return ModelArch::LLAMA;
-    if (arch == "mistral" || arch == "mistral3")   return ModelArch::MISTRAL;
-    if (arch == "qwen2"   || arch == "qwen2_vl")   return ModelArch::QWEN2;
-    if (arch == "qwen3")                           return ModelArch::QWEN3;
-    if (arch == "qwen3moe")                        return ModelArch::QWEN3MOE;
-    if (arch == "phi3"    || arch == "phi2")       return ModelArch::PHI3;
-    if (arch == "gemma")                           return ModelArch::GEMMA;
-    if (arch == "gemma2")                          return ModelArch::GEMMA2;
-    return ModelArch::UNKNOWN;
-}
+/// Look up an executable architecture (defined in ArchRegistry.cpp).
+ModelArch parse_model_arch(const std::string& arch) noexcept;
 
 inline bool is_arch_supported(const std::string& arch) noexcept {
     return parse_model_arch(arch) != ModelArch::UNKNOWN;
@@ -236,6 +238,7 @@ struct GGUFTensorDesc {
     std::vector<uint64_t> shape;   ///< dim[0..n_dims-1], innermost first
     uint64_t     offset  = 0;      ///< Byte offset from start of data section
     uint64_t     n_bytes = 0;      ///< Raw byte size on disk
+    uint32_t     shard   = 0;      ///< Index of the split-GGUF file holding the data
 };
 
 // ---------------------------------------------------------------------------
@@ -274,10 +277,54 @@ struct Qwen2HParams {
     uint32_t n_ff_exp               = 0;
     bool     norm_expert_weights    = true;
     float    expert_weights_scale   = 1.0f;
+    uint32_t n_ff_shexp             = 0;   ///< Shared-expert FFN size (0 = no shared expert)
+    bool     shexp_gated            = false;
+
+    // Graph variations (see ArchDescriptor)
+    GraphKind graph                 = GraphKind::TRANSFORMER;
+    float    residual_scale         = 1.0f;///< Multiplies attention and FFN outputs (Granite)
+    float    logit_scale            = 1.0f;///< Multiplies final logits (Granite)
+    float    attn_scale             = 0.0f;///< Attention score scale; 0 = 1/sqrt(head_dim)
+    uint32_t swa_period             = 0;   ///< Every Nth layer is global; 0 = window on all layers
+    bool     swa_own_rope           = false;///< Windowed layers use rope_freq_base_swa, unscaled
+    float    rope_freq_base_swa     = 10000.0f;
+    uint32_t no_rope_interval       = 0;   ///< Every Nth layer skips RoPE (1 = all)
+    std::vector<float> rope_factors;       ///< [n_rope_dim/2] frequency divisors, or empty
+
+    // Gated DeltaNet hybrid (Qwen3-Next)
+    uint32_t gdn_conv               = 0;   ///< Causal convolution width
+    uint32_t gdn_head_dim           = 0;
+    uint32_t gdn_k_heads            = 0;
+    uint32_t gdn_v_heads            = 0;
+    uint32_t full_attn_interval     = 0;   ///< Every Nth layer is attention, the rest recurrent
+
+    bool isRecurrentLayer(uint32_t l) const {
+        return graph == GraphKind::GATED_DELTA_HYBRID && (l + 1) % full_attn_interval != 0;
+    }
+    bool hasRecurrentState() const { return graph == GraphKind::GATED_DELTA_HYBRID; }
+    /// Layers that own a KV cache slot, and the slot of an attention layer.
+    uint32_t kvLayers() const {
+        return graph == GraphKind::GATED_DELTA_HYBRID ? n_layers / full_attn_interval : n_layers;
+    }
+    uint32_t kvSlot(uint32_t l) const {
+        return graph == GraphKind::GATED_DELTA_HYBRID ? l / full_attn_interval : l;
+    }
+    bool isWindowedLayer(uint32_t l) const {
+        return sliding_window > 0 && (swa_period == 0 || l % swa_period < swa_period - 1);
+    }
+    uint32_t layerWindow(uint32_t l) const { return isWindowedLayer(l) ? sliding_window : 0; }
+    bool layerUsesRope(uint32_t l) const { return no_rope_interval == 0 || (l + 1) % no_rope_interval != 0; }
+    float layerRopeBase(uint32_t l) const {
+        return swa_own_rope && isWindowedLayer(l) ? rope_freq_base_swa : rope_freq_base;
+    }
+    float layerRopeScale(uint32_t l) const {
+        return swa_own_rope && isWindowedLayer(l) ? 1.0f : rope_freq_scale;
+    }
 
     bool isValid() const {
-        bool ffn_ok = (n_ff > 0) || (is_moe && n_ff_exp > 0 && n_experts > 0 &&
-                                     n_experts_used > 0 && n_experts_used <= n_experts);
+        bool ffn_ok = is_moe ? (n_ff_exp > 0 && n_experts > 0 &&
+                                n_experts_used > 0 && n_experts_used <= n_experts)
+                             : n_ff > 0;
         return vocab_size > 0 && n_embd > 0 && n_heads > 0 &&
                n_kv_heads > 0 && n_layers > 0 && ffn_ok &&
                n_heads % n_kv_heads == 0 &&

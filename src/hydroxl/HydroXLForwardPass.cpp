@@ -5,6 +5,7 @@
 
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLDequant.h"
+#include "hydroxl/HydroXLMoE.h"
 #include "hydroxl/HydroXLOps.h"
 
 #include <algorithm>
@@ -21,35 +22,9 @@ namespace hydroxl {
 
 namespace {
 
-inline bool matvec_auto(const std::vector<float>& f32,
-                        const QuantTensorView& view,
-                        uint32_t slice,
-                        const float* x,
-                        float* out,
-                        uint32_t m_rows,
-                        uint32_t k_cols) noexcept {
-    if (!f32.empty() && slice == 0) {
-        return matvec(f32.data(), x, out, m_rows, k_cols);
-    }
-    const uint8_t* ptr = view.sliceData(slice);
-    if (!ptr) return false;
-    return matvec_quant(view.type, ptr, x, out, m_rows, k_cols, view.row_bytes);
-}
-
-inline bool matmul_auto(const std::vector<float>& f32,
-                        const QuantTensorView& view,
-                        uint32_t slice,
-                        const float* X,
-                        float* out,
-                        uint32_t batch,
-                        uint32_t m_rows,
-                        uint32_t k_cols) noexcept {
-    if (!f32.empty() && slice == 0) {
-        return matmul(f32.data(), X, out, batch, m_rows, k_cols);
-    }
-    const uint8_t* ptr = view.sliceData(slice);
-    if (!ptr) return false;
-    return matmul_quant(view.type, ptr, X, out, batch, m_rows, k_cols, view.row_bytes);
+inline void scale_inplace(std::vector<float>& x, float s) noexcept {
+    if (s == 1.0f) return;
+    for (float& v : x) v *= s;
 }
 
 inline float silu_f32(float g) noexcept {
@@ -126,6 +101,7 @@ void HydroXLForwardPass::attach(const HydroXLModel* model,
                                  HydroXLKVCache*    kv_cache) {
     model_    = model;
     kv_cache_ = kv_cache;
+    if (model && model->hparams().graph == GraphKind::GATED_DELTA_HYBRID) delta_graph_.attach(model, kv_cache);
 }
 
 bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
@@ -150,6 +126,9 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
     }
 
     const Qwen2HParams& hp = model_->hparams();
+    if (hp.graph == GraphKind::GATED_DELTA_HYBRID) {
+        return delta_graph_.run(&token_id, 1, pos, logits, compute_logits, last_error_);
+    }
     uint32_t n_embd     = hp.n_embd;
     uint32_t n_heads    = hp.n_heads;
     uint32_t n_kv       = hp.n_kv_heads;
@@ -157,10 +136,10 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
     uint32_t rope_dim   = (hp.n_rope_dim > 0) ? hp.n_rope_dim : head_dim;
     uint32_t n_ff       = hp.is_moe ? hp.n_ff_exp : hp.n_ff;
     uint32_t vocab      = hp.vocab_size;
-    float    rope_base  = hp.rope_freq_base;
-    float    rope_scale = hp.rope_freq_scale;
+    const float* rope_factors = hp.rope_factors.empty() ? nullptr : hp.rope_factors.data();
     bool     neox_rope  = (hp.rope_type == RoPEType::NEOX);
-    float    attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    float    attn_scale = hp.attn_scale != 0.0f ? hp.attn_scale
+                                                    : 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     hidden_.resize(n_embd);
     normed_.resize(n_embd);
@@ -249,8 +228,10 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
                               n_kv, head_dim, hp.rms_norm_eps);
         }
 
-        rope_apply_ext(q_buf_.data(), n_heads, k_buf_.data(), n_kv,
-                       head_dim, rope_dim, pos, rope_base, rope_scale, neox_rope);
+        if (hp.layerUsesRope(l)) {
+            rope_apply_ext(q_buf_.data(), n_heads, k_buf_.data(), n_kv, head_dim, rope_dim, pos,
+                           hp.layerRopeBase(l), hp.layerRopeScale(l), neox_rope, rope_factors);
+        }
 
         if (trace_layer) {
             const std::string lp = "blk." + std::to_string(l) + ".";
@@ -276,7 +257,7 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
                               n_heads, n_kv, head_dim,
                               kv_cache_->maxSeqLen(), attn_scale,
                               attn_scores_.data(), hp.attn_logit_softcap,
-                              hp.sliding_window)) {
+                              hp.layerWindow(l))) {
             last_error_ = "causal_attention failed at layer " + std::to_string(l);
             return false;
         }
@@ -292,6 +273,7 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
             rms_norm(proj_out_.data(), w.post_attn_norm.data(), proj_out_.data(),
                      n_embd, hp.rms_norm_eps);
         }
+        scale_inplace(proj_out_, hp.residual_scale);
         residual_add(hidden_.data(), proj_out_.data(), n_embd);
         if (trace_layer) {
             debug_trace_->recordFloatStage("ffn_inp", static_cast<int32_t>(l), pos,
@@ -424,6 +406,7 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
                 const float* eo = exp_out_.data() + static_cast<size_t>(i) * n_embd;
                 for (uint32_t j = 0; j < n_embd; ++j) ffn_out_[j] += ew * eo[j];
             }
+            moe_add_shared_expert(hp, w, normed_.data(), 1, ffn_out_.data());
             if (trace_layer) {
                 debug_trace_->recordFloatStage("moe_ffn_out", static_cast<int32_t>(l), pos,
                                                "blk." + std::to_string(l) + ".ffn_moe_out",
@@ -449,6 +432,7 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
             }
         }
 
+        scale_inplace(ffn_out_, hp.residual_scale);
         residual_add(hidden_.data(), ffn_out_.data(), n_embd);
         if (trace_layer) {
             debug_trace_->recordFloatStage("layer_out", static_cast<int32_t>(l), pos,
@@ -471,6 +455,7 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
 
     matvec_auto(model_->lmHead(), model_->lmHeadView(), 0,
                 normed_.data(), logits.data(), vocab, n_embd);
+    scale_inplace(logits, hp.logit_scale);
     if (hp.final_logit_softcap > 0.0f) {
         softcap_inplace(logits.data(), vocab, hp.final_logit_softcap);
     }
@@ -505,6 +490,9 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
     }
 
     const Qwen2HParams& hp = model_->hparams();
+    if (hp.graph == GraphKind::GATED_DELTA_HYBRID) {
+        return delta_graph_.run(tokens, count, pos_start, logits, compute_logits, last_error_);
+    }
     const uint32_t n_embd     = hp.n_embd;
     const uint32_t n_heads    = hp.n_heads;
     const uint32_t n_kv       = hp.n_kv_heads;
@@ -514,10 +502,10 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
     const uint32_t kv_dim     = n_kv * head_dim;
     const uint32_t n_ff       = hp.is_moe ? hp.n_ff_exp : hp.n_ff;
     const uint32_t vocab      = hp.vocab_size;
-    const float    rope_base  = hp.rope_freq_base;
-    const float    rope_scale = hp.rope_freq_scale;
+    const float*   rope_factors = hp.rope_factors.empty() ? nullptr : hp.rope_factors.data();
     const bool     neox_rope  = (hp.rope_type == RoPEType::NEOX);
-    const float    attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const float    attn_scale = hp.attn_scale != 0.0f ? hp.attn_scale
+                                                    : 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     std::vector<float> hidden_b(static_cast<size_t>(count) * n_embd);
     std::vector<float> normed_b(static_cast<size_t>(count) * n_embd);
@@ -588,8 +576,10 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
             }
             if (!w.attn_q_norm.empty()) per_head_rms_norm(qt, w.attn_q_norm.data(), n_heads, head_dim, hp.rms_norm_eps);
             if (!w.attn_k_norm.empty()) per_head_rms_norm(kt, w.attn_k_norm.data(), n_kv, head_dim, hp.rms_norm_eps);
-            rope_apply_ext(qt, n_heads, kt, n_kv, head_dim, rope_dim,
-                           pos_start + t, rope_base, rope_scale, neox_rope);
+            if (hp.layerUsesRope(l)) {
+                rope_apply_ext(qt, n_heads, kt, n_kv, head_dim, rope_dim, pos_start + t,
+                               hp.layerRopeBase(l), hp.layerRopeScale(l), neox_rope, rope_factors);
+            }
             if (trace_layer && t == last_t) {
                 const std::string lp = "blk." + std::to_string(l) + ".";
                 debug_trace_->recordFloatStage("q_normed_roped", static_cast<int32_t>(l), last_pos, lp + "Qcur",
@@ -608,7 +598,7 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
                                     attn_b.data(), pos_start, count,
                                     n_heads, n_kv, head_dim,
                                     kv_cache_->maxSeqLen(), attn_scale,
-                                    hp.attn_logit_softcap, hp.sliding_window)) {
+                                    hp.attn_logit_softcap, hp.layerWindow(l))) {
             last_error_ = "causal_attention_batch failed";
             return false;
         }
@@ -619,6 +609,7 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
         }
 
         matmul_auto(w.attn_out, w.attn_out_view, 0, attn_b.data(), proj_b.data(), count, n_embd, q_dim);
+        scale_inplace(proj_b, hp.residual_scale);
         for (uint32_t t = 0; t < count; ++t) {
             float* pt = proj_b.data() + static_cast<size_t>(t) * n_embd;
             if (!w.post_attn_norm.empty()) {
@@ -639,71 +630,15 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
         }
 
         if (hp.is_moe) {
-            const uint32_t k_used = std::min(hp.n_experts_used, hp.n_experts);
-            std::vector<float> router_b(static_cast<size_t>(count) * hp.n_experts);
-            matmul(w.ffn_gate_inp.data(), normed_b.data(), router_b.data(), count, hp.n_experts, n_embd);
-
-            // Group (token, weight) pairs by expert id so each active expert's weights
-            // are streamed only once across all routed tokens in the batch.
-            std::vector<std::vector<std::pair<uint32_t, float>>> exp_tokens(hp.n_experts);
-            std::vector<uint32_t> order(hp.n_experts);
-            for (uint32_t t = 0; t < count; ++t) {
-                float* r = router_b.data() + static_cast<size_t>(t) * hp.n_experts;
-                softmax_inplace(r, hp.n_experts);
-                std::iota(order.begin(), order.end(), 0u);
-                std::partial_sort(order.begin(), order.begin() + k_used, order.end(),
-                                  [&](uint32_t a, uint32_t b) {
-                                      return (r[a] != r[b]) ? (r[a] > r[b]) : (a < b);
-                                  });
-                float w_sum = 0.0f;
-                for (uint32_t i = 0; i < k_used; ++i) w_sum += r[order[i]];
-                const float norm_div = hp.norm_expert_weights
-                                           ? std::max(w_sum, 6.103515625e-5f)
-                                           : 1.0f;
-                for (uint32_t i = 0; i < k_used; ++i) {
-                    const uint32_t eid = order[i];
-                    const float ew = (r[eid] / norm_div) * hp.expert_weights_scale;
-                    exp_tokens[eid].push_back({t, ew});
-                }
-                if (trace_layer && t == last_t) {
-                    debug_trace_->recordFloatStage("moe_router_probs", static_cast<int32_t>(l), last_pos,
-                                                   "blk." + std::to_string(l) + ".router_probs",
-                                                   {hp.n_experts}, r, hp.n_experts, true);
-                    std::vector<float> top_w(k_used);
-                    for (uint32_t i = 0; i < k_used; ++i) {
-                        top_w[i] = (r[order[i]] / norm_div) * hp.expert_weights_scale;
-                    }
-                    debug_trace_->recordExpertSelection(static_cast<int32_t>(l), last_pos,
-                                                        order.data(), top_w.data(), k_used);
-                }
-            }
-
-            std::fill(ffn_out_b.begin(), ffn_out_b.end(), 0.0f);
-            std::vector<float> x_grp, g_grp, u_grp, act_grp, y_grp;
-            for (uint32_t eid = 0; eid < hp.n_experts; ++eid) {
-                const auto& grp = exp_tokens[eid];
-                if (grp.empty()) continue;
-                const uint32_t gsz = static_cast<uint32_t>(grp.size());
-                x_grp.resize(static_cast<size_t>(gsz) * n_embd);
-                g_grp.resize(static_cast<size_t>(gsz) * n_ff);
-                u_grp.resize(static_cast<size_t>(gsz) * n_ff);
-                act_grp.resize(static_cast<size_t>(gsz) * n_ff);
-                y_grp.resize(static_cast<size_t>(gsz) * n_embd);
-                for (uint32_t i = 0; i < gsz; ++i) {
-                    std::memcpy(x_grp.data() + static_cast<size_t>(i) * n_embd,
-                                normed_b.data() + static_cast<size_t>(grp[i].first) * n_embd,
-                                n_embd * sizeof(float));
-                }
-                matmul_auto({}, w.ffn_gate_exps_view, eid, x_grp.data(), g_grp.data(), gsz, n_ff, n_embd);
-                matmul_auto({}, w.ffn_up_exps_view,   eid, x_grp.data(), u_grp.data(), gsz, n_ff, n_embd);
-                swiglu(g_grp.data(), u_grp.data(), act_grp.data(), gsz * n_ff);
-                matmul_auto({}, w.ffn_down_exps_view, eid, act_grp.data(), y_grp.data(), gsz, n_embd, n_ff);
-                for (uint32_t i = 0; i < gsz; ++i) {
-                    float* dst = ffn_out_b.data() + static_cast<size_t>(grp[i].first) * n_embd;
-                    const float* src = y_grp.data() + static_cast<size_t>(i) * n_embd;
-                    const float ew = grp[i].second;
-                    for (uint32_t j = 0; j < n_embd; ++j) dst[j] += ew * src[j];
-                }
+            MoeRouting routing;
+            moe_ffn_batch(hp, w, normed_b.data(), count, ffn_out_b.data(), trace_layer ? &routing : nullptr);
+            if (trace_layer) {
+                debug_trace_->recordFloatStage("moe_router_probs", static_cast<int32_t>(l), last_pos,
+                                               "blk." + std::to_string(l) + ".router_probs",
+                                               {hp.n_experts}, routing.probs.data(), hp.n_experts, true);
+                debug_trace_->recordExpertSelection(static_cast<int32_t>(l), last_pos, routing.experts.data(),
+                                                    routing.weights.data(),
+                                                    static_cast<uint32_t>(routing.experts.size()));
             }
         } else {
             std::vector<float> g_b(static_cast<size_t>(count) * n_ff);
@@ -725,6 +660,7 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
             }
         }
 
+        scale_inplace(ffn_out_b, hp.residual_scale);
         residual_add(hidden_b.data(), ffn_out_b.data(), count * n_embd);
         if (trace_layer) {
             debug_trace_->recordFloatStage(hp.is_moe ? "moe_ffn_out" : "dense_ffn_out",
@@ -752,6 +688,7 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
     }
     matvec_auto(model_->lmHead(), model_->lmHeadView(), 0,
                 normed_.data(), logits.data(), vocab, n_embd);
+    scale_inplace(logits, hp.logit_scale);
     if (hp.final_logit_softcap > 0.0f) {
         softcap_inplace(logits.data(), vocab, hp.final_logit_softcap);
     }

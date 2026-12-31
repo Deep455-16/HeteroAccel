@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <variant>
@@ -99,11 +100,23 @@ public:
     /// Find tensor by name. Returns nullptr if not found.
     const GGUFTensorDesc* findTensor(const std::string& name) const;
 
-    /// Byte offset from the START of the file to the tensor data section.
+    /// Byte offset from the START of the (first) file to its tensor data section.
     uint64_t dataOffset() const { return data_offset_; }
 
-    /// Total size of the opened file in bytes (0 until open() succeeds).
-    uint64_t fileSize() const { return file_size_; }
+    /// Total size of the model in bytes, summed over all shards.
+    uint64_t fileSize() const {
+        uint64_t n = file_size_;
+        for (const auto& s : extra_shards_) n += s->file_size_;
+        return n;
+    }
+
+    /// Split GGUF ("<prefix>-00001-of-0000N.gguf") support. open() accepts any
+    /// shard, always starts from the first, and fails if one is missing.
+    uint32_t shardCount() const { return 1u + static_cast<uint32_t>(extra_shards_.size()); }
+    const std::string& shardPath(uint32_t i) const { return shard(i).path_; }
+    uint64_t shardFileSize(uint32_t i) const { return shard(i).file_size_; }
+    /// Offset of a tensor's data from the start of the shard that holds it.
+    uint64_t tensorFileOffset(const GGUFTensorDesc& t) const { return shard(t.shard).data_offset_ + t.offset; }
 
     /// File path.
     const std::string& path() const { return path_; }
@@ -120,6 +133,9 @@ public:
     bool readTensorData(const GGUFTensorDesc& desc, void* dst, uint64_t max_bytes) const;
 
 private:
+    const GGUFLoader& shard(uint32_t i) const { return i == 0 ? *this : *extra_shards_.at(i - 1); }
+    bool openSingle(const std::string& path);
+    bool openShards();
     bool parseHeader();
     bool parseKV();
     bool parseTensors();
@@ -148,6 +164,8 @@ private:
 
     std::unordered_map<std::string, GGUFValue> kv_;
     std::vector<GGUFTensorDesc> tensors_;
+    std::unordered_map<std::string, size_t> tensor_index_;
+    std::vector<std::unique_ptr<GGUFLoader>> extra_shards_;
 
     std::string last_error_;
 };

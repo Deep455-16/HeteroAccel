@@ -10,6 +10,7 @@
 #include "compat/CapabilityRegistry.h"
 #include "compat/ModelValidator.h"
 #include "generation/PromptTemplates.h"
+#include "hydroxl/ArchRegistry.h"
 #include "hydroxl/GGUFLoader.h"
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLKVCache.h"
@@ -103,7 +104,7 @@ fixture::TinyArchSpec makeArchSpec(const std::string& arch, uint32_t weight_type
         s.qkv_bias = true;
         s.rope_base = 1000000.0f;
         s.rms_eps = 1e-6f;
-    } else if (arch == "phi3" || arch == "phi2") {
+    } else if (arch == "phi3") {
         s.fused_qkv = true;
         s.fused_ffn_up = true;
     } else if (arch == "gemma") {
@@ -128,9 +129,9 @@ fixture::TinyArchSpec makeArchSpec(const std::string& arch, uint32_t weight_type
 void testRegistryConsistency() {
     std::cout << "  [1/8] Testing CapabilityRegistry <-> HydroXLTypes & OrchestratorInit consistency...\n";
     const auto& reg = CapabilityRegistry::instance();
-    AGR_CHECK(reg.archs().size() == 8);
+    AGR_CHECK(reg.archs().size() == hydroxl::ArchRegistry::instance().executable().size());
     AGR_CHECK(reg.quants().size() == 16);
-    AGR_CHECK(reg.pairs().size() == 8 * 16);
+    AGR_CHECK(reg.pairs().size() == reg.archs().size() * 16);
 
     // Every alias in registry must be supported by parse_model_arch
     std::set<std::string> reg_aliases;
@@ -187,8 +188,14 @@ void testRegistryConsistency() {
         } else if (b.backend_id == "hydroxl_vulkan") {
             std::set<int> bq(b.supported_quant_types.begin(), b.supported_quant_types.end());
             std::set<std::string> ba(b.supported_arch.begin(), b.supported_arch.end());
+            // Vulkan lists only families whose graph it implements.
+            std::set<std::string> vk_aliases;
+            for (const auto& a : reg.archs()) {
+                if (a.hydroxl_vulkan.level >= SupportLevel::RECOGNIZED) vk_aliases.insert(a.aliases.begin(), a.aliases.end());
+            }
             AGR_CHECK(bq == reg_vk_quants);
-            AGR_CHECK(ba == reg_aliases);
+            AGR_CHECK(ba == vk_aliases);
+            AGR_CHECK(!ba.count("qwen3next"));
         }
     }
     AGR_CHECK(saw_cpu);
@@ -645,7 +652,8 @@ void testEvidenceLevelDiscipline() {
             if (p.ggml_id == 0) {
                 const bool has_p27 = std::find(p.evidence.begin(), p.evidence.end(), "test_p27_architectures") != p.evidence.end();
                 const bool has_p37 = std::find(p.evidence.begin(), p.evidence.end(), "test_p37_qwen3_moe_and_scalability") != p.evidence.end();
-                AGR_CHECK(has_p27 || has_p37);
+                const bool has_parity = std::find(p.evidence.begin(), p.evidence.end(), "test_arch_parity") != p.evidence.end();
+                AGR_CHECK(has_p27 || has_p37 || has_parity);
             }
         } else if (p.arch == "qwen2" && p.ggml_id == 12) {
             AGR_CHECK(p.level == SupportLevel::PERFORMANCE_VALIDATED);

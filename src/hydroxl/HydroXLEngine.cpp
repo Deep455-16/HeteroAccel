@@ -142,7 +142,7 @@ bool HydroXLEngine::loadModel(const ModelDescriptor& descriptor) {
     // 24 * 2 * 2 * 2048 * 64 * 4 bytes ≈ 50 MB which is fine.
     uint32_t max_seq = std::min(hp.n_ctx_max, 2048u);
 
-    if (!kv_cache_->allocate(hp.n_layers, hp.n_kv_heads,
+    if (!kv_cache_->allocate(hp.kvLayers(), hp.n_kv_heads,
                              max_seq, hp.n_head_dim)) {
         last_error_ = EngineError::make(EngineErrorKind::RESOURCE_UNAVAILABLE,
                                         "Failed to allocate KV cache");

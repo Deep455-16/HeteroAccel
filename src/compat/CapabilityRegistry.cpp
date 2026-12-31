@@ -1,6 +1,7 @@
 // src/compat/CapabilityRegistry.cpp
 #include "compat/CapabilityRegistry.h"
 
+#include "hydroxl/ArchRegistry.h"
 #include "hydroxl/HydroXLTypes.h"
 
 #include <algorithm>
@@ -24,6 +25,7 @@ const char* const kEvVulkan    = "test_p22_vulkan_engine";
 const char* const kEvMetal     = "test_p36_metal_backend";
 const char* const kEvGate      = "test_p32_release_validation";
 const char* const kEvP37       = "test_p37_qwen3_moe_and_scalability";
+const char* const kEvParity    = "test_arch_parity";
 const char* const kEvBench     = "docs/benchmarks/p29_after_i5-1235U_IrisXe.json";
 
 EngineSupport make(SL level, std::vector<std::string> evidence, std::string note = "") {
@@ -102,57 +104,59 @@ CapabilityRegistry::CapabilityRegistry() {
     // ----------------------------------------------------------------------
     // Architectures
     // ----------------------------------------------------------------------
-    auto addArch = [this](const char* name, std::vector<std::string> aliases,
-                          const char* display, const char* chat, const char* rope,
-                          const char* ffn, bool perf_validated, bool vulkan_real,
-                          bool metal_real = false, bool p37_arch = false) {
-        ArchEntry a;
-        a.name = name;
-        a.aliases = std::move(aliases);
-        a.display = display;
-        a.chat_family = chat;
-        a.tokenizers = {"gpt2", "llama"};
-        a.rope = rope;
-        a.ffn = ffn;
-        const char* arch_ev = p37_arch ? kEvP37 : kEvArch;
-        a.hydroxl_cpu = make(perf_validated ? SL::PERFORMANCE_VALIDATED : SL::GENERATES_CORRECTLY,
-                             perf_validated ? std::vector<std::string>{arch_ev, kEvBench}
-                                            : std::vector<std::string>{arch_ev},
-                             p37_arch ? "Synthetic Qwen3 / Qwen3-MoE logits compared with llama.cpp reference"
-                                      : "Synthetic-fixture logits compared with llama.cpp reference");
-        a.llamacpp = make(perf_validated ? SL::PERFORMANCE_VALIDATED : SL::GENERATES_CORRECTLY,
-                          perf_validated ? std::vector<std::string>{arch_ev, kEvBench}
-                                         : std::vector<std::string>{arch_ev},
-                          "llama.cpp is the reference implementation");
-        a.hydroxl_vulkan = vulkan_real
-            ? make(SL::GENERATES_CORRECTLY, {kEvVulkan},
-                   "Greedy tokens match hydroxl_cpu on a real model (needs a physical Vulkan GPU)")
-            : make(SL::RECOGNIZED, {kEvGate},
-                   "Declared by the orchestrator; no end-to-end Vulkan test for this family");
-        a.hydroxl_metal = metal_real
-            ? make(SL::GENERATES_CORRECTLY, {p37_arch ? kEvP37 : kEvMetal},
-                   "Greedy tokens match hydroxl_cpu on a fixture (needs a physical Metal GPU)")
-            : make(SL::RECOGNIZED, {kEvGate},
-                   "Declared by the orchestrator; no end-to-end Metal test for this family");
-        archs_.push_back(std::move(a));
+    // Names, aliases and graph traits come from hydroxl::ArchRegistry; only the
+    // evidence for each engine is recorded here.
+    struct Ev { const char* arch; const char* cpu; const char* vulkan; const char* metal; bool bench; };
+    const Ev evidence[] = {
+        {"llama",    kEvArch, nullptr,   kEvMetal, false},
+        {"mistral",  kEvArch, nullptr,   nullptr,  false},
+        {"qwen2",    kEvArch, kEvVulkan, kEvMetal, true},
+        {"qwen3",    kEvP37,  nullptr,   kEvP37,   false},
+        {"qwen3moe", kEvP37,  nullptr,   kEvP37,   false},
+        {"phi3",     kEvArch, nullptr,   nullptr,  false},
+        {"gemma",    kEvArch, nullptr,   nullptr,  false},
+        {"gemma2",   kEvArch, nullptr,   nullptr,  false},
+        {"internlm2", kEvParity, nullptr, kEvParity, false},
+        {"xverse",    kEvParity, nullptr, kEvParity, false},
+        {"ernie4_5",  kEvParity, nullptr, kEvParity, false},
+        {"seed_oss",  kEvParity, nullptr, kEvParity, false},
     };
+    for (const auto& d : hydroxl::ArchRegistry::instance().executable()) {
+        Ev ev{d.name.c_str(), kEvParity, nullptr, nullptr, false};
+        for (const auto& e : evidence) if (d.name == e.arch) ev = e;
 
-    addArch("llama",    {"llama"},              "Llama / Llama 2 / Llama 3", "plain",
-            "NORM (interleaved)", "SwiGLU", false, false, true, false);
-    addArch("mistral",  {"mistral", "mistral3"}, "Mistral / Ministral",       "plain",
-            "NORM (interleaved)", "SwiGLU", false, false, false, false);
-    addArch("qwen2",    {"qwen2", "qwen2_vl"},   "Qwen2 / Qwen2.5",           "chatml",
-            "NEOX (half-split)", "SwiGLU", true, true, true, false);
-    addArch("qwen3",    {"qwen3"},               "Qwen3",                     "chatml",
-            "NEOX (half-split)", "SwiGLU + QK-Norm", false, false, true, true);
-    addArch("qwen3moe", {"qwen3moe"},            "Qwen3 MoE",                 "chatml",
-            "NEOX (half-split)", "Top-K MoE SwiGLU + QK-Norm", false, false, true, true);
-    addArch("phi3",     {"phi3", "phi2"},        "Phi-3",                     "plain",
-            "NEOX (half-split)", "SwiGLU", false, false, false, false);
-    addArch("gemma",    {"gemma"},               "Gemma",                     "plain",
-            "NEOX (half-split)", "GeGLU", false, false, false, false);
-    addArch("gemma2",   {"gemma2"},              "Gemma 2",                   "plain",
-            "NEOX (half-split)", "GeGLU", false, false, false, false);
+        ArchEntry a;
+        a.name = d.name;
+        a.aliases = d.aliases;
+        a.display = d.display;
+        a.chat_family = d.chat_family;
+        a.tokenizers = {"gpt2", "llama"};
+        a.rope = d.rope == hydroxl::RoPEType::NEOX ? "NEOX (half-split)" : "NORM (interleaved)";
+        a.ffn = d.activation == hydroxl::FFNActivation::GEGLU ? "GeGLU" : "SwiGLU";
+        if (d.moe == hydroxl::MoeMode::REQUIRED) a.ffn = "Top-K MoE " + a.ffn;
+        if (d.moe == hydroxl::MoeMode::OPTIONAL) a.ffn += " (or Top-K MoE)";
+        if (d.shared_expert) a.ffn += " + shared expert";
+        if (d.qk_norm) a.ffn += " + QK-Norm";
+        if (d.graph == hydroxl::GraphKind::GATED_DELTA_HYBRID) a.ffn += " + Gated DeltaNet";
+
+        const SL reached = ev.bench ? SL::PERFORMANCE_VALIDATED : SL::GENERATES_CORRECTLY;
+        std::vector<std::string> cpu_ev{ev.cpu};
+        if (ev.bench) cpu_ev.push_back(kEvBench);
+        a.hydroxl_cpu = make(reached, cpu_ev, "Synthetic-fixture logits compared with llama.cpp reference");
+        a.llamacpp = make(reached, cpu_ev, "llama.cpp is the reference implementation");
+
+        auto gpu = [&](bool vulkan, const char* proof, const char* proven_note) {
+            if (!hydroxl::archHasGpuGraph(d, vulkan))
+                return make(SL::UNSUPPORTED, {}, "Refused at load: the GPU graph lacks an operation this architecture needs");
+            if (proof) return make(SL::GENERATES_CORRECTLY, {proof}, proven_note);
+            return make(SL::RECOGNIZED, {kEvGate}, "Declared by the orchestrator; no end-to-end test for this family");
+        };
+        a.hydroxl_vulkan = gpu(true, ev.vulkan,
+                               "Greedy tokens match hydroxl_cpu on a real model (needs a physical Vulkan GPU)");
+        a.hydroxl_metal = gpu(false, ev.metal,
+                              "Greedy tokens match hydroxl_cpu on a fixture (needs a physical Metal GPU)");
+        archs_.push_back(std::move(a));
+    }
 
     // ----------------------------------------------------------------------
     // Quantization types
@@ -246,10 +250,14 @@ CapabilityRegistry::CapabilityRegistry() {
             if (q.hydroxl_cpu.level == SL::UNSUPPORTED || q.hydroxl_cpu.level == SL::RECOGNIZED) {
                 p.level = q.hydroxl_cpu.level;
                 p.note = "No HydroXL decoder";
+            } else if (smoke_types.count(q.ggml_id) && a.hydroxl_cpu.evidence.front() == kEvParity) {
+                p.level = SL::GENERATES_CORRECTLY;
+                p.evidence = {kEvParity};
+                p.note = "Reference logit equivalence";
             } else if (smoke_types.count(q.ggml_id)) {
                 p.level = SL::GENERATES_CORRECTLY;
                 if (q.ggml_id == 0) {
-                    p.evidence = {(a.name == "qwen3" || a.name == "qwen3moe") ? kEvP37 : kEvArch, kEvP34};
+                    p.evidence = {a.hydroxl_cpu.evidence.front(), kEvP34};
                     p.note = "Reference logit equivalence + Phase 34/37 generation";
                 } else {
                     p.evidence = {kEvP34};
@@ -337,9 +345,15 @@ std::string CapabilityRegistry::renderMarkdown() const {
           << " | " << a.rope << " | " << a.ffn << " | " << evCell(a.hydroxl_cpu) << " | "
           << evCell(a.hydroxl_vulkan) << " | " << evCell(a.hydroxl_metal) << " | " << evCell(a.llamacpp) << " |\n";
     }
-    o << "\n`qwen2`, `qwen3`, and `qwen3moe` use the native ChatML chat template. Every other family uses the plain "
+    o << "\nFamilies marked `chatml` use the native ChatML chat template. Every other family uses the plain "
          "`System/User/Assistant` fallback; no Llama-3, Gemma or Phi chat template is implemented.\n";
     o << "Supported tokenizer models (`tokenizer.ggml.model`): `gpt2`, `llama`.\n\n";
+
+    const auto catalog = hydroxl::ArchRegistry::instance().catalog();
+    size_t known_only = 0;
+    for (const auto& r : catalog) known_only += findArch(r.gguf_name) == nullptr;
+    o << "A further " << known_only << " architectures are recognized but **not executable** by HydroXL. They are listed in "
+         "[ARCHITECTURE_INVENTORY.md](ARCHITECTURE_INVENTORY.md) and rejected before any weight allocation.\n\n";
 
     o << "## Quantization types\n\n";
     o << "| GGML type | Id | Block (elems / bytes) | hydroxl_cpu | hydroxl_vulkan | hydroxl_metal | llama.cpp |\n";

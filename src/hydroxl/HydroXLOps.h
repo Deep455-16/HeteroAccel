@@ -103,7 +103,8 @@ bool rope_apply_ext(float* q, uint32_t n_heads,
                     uint32_t head_dim, uint32_t rope_dim,
                     uint32_t pos,
                     float freq_base, float freq_scale,
-                    bool neox_style) noexcept;
+                    bool neox_style,
+                    const float* freq_factors = nullptr) noexcept;
 
 /// SiLU: out[i] = x[i] * sigmoid(x[i]) = x[i] / (1 + exp(-x[i]))
 void silu_inplace(float* x, uint32_t n) noexcept;

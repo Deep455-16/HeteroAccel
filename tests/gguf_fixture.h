@@ -30,6 +30,7 @@ enum : uint32_t { GGML_F32 = 0, GGML_F16 = 1 };
 class GgufWriter {
 public:
     void kvU32(const std::string& k, uint32_t v) { key(k, GT_U32); put(v); ++n_kv_; }
+    void kvU16(const std::string& k, uint16_t v) { key(k, GT_U16); put(v); ++n_kv_; }
     void kvI32(const std::string& k, int32_t v)  { key(k, GT_I32); put(v); ++n_kv_; }
     void kvF32(const std::string& k, float v)    { key(k, GT_F32); put(v); ++n_kv_; }
     void kvBool(const std::string& k, bool v)    { key(k, GT_BOOL); uint8_t b = v ? 1 : 0; put(b); ++n_kv_; }
@@ -100,6 +101,26 @@ public:
             f.write(zeros, (std::streamsize)pad);
         }
         return (bool)f;
+    }
+
+    /// Write as a split GGUF: <prefix>-0000i-of-0000N.gguf, metadata in the first shard only.
+    std::vector<std::string> writeSplit(const std::string& prefix, uint16_t count) const {
+        std::vector<std::string> paths;
+        for (uint16_t i = 0; i < count; ++i) {
+            GgufWriter part;
+            if (i == 0) { part.kv_ = kv_; part.n_kv_ = n_kv_; }
+            part.kvU16("split.no", i);
+            part.kvU16("split.count", count);
+            part.kvI32("split.tensors.count", static_cast<int32_t>(tensors_.size()));
+            const size_t b = tensors_.size() * i / count, e = tensors_.size() * (i + 1u) / count;
+            part.tensors_.assign(tensors_.begin() + static_cast<std::ptrdiff_t>(b),
+                                 tensors_.begin() + static_cast<std::ptrdiff_t>(e));
+            char tail[40];
+            std::snprintf(tail, sizeof(tail), "-%05u-of-%05u.gguf", i + 1u, static_cast<unsigned>(count));
+            paths.push_back(prefix + tail);
+            part.write(paths.back());
+        }
+        return paths;
     }
 
 private:

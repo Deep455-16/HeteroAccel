@@ -1,0 +1,601 @@
+// tests/test_arch_parity.cpp
+// Every architecture graph in hydroxl::ArchRegistry against llama.cpp.
+//
+// Each case writes a tiny random-weight GGUF and compares last-token logits from
+// HydroXL (one token at a time, and batched) with the bundled llama.cpp loading
+// the very same file. Also covers split files, refusal of files the graphs would
+// get wrong, recurrent-state safety, and Metal vs CPU when a Metal GPU exists.
+
+#include "gguf_fixture.h"
+#include "mini_test.h"
+
+#include "llama.h"
+
+#include "compat/ModelValidator.h"
+#include "hydroxl/ArchRegistry.h"
+#include "hydroxl/HydroXLDequant.h"
+#include "hydroxl/HydroXLForwardPass.h"
+#include "hydroxl/HydroXLKVCache.h"
+#include "hydroxl/HydroXLModel.h"
+#include "orchestration/HydroXLEngineAdapter.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <iostream>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace agr;
+using namespace agr::hydroxl;
+
+namespace {
+
+constexpr uint32_t E = 64, HEADS = 4, KV_HEADS = 2, HD = 16, FF = 96, CTX = 128;
+
+struct Case {
+    std::string label, arch;
+    uint32_t    layers = 2;
+    float       rope_base = 10000.0f;
+    bool        qkv_bias = false, qk_norm = false, post_norms = false, tied = false;
+    uint32_t    experts = 0, experts_used = 0, ff_exp = 0, ff_shexp = 0;
+    bool        shexp_gate = false;
+    bool        hybrid = false;  ///< Gated DeltaNet layers, attention on every 4th
+    std::string ffn_norm = "ffn_norm.weight";
+    std::vector<float> rope_freqs;
+    uint32_t    type = fixture::GGML_F32;
+    std::function<void(fixture::GgufWriter&, const std::string&)> extra;  ///< more metadata
+};
+
+// Values an F16, Q4_0 or Q8_0 file really holds, so an F32 file can carry identical weights.
+std::vector<float> roundTrip(const std::vector<float>& v, uint32_t type) {
+    const auto raw = fixture::encodeTensorData(v, type);
+    std::vector<float> out(v.size());
+    if (type == fixture::GGML_F16) {
+        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(raw.data()), out.data(), static_cast<int64_t>(out.size()));
+    } else if (type == fixture::GGML_Q4_0) {
+        dequant_q4_0(raw.data(), out.data(), out.size());
+    } else {
+        dequant_q8_0(raw.data(), out.data(), out.size());
+    }
+    return out;
+}
+
+/// `expand` writes a quantized case's exact weight values as F32.
+fixture::GgufWriter build(const Case& c, bool expand = false) {
+    fixture::GgufWriter w;
+    const auto vocab = fixture::makeSpmVocab();
+    const uint64_t V = vocab.tokens.size();
+    const std::string a = c.arch + ".";
+    w.kvStr("general.architecture", c.arch);
+    w.kvStr("tokenizer.ggml.model", "llama");
+    w.kvStrArr("tokenizer.ggml.tokens", vocab.tokens);
+    w.kvF32Arr("tokenizer.ggml.scores", vocab.scores);
+    w.kvI32Arr("tokenizer.ggml.token_type", vocab.types);
+    w.kvU32("tokenizer.ggml.bos_token_id", 1);
+    w.kvU32("tokenizer.ggml.eos_token_id", 2);
+    w.kvU32("tokenizer.ggml.unknown_token_id", 0);
+    w.kvU32(a + "vocab_size", static_cast<uint32_t>(V));
+    w.kvU32(a + "context_length", CTX);
+    w.kvU32(a + "embedding_length", E);
+    w.kvU32(a + "block_count", c.layers);
+    w.kvU32(a + "feed_forward_length", FF);
+    w.kvU32(a + "attention.head_count", HEADS);
+    w.kvU32(a + "attention.head_count_kv", KV_HEADS);
+    w.kvU32(a + "attention.key_length", HD);
+    w.kvU32(a + "attention.value_length", HD);
+    w.kvF32(a + "attention.layer_norm_rms_epsilon", 1e-6f);
+    w.kvU32(a + "rope.dimension_count", c.hybrid ? HD / 2 : HD);
+    w.kvF32(a + "rope.freq_base", c.rope_base);
+    if (c.experts) {
+        w.kvU32(a + "expert_count", c.experts);
+        w.kvU32(a + "expert_used_count", c.experts_used);
+        if (c.ff_exp) w.kvU32(a + "expert_feed_forward_length", c.ff_exp);
+        if (c.ff_shexp) w.kvU32(a + "expert_shared_feed_forward_length", c.ff_shexp);
+    }
+    constexpr uint32_t GK = 2, GV = 4, GD = 32, CONV = 4;  // Gated DeltaNet shape
+    if (c.hybrid) {
+        w.kvU32(a + "ssm.conv_kernel", CONV);
+        w.kvU32(a + "ssm.state_size", GD);
+        w.kvU32(a + "ssm.group_count", GK);
+        w.kvU32(a + "ssm.time_step_rank", GV);
+        w.kvU32(a + "ssm.inner_size", GV * GD);
+        w.kvU32(a + "full_attention_interval", 4);
+    }
+    if (c.extra) c.extra(w, a);
+
+    uint64_t seed = 99;
+    for (char ch : c.label) seed = seed * 131 + static_cast<unsigned char>(ch);
+    fixture::Rng rng(seed);
+    auto mat = [&](const std::string& n, std::vector<uint64_t> dims, float scale = 0.12f) {
+        size_t count = 1;
+        for (uint64_t d : dims) count *= static_cast<size_t>(d);
+        const auto v = fixture::randomMatrix(rng, count, scale);
+        // Routers stay F32, as in real files.
+        const uint32_t t = n.find("gate_inp") != std::string::npos ? static_cast<uint32_t>(fixture::GGML_F32) : c.type;
+        if (expand && t != fixture::GGML_F32) {
+            w.tensorF32(n, dims, roundTrip(v, t));
+        } else {
+            w.tensor(n, dims, t, fixture::encodeTensorData(v, t));
+        }
+    };
+    auto vec = [&](const std::string& n, std::vector<uint64_t> dims, float mean, float spread) {
+        size_t count = 1;
+        for (uint64_t d : dims) count *= static_cast<size_t>(d);
+        std::vector<float> v(count);
+        for (auto& x : v) x = mean + spread * (rng.uniform() - 0.5f);
+        w.tensorF32(n, dims, v);
+    };
+
+    mat("token_embd.weight", {E, V}, 0.5f);
+    vec("output_norm.weight", {E}, 1.0f, 0.3f);
+    if (!c.tied) mat("output.weight", {E, V});
+    if (!c.rope_freqs.empty()) w.tensorF32("rope_freqs.weight", {c.rope_freqs.size()}, c.rope_freqs);
+
+    const uint64_t qd = HEADS * HD, kvd = KV_HEADS * HD, fe = c.ff_exp ? c.ff_exp : FF;
+    for (uint32_t l = 0; l < c.layers; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        vec(b + "attn_norm.weight", {E}, 1.0f, 0.3f);
+        vec(b + c.ffn_norm, {E}, 1.0f, 0.3f);
+        if (c.hybrid && (l + 1) % 4 != 0) {
+            const uint64_t ch = 2 * GK * GD + GV * GD;
+            mat(b + "attn_qkv.weight", {E, ch});
+            mat(b + "attn_gate.weight", {E, GV * GD});
+            mat(b + "ssm_ba.weight", {E, 2 * GV}, 0.3f);
+            mat(b + "ssm_out.weight", {GV * GD, E});
+            vec(b + "ssm_conv1d.weight", {CONV, ch}, 0.2f, 1.0f);
+            vec(b + "ssm_a", {GV}, -1.0f, 1.0f);
+            vec(b + "ssm_dt.bias", {GV}, -1.0f, 1.0f);
+            vec(b + "ssm_norm.weight", {GD}, 1.0f, 0.3f);
+        } else {
+            mat(b + "attn_q.weight", {E, c.hybrid ? 2 * qd : qd});
+            mat(b + "attn_k.weight", {E, kvd});
+            mat(b + "attn_v.weight", {E, kvd});
+            mat(b + "attn_output.weight", {qd, E});
+            if (c.qkv_bias) {
+                vec(b + "attn_q.bias", {qd}, 0.0f, 0.1f);
+                vec(b + "attn_k.bias", {kvd}, 0.0f, 0.1f);
+                vec(b + "attn_v.bias", {kvd}, 0.0f, 0.1f);
+            }
+            if (c.qk_norm) {
+                vec(b + "attn_q_norm.weight", {HD}, 1.0f, 0.3f);
+                vec(b + "attn_k_norm.weight", {HD}, 1.0f, 0.3f);
+            }
+        }
+        if (c.post_norms) {
+            vec(b + "post_attention_norm.weight", {E}, 1.0f, 0.3f);
+            vec(b + "post_ffw_norm.weight", {E}, 1.0f, 0.3f);
+        }
+        if (c.experts) {
+            mat(b + "ffn_gate_inp.weight", {E, c.experts}, 0.4f);
+            mat(b + "ffn_gate_exps.weight", {E, fe, c.experts});
+            mat(b + "ffn_up_exps.weight", {E, fe, c.experts});
+            mat(b + "ffn_down_exps.weight", {fe, E, c.experts});
+            if (c.ff_shexp) {
+                mat(b + "ffn_gate_shexp.weight", {E, c.ff_shexp});
+                mat(b + "ffn_up_shexp.weight", {E, c.ff_shexp});
+                mat(b + "ffn_down_shexp.weight", {c.ff_shexp, E});
+                if (c.shexp_gate) mat(b + "ffn_gate_inp_shexp.weight", {E, 1});
+            }
+        } else {
+            mat(b + "ffn_gate.weight", {E, FF});
+            mat(b + "ffn_up.weight", {E, FF});
+            mat(b + "ffn_down.weight", {FF, E});
+        }
+    }
+    return w;
+}
+
+// 40 tokens: longer than the small sliding windows and the batched prefill chunk.
+std::vector<uint32_t> prompt() {
+    std::vector<uint32_t> p{1};
+    for (uint32_t i = 1; i < 40; ++i) p.push_back(259 + (i * 7 + i * i) % 36);
+    return p;
+}
+
+bool reference(const std::string& path, const std::vector<uint32_t>& toks, std::vector<float>& out) {
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    ggml_backend_dev_t none[] = {nullptr};
+    mp.devices = none;
+    llama_model* m = llama_model_load_from_file(path.c_str(), mp);
+    if (!m) return false;
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = CTX;
+    cp.n_batch = CTX;
+    cp.n_threads = cp.n_threads_batch = 1;
+    llama_context* ctx = llama_init_from_model(m, cp);
+    bool ok = false;
+    if (ctx) {
+        std::vector<llama_token> t(toks.begin(), toks.end());
+        if (llama_decode(ctx, llama_batch_get_one(t.data(), static_cast<int32_t>(t.size()))) == 0) {
+            const float* l = llama_get_logits_ith(ctx, -1);
+            if (l) out.assign(l, l + llama_vocab_n_tokens(llama_model_get_vocab(m)));
+            ok = l != nullptr;
+        }
+        llama_free(ctx);
+    }
+    llama_model_free(m);
+    return ok;
+}
+
+bool hydroxlLogits(const std::string& path, const std::vector<uint32_t>& toks, uint32_t chunk, std::vector<float>& out) {
+    HydroXLModel m;
+    if (!m.load(path)) {
+        std::cerr << "  load failed: " << m.lastError() << "\n";
+        return false;
+    }
+    const auto& hp = m.hparams();
+    HydroXLKVCache kv;
+    if (!kv.allocate(hp.kvLayers(), hp.n_kv_heads, CTX, hp.n_head_dim)) return false;
+    HydroXLForwardPass fp;
+    fp.attach(&m, &kv);
+    const uint32_t n = static_cast<uint32_t>(toks.size());
+    for (uint32_t p = 0; p < n; p += chunk) {
+        const uint32_t cnt = std::min(chunk, n - p);
+        const bool last = p + cnt == n;
+        const bool ok = chunk == 1 ? fp.forward(toks[p], p, out, last)
+                                   : fp.forwardBatch(toks.data() + p, cnt, p, out, last);
+        if (!ok) {
+            std::cerr << "  forward failed: " << fp.lastError() << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+
+double maxDiff(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size() || a.empty()) return 1e9;
+    double d = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i])) return 1e9;
+        d = std::max(d, std::fabs(static_cast<double>(a[i]) - b[i]));
+    }
+    return d;
+}
+
+double spread(const std::vector<float>& v) {
+    const auto mm = std::minmax_element(v.begin(), v.end());
+    return static_cast<double>(*mm.second) - *mm.first;
+}
+
+size_t argmax(const std::vector<float>& v) {
+    return static_cast<size_t>(std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+std::vector<Case> cases() {
+    std::vector<Case> all;
+    auto add = [&](Case c) { all.push_back(std::move(c)); };
+    Case c;
+
+    c = {}; c.label = "llama"; c.arch = "llama"; add(c);
+    c = {}; c.label = "llama_rope_freqs"; c.arch = "llama"; c.rope_base = 500000.0f;
+    c.rope_freqs = {1, 1, 1.5f, 3, 6, 8, 8, 8}; add(c);
+    c = {}; c.label = "llama_linear_rope"; c.arch = "llama";
+    c.extra = [](fixture::GgufWriter& w, const std::string& a) {
+        w.kvStr(a + "rope.scaling.type", "linear"); w.kvF32(a + "rope.scaling.factor", 4.0f); };
+    add(c);
+    c = {}; c.label = "mixtral"; c.arch = "llama"; c.experts = 4; c.experts_used = 2; add(c);
+    c = {}; c.label = "internlm2"; c.arch = "internlm2"; add(c);
+    c = {}; c.label = "xverse"; c.arch = "xverse"; add(c);
+    c = {}; c.label = "ernie4_5"; c.arch = "ernie4_5"; c.tied = true; add(c);
+    c = {}; c.label = "seed_oss"; c.arch = "seed_oss"; c.qkv_bias = true;
+    c.ffn_norm = "post_attention_norm.weight"; add(c);
+    c = {}; c.label = "smollm3"; c.arch = "smollm3"; c.layers = 5; add(c);
+
+    auto granite = [](fixture::GgufWriter& w, const std::string& a) {
+        w.kvF32(a + "embedding_scale", 3.0f); w.kvF32(a + "residual_scale", 0.6f);
+        w.kvF32(a + "logit_scale", 2.0f); w.kvF32(a + "attention.scale", 0.15f); };
+    c = {}; c.label = "granite"; c.arch = "granite"; c.extra = granite; add(c);
+    c = {}; c.label = "granitemoe"; c.arch = "granitemoe"; c.experts = 4; c.experts_used = 2; c.extra = granite; add(c);
+    c.label = "granitemoe_shared"; c.ff_shexp = 64; add(c);
+
+    c = {}; c.label = "gemma2_window"; c.arch = "gemma2"; c.layers = 3; c.post_norms = c.tied = true;
+    c.extra = [](fixture::GgufWriter& w, const std::string& a) {
+        w.kvU32(a + "attention.sliding_window", 8);
+        w.kvF32(a + "attn_logit_softcapping", 50.0f); w.kvF32(a + "final_logit_softcapping", 30.0f); };
+    add(c);
+    c = {}; c.label = "gemma3_window"; c.arch = "gemma3"; c.layers = 7; c.post_norms = c.tied = c.qk_norm = true;
+    c.rope_base = 1000000.0f;
+    c.extra = [](fixture::GgufWriter& w, const std::string& a) {
+        w.kvU32(a + "attention.sliding_window", 8);
+        w.kvStr(a + "rope.scaling.type", "linear"); w.kvF32(a + "rope.scaling.factor", 8.0f); };
+    add(c);
+
+    c = {}; c.label = "qwen2moe"; c.arch = "qwen2moe"; c.qkv_bias = true; c.experts = 6; c.experts_used = 2;
+    c.ff_exp = 32; c.ff_shexp = 64; c.shexp_gate = true; add(c);
+    c = {}; c.label = "qwen3next"; c.arch = "qwen3next"; c.layers = 8; c.hybrid = c.qk_norm = true;
+    c.experts = 6; c.experts_used = 3; c.ff_exp = 32; c.ff_shexp = 64; c.shexp_gate = true;
+    c.ffn_norm = "post_attention_norm.weight"; add(c);
+
+    // The same graphs through the quantized memory-mapped path.
+    for (const char* base : {"internlm2", "xverse", "ernie4_5", "seed_oss", "smollm3", "granite", "granitemoe_shared",
+                             "gemma3_window", "qwen2moe", "qwen3next", "mixtral"}) {
+        for (size_t i = 0, n = all.size(); i < n; ++i) {
+            if (all[i].label != base) continue;
+            Case q = all[i];
+            q.label = std::string(base) + "_f16";
+            q.type = fixture::GGML_F16;
+            add(q);
+            q.label = std::string(base) + "_q4_0";
+            q.type = fixture::GGML_Q4_0;
+            add(q);
+            q.label = std::string(base) + "_q8_0";
+            q.type = fixture::GGML_Q8_0;
+            add(q);
+        }
+    }
+    return all;
+}
+
+void testParity() {
+    const auto toks = prompt();
+    std::set<std::string> covered;
+    for (const auto& c : cases()) {
+        const std::string path = "test_arch_parity_" + c.label + ".gguf";
+        AGR_CHECK(build(c).write(path));
+        std::vector<float> ref, step, batch;
+        // The reference gets the same weights as F32, so it computes the unrounded answer. (Given
+        // non-F32 weights llama.cpp rounds activations to F16 or 8 bits.)
+        const std::string ref_path = c.type == fixture::GGML_F32 ? path : "test_arch_parity_expanded.gguf";
+        if (ref_path != path) AGR_CHECK(build(c, /*expand=*/true).write(ref_path));
+        const bool ok = reference(ref_path, toks, ref) && hydroxlLogits(path, toks, 1, step) &&
+                        hydroxlLogits(path, toks, 32, batch);
+        AGR_CHECK(ok);
+        if (ok) {
+            const double ds = maxDiff(step, ref) / spread(ref), db = maxDiff(batch, ref) / spread(ref);
+            std::cout << "  [" << c.label << "] relative max diff: step=" << ds << " batch=" << db
+                      << " (logit range " << spread(ref) << ")\n";
+            // llama.cpp keeps its KV cache in F16; that rounding is the remaining difference.
+            double tol = 1e-3;
+            if (c.type == fixture::GGML_Q8_0 || c.type == fixture::GGML_Q4_0) {
+                // HydroXL's Q8_0/Q4_0 kernels round activations to 8 bits, as llama.cpp's do. Allow an
+                // error of the same size as llama.cpp's own on this very model.
+                std::vector<float> rounded;
+                AGR_CHECK(reference(path, toks, rounded));
+                tol = std::max(tol, 3.0 * maxDiff(rounded, ref) / spread(ref));
+            } else {
+                AGR_CHECK(argmax(step) == argmax(ref) && argmax(batch) == argmax(ref));
+            }
+            AGR_CHECK(ds < tol);
+            AGR_CHECK(db < tol);
+            covered.insert(c.arch);
+        }
+        const auto rep = compat::validateModelFile(path);
+        if (!rep.usableBy("hydroxl_cpu")) std::cerr << rep.toText();
+        AGR_CHECK(rep.usableBy("hydroxl_cpu"));
+        std::remove(path.c_str());
+        std::remove(ref_path.c_str());
+    }
+    // No architecture may be declared executable without a parity case here or in the older suites.
+    const std::set<std::string> elsewhere = {"mistral", "qwen2", "phi3", "gemma", "qwen3", "qwen3moe"};
+    for (const auto& d : ArchRegistry::instance().executable()) {
+        AGR_CHECK(covered.count(d.name) || elsewhere.count(d.name));
+    }
+}
+
+Case findCase(const std::string& label) {
+    for (const auto& c : cases()) if (c.label == label) return c;
+    return {};
+}
+
+void testSplitFiles() {
+    const auto toks = prompt();
+    const Case c = findCase("qwen3next");
+    const std::string whole = "test_arch_parity_whole.gguf";
+    build(c).write(whole);
+    const auto parts = build(c).writeSplit("test_arch_parity_split", 3);
+    std::vector<float> a, b, ref;
+    AGR_CHECK(hydroxlLogits(whole, toks, 32, a));
+    AGR_CHECK(hydroxlLogits(parts[0], toks, 32, b));
+    AGR_CHECK(a == b);
+    AGR_CHECK(hydroxlLogits(parts[2], toks, 32, b) && a == b);  // any shard may be named
+    AGR_CHECK(reference(parts[0], toks, ref) && maxDiff(b, ref) / spread(ref) < 1e-3);
+    AGR_CHECK(compat::validateModelFile(parts[0]).usableBy("hydroxl_cpu"));
+
+    // Swapped shard: contents disagree with the file name.
+    std::rename(parts[1].c_str(), "test_arch_parity_tmp.gguf");
+    std::rename(parts[2].c_str(), parts[1].c_str());
+    std::rename("test_arch_parity_tmp.gguf", parts[2].c_str());
+    auto rep = compat::validateModelFile(parts[0]);
+    AGR_CHECK(!rep.usableBy("hydroxl_cpu") && rep.firstError("file") && rep.firstError("file")->code == "GGUF_SHARD_MISMATCH");
+    // Missing shard.
+    std::remove(parts[1].c_str());
+    rep = compat::validateModelFile(parts[0]);
+    AGR_CHECK(!rep.usableBy("hydroxl_cpu") && rep.firstError("file") && rep.firstError("file")->code == "GGUF_SHARD_MISSING");
+    HydroXLModel m;
+    AGR_CHECK(!m.load(parts[0]) && !m.isLoaded());
+    for (const auto& p : parts) std::remove(p.c_str());
+    std::remove(whole.c_str());
+}
+
+void expectRefused(const Case& c, const std::string& code, const std::function<void(fixture::GgufWriter&)>& tweak) {
+    const std::string path = "test_arch_parity_bad.gguf";
+    auto w = build(c);
+    tweak(w);
+    w.write(path);
+    const auto rep = compat::validateModelFile(path);
+    const auto* e = rep.firstError("hydroxl");
+    AGR_CHECK(!rep.usableBy("hydroxl_cpu") && e && e->code == code && !e->remediation.empty());
+    if (!e || e->code != code) std::cerr << "  expected " << code << ", got " << (e ? e->code : "no error") << "\n";
+    HydroXLModel m;
+    AGR_CHECK(!m.load(path) && !m.isLoaded() && !m.lastError().empty());
+    std::remove(path.c_str());
+}
+
+void testRefusals() {
+    const Case c = findCase("llama");
+    expectRefused(c, "ROPE_SCALING_UNSUPPORTED", [](fixture::GgufWriter& w) {
+        w.kvStr("llama.rope.scaling.type", "yarn"); w.kvF32("llama.rope.scaling.factor", 4.0f); });
+    expectRefused(c, "ROPE_SCALING_UNSUPPORTED", [](fixture::GgufWriter& w) {
+        w.tensorF32("rope_factors_long.weight", {8}, std::vector<float>(8, 1.0f)); });
+    expectRefused(c, "TENSOR_UNHANDLED", [](fixture::GgufWriter& w) {
+        w.tensorF32("blk.1.ffn_down.bias", {E}, std::vector<float>(E, 0.5f)); });
+    Case no_experts = findCase("qwen2moe");
+    no_experts.experts = 0;
+    expectRefused(no_experts, "HPARAM_INVALID", [](fixture::GgufWriter&) {});
+    Case known = c;
+    known.arch = "mamba2";  // in the catalog, but never executable
+    expectRefused(known, "ARCH_UNSUPPORTED", [](fixture::GgufWriter&) {});
+    AGR_CHECK(ArchRegistry::instance().recognized("mamba2") && !ArchRegistry::instance().find("mamba2"));
+    AGR_CHECK(!ArchRegistry::instance().find("phi2"));
+}
+
+orchestration::InferenceRequest request(std::vector<int> ids, int n) {
+    orchestration::InferenceRequest r;
+    r.prompt_token_ids = std::move(ids);
+    r.max_new_tokens = n;
+    r.temperature = 0.0f;
+    return r;
+}
+
+void testRecurrentState() {
+    const std::string path = "test_arch_parity_state.gguf";
+    build(findCase("qwen3next")).write(path);
+    {
+        HydroXLModel m;
+        AGR_CHECK(m.load(path));
+        const auto& hp = m.hparams();
+        HydroXLKVCache kv;
+        AGR_CHECK(kv.allocate(hp.kvLayers(), hp.n_kv_heads, CTX, hp.n_head_dim));
+        HydroXLForwardPass fp;
+        fp.attach(&m, &kv);
+        std::vector<float> first, again, l;
+        AGR_CHECK(fp.forward(5, 0, first) && fp.forward(6, 1, l));
+        AGR_CHECK(!fp.forward(6, 1, l));  // a rewind must fail, not reuse advanced state
+        AGR_CHECK(fp.forward(5, 0, again) && first == again);  // position 0 starts clean
+    }
+    // KV prefix reuse gives the same tokens as a cold start, whether or not the prefix extends.
+    std::string err;
+    orchestration::HydroXLCpuEngineAdapter warm;
+    AGR_CHECK(warm.initialize(path, err));
+    auto turn = [&](std::vector<int> ids) {
+        auto r = request(ids, 6);
+        r.reuse_kv_prefix = true;
+        const auto w = warm.run(r);
+        orchestration::HydroXLCpuEngineAdapter cold;
+        AGR_CHECK(cold.initialize(path, err));
+        const auto c = cold.run(request(ids, 6));
+        AGR_CHECK(w.success && c.success && w.output_token_ids == c.output_token_ids);
+        ids.insert(ids.end(), w.output_token_ids.begin(), w.output_token_ids.end());
+        return ids;
+    };
+    auto ids = turn({1, 260, 261, 262, 263});
+    ids.push_back(264);
+    turn(ids);                       // extends
+    turn({1, 260, 261, 270, 271});   // diverges: must restart
+    std::remove(path.c_str());
+}
+
+void testMetal() {
+    size_t ran = 0;
+    for (const auto& c : cases()) {
+        const std::string path = "test_arch_parity_metal.gguf";
+        build(c).write(path);
+        const bool usable = compat::validateModelFile(path).usableBy("hydroxl_metal");
+        orchestration::HydroXLMetalEngineAdapter mtl;
+        std::string err;
+        const bool up = mtl.initialize(path, err);
+        if (!up && err.find("Metal") != std::string::npos && err.find("cannot run") == std::string::npos) {
+            std::cout << "  no usable Metal device: " << err << "\n";
+            std::remove(path.c_str());
+            return;
+        }
+        // Preflight and the adapter must agree on what the Metal graph can run.
+        AGR_CHECK(up == usable);
+        if (up != usable) std::cerr << "  [" << c.label << "] usable=" << usable << " init=" << up << " " << err << "\n";
+        if (up) {
+            orchestration::HydroXLCpuEngineAdapter cpu;
+            AGR_CHECK(cpu.initialize(path, err));
+            std::vector<int> ids;
+            for (uint32_t t : prompt()) ids.push_back(static_cast<int>(t));
+            const auto a = mtl.run(request(ids, 12)), b = cpu.run(request(ids, 12));
+            const bool same = a.success && b.success && a.output_token_ids == b.output_token_ids;
+            std::cout << "  [metal " << c.label << "] " << (same ? "matches CPU" : "DIFFERS from CPU: " + a.error) << "\n";
+            AGR_CHECK(same);
+            ++ran;
+        }
+        std::remove(path.c_str());
+    }
+    std::cout << "  " << ran << " fixtures ran on Metal\n";
+}
+
+/// Manual check on a real model: test_arch_parity <model.gguf>. Teacher-forces a short text and
+/// compares every position's logits. Weights stay file-backed in both engines, so a model larger
+/// than RAM runs slowly instead of swapping.
+int compareRealModel(const std::string& path) {
+    const std::string text = "Write a Python function that returns the n-th Fibonacci number.\n\n"
+                             "def fibonacci(n):\n    if n < 2:\n        return n\n    return";
+    std::vector<llama_token> toks(256);
+    std::vector<std::vector<float>> ref;
+    {
+        llama_model_params mp = llama_model_default_params();
+        mp.n_gpu_layers = 0;
+        mp.use_extra_bufts = false;  // no repacked copy of the weights
+        ggml_backend_dev_t none[] = {nullptr};
+        mp.devices = none;
+        llama_model* m = llama_model_load_from_file(path.c_str(), mp);
+        if (!m) return 1;
+        const llama_vocab* v = llama_model_get_vocab(m);
+        const int n = llama_tokenize(v, text.c_str(), static_cast<int32_t>(text.size()), toks.data(), 256, true, false);
+        if (n <= 0) return 1;
+        toks.resize(static_cast<size_t>(n));
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 512;
+        llama_context* ctx = llama_init_from_model(m, cp);
+        if (!ctx) return 1;
+        for (llama_token t : toks) {
+            if (llama_decode(ctx, llama_batch_get_one(&t, 1)) != 0) return 1;
+            const float* l = llama_get_logits_ith(ctx, -1);
+            ref.emplace_back(l, l + llama_vocab_n_tokens(v));
+        }
+        llama_free(ctx);
+        llama_model_free(m);
+    }
+    std::cout << "llama.cpp done: " << toks.size() << " tokens" << std::endl;
+
+    HydroXLModel m;
+    if (!m.load(path)) { std::cerr << m.lastError() << "\n"; return 1; }
+    const auto& hp = m.hparams();
+    HydroXLKVCache kv;
+    if (!kv.allocate(hp.kvLayers(), hp.n_kv_heads, 512, hp.n_head_dim)) return 1;
+    HydroXLForwardPass fp;
+    fp.attach(&m, &kv);
+    size_t agree = 0;
+    double worst = 1.0;
+    std::vector<float> l;
+    for (size_t i = 0; i < toks.size(); ++i) {
+        if (!fp.forward(static_cast<uint32_t>(toks[i]), static_cast<uint32_t>(i), l)) { std::cerr << fp.lastError() << "\n"; return 1; }
+        double dot = 0, a = 0, b = 0;
+        for (size_t j = 0; j < l.size(); ++j) { dot += double(l[j]) * ref[i][j]; a += double(l[j]) * l[j]; b += double(ref[i][j]) * ref[i][j]; }
+        const double cos = dot / std::sqrt(a * b);
+        worst = std::min(worst, cos);
+        const bool same = argmax(l) == argmax(ref[i]);
+        agree += same;
+        std::cout << "  pos " << i << " cosine=" << cos << " top1 " << argmax(l) << (same ? " ==" : " != ") << (same ? "" : std::to_string(argmax(ref[i]))) << std::endl;
+    }
+    std::cout << "top-1 agreement " << agree << "/" << toks.size() << ", worst cosine " << worst << "\n";
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    llama_backend_init();
+    if (argc > 1) return compareRealModel(argv[1]);
+    llama_log_set([](ggml_log_level lvl, const char* t, void*) { if (lvl >= GGML_LOG_LEVEL_ERROR) std::fputs(t, stderr); }, nullptr);
+    std::cout << "=== Architecture parity against llama.cpp ===\n";
+    testParity();
+    std::cout << "=== Split GGUF ===\n";
+    testSplitFiles();
+    std::cout << "=== Refusals ===\n";
+    testRefusals();
+    std::cout << "=== Recurrent state ===\n";
+    testRecurrentState();
+    std::cout << "=== Metal vs CPU ===\n";
+    testMetal();
+    llama_backend_free();
+    AGR_TEST_MAIN_END()
+}

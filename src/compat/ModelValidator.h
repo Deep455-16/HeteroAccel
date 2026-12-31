@@ -66,6 +66,8 @@ struct ValidationReport {
     std::vector<Issue> issues;
     std::vector<EngineVerdict> engines;
     uint64_t estimated_hydroxl_bytes = 0;
+    /// MoE only: bytes that must stay resident when expert weights are paged (0 = not applicable).
+    uint64_t estimated_hydroxl_min_bytes = 0;
     uint64_t estimated_llamacpp_bytes = 0;
 
     bool hasErrors() const;

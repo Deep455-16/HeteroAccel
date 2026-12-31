@@ -3,6 +3,7 @@
 
 #include "orchestration/HydroXLEngineAdapter.h"
 #include "compat/ModelValidator.h"
+#include "hydroxl/ArchRegistry.h"
 #include "generation/GenerationBudget.h"
 #include "hardware/CPUDetector.h"
 #include "hardware/MemoryTelemetry.h"
@@ -176,7 +177,7 @@ bool HydroXLCpuEngineAdapter::initialize(const std::string& model_path, std::str
                            : std::min(hp.n_ctx_max, 2048u);
     if (max_seq == 0) max_seq = 512;
 
-    if (!kv_cache_->allocate(hp.n_layers, hp.n_kv_heads, max_seq, hp.n_head_dim)) {
+    if (!kv_cache_->allocate(hp.kvLayers(), hp.n_kv_heads, max_seq, hp.n_head_dim)) {
         error = "Failed to allocate KV cache";
         return false;
     }
@@ -248,6 +249,11 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
                kv_prefix_tokens_[cpu_prefix_common] == prompt_tokens[cpu_prefix_common]) {
             ++cpu_prefix_common;
         }
+    }
+    // Recurrent state cannot be rewound: only a pure extension of what was fed is reusable.
+    if (model_->hparams().hasRecurrentState() &&
+        (cpu_prefix_common != kv_prefix_tokens_.size() || !forward_pass_->canResumeAt(static_cast<uint32_t>(cpu_prefix_common)))) {
+        cpu_prefix_common = 0;
     }
     if (cpu_prefix_common > 0) {
         kv_cache_->truncate(static_cast<uint32_t>(cpu_prefix_common));
@@ -547,6 +553,17 @@ bool HydroXLVulkanEngineAdapter::initialize(const std::string& model_path, std::
     const auto& hp = model_->hparams();
     uint32_t max_seq = std::min(hp.n_ctx_max, 2048u);
     if (max_seq == 0) max_seq = 512;
+
+    if (const std::string gap = hydroxl::gpuGraphGap(hp, true, max_seq); !gap.empty() || model_->shardCount() > 1) {
+        error = "hydroxl_vulkan cannot run '" + hp.arch_name + "': " +
+                (gap.empty() ? std::string("split GGUF files") : gap) +
+                " not implemented on this backend. Use hydroxl_cpu or a llama.cpp backend.";
+        model_.reset();
+        tokenizer_.reset();
+        vk_ops_.shutdown();
+        is_ready_ = false;
+        return false;
+    }
 
     if (!kv_cache_->allocate(hp.n_layers, hp.n_kv_heads, max_seq, hp.n_head_dim)) {
         error = "Failed to allocate KV cache";
@@ -1771,6 +1788,17 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
                            ? std::min(hp.n_ctx_max, static_cast<uint32_t>(n_ctx_))
                            : std::min(hp.n_ctx_max, 2048u);
     if (max_seq == 0) max_seq = 512;
+
+    if (const std::string gap = hydroxl::gpuGraphGap(hp, false, max_seq); !gap.empty() || model_->shardCount() > 1) {
+        error = "hydroxl_metal cannot run '" + hp.arch_name + "': " +
+                (gap.empty() ? std::string("split GGUF files") : gap) +
+                " not implemented on this backend. Use hydroxl_cpu or a llama.cpp backend.";
+        model_.reset();
+        tokenizer_.reset();
+        metal_ops_.shutdown();
+        is_ready_ = false;
+        return false;
+    }
 
     if (model_->isQuantizedMmap()) {
         const uint32_t hd = (hp.n_head_dim > 0) ? hp.n_head_dim : (hp.n_embd / std::max(1u, hp.n_heads));

@@ -47,6 +47,7 @@ struct QuantTensorView {
     uint64_t       slice_bytes = 0;   ///< Bytes per 2D matrix slice (rows * row_bytes)
     uint32_t       rows        = 0;   ///< dim[1] (output rows per slice)
     uint32_t       cols        = 0;   ///< dim[0] (inner reduction dim)
+    uint32_t       shard       = 0;   ///< Split-GGUF file that file_offset refers to
     uint32_t       n_slices    = 1;   ///< 1 for 2D weights, n_experts for 3D *_exps weights
     GGMLType       type        = GGMLType::UNKNOWN;
 
@@ -110,6 +111,19 @@ struct Qwen2LayerWeights {
     // MoE router weight [n_experts, n_embd] (always F32 — tiny ~1 MB/layer)
     std::vector<float> ffn_gate_inp;
 
+    // Shared expert (F32 copies only in small-model mode)
+    std::vector<float> shexp_gate, shexp_up; ///< [n_ff_shexp, n_embd]
+    std::vector<float> shexp_down;           ///< [n_embd, n_ff_shexp]
+    std::vector<float> shexp_gate_inp;       ///< [n_embd] sigmoid gate, optional
+    QuantTensorView shexp_gate_view, shexp_up_view, shexp_down_view;
+
+    // Gated DeltaNet layer (qwen3next recurrent layers; attn_* stay empty)
+    std::vector<float> gdn_qkv, gdn_gate, gdn_ba, gdn_out;
+    QuantTensorView gdn_qkv_view, gdn_gate_view, gdn_ba_view, gdn_out_view;
+    std::vector<float> gdn_conv;  ///< [channels, conv width]
+    std::vector<float> gdn_a, gdn_dt; ///< [v_heads] decay rate (negative) and bias
+    std::vector<float> gdn_norm;  ///< [head_dim]
+
     // Zero-copy quantized mmap views (populated whenever file is memory-mapped)
     QuantTensorView attn_q_view;
     QuantTensorView attn_k_view;
@@ -122,9 +136,13 @@ struct Qwen2LayerWeights {
     QuantTensorView ffn_up_exps_view;   ///< [n_embd, n_ff_exp, n_experts]
     QuantTensorView ffn_down_exps_view; ///< [n_ff_exp, n_embd, n_experts]
 
-    bool isComplete(bool is_moe = false) const {
+    bool isComplete(bool is_moe = false, bool recurrent = false) const {
         const bool norms_ok = !attn_norm.empty() && !ffn_norm.empty();
-        const bool attn_ok  = (!attn_q.empty() || attn_q_view.isValid()) &&
+        const bool attn_ok  = recurrent
+                            ? (gdn_qkv_view.isValid() && gdn_gate_view.isValid() && gdn_ba_view.isValid() &&
+                               gdn_out_view.isValid() && !gdn_conv.empty() && !gdn_a.empty() &&
+                               !gdn_dt.empty() && !gdn_norm.empty())
+                            : (!attn_q.empty() || attn_q_view.isValid()) &&
                               (!attn_k.empty() || attn_k_view.isValid()) &&
                               (!attn_v.empty() || attn_v_view.isValid()) &&
                               (!attn_out.empty() || attn_out_view.isValid());
@@ -177,8 +195,10 @@ public:
     bool embedToken(uint32_t token_id, float* out_embd) const noexcept;
 
     /// Mapped file base pointer and size (for zero-copy Metal buffer wrapping).
+    /// Covers the first shard only; callers must check shardCount() == 1.
     const uint8_t* mappedData() const noexcept;
     size_t         mappedSize() const noexcept;
+    uint32_t       shardCount() const noexcept { return static_cast<uint32_t>(mmaps_.size()); }
     void           adviseResidency(bool full_prefetch) const noexcept;
 
     const std::string& path()      const { return path_; }
@@ -198,6 +218,7 @@ public:
 
 private:
     bool loadHParams(GGUFLoader& gguf);
+    bool loadGatedDeltaLayer(GGUFLoader& gguf, const std::string& prefix, Qwen2LayerWeights& w);
     bool loadTensor(GGUFLoader& gguf, const std::string& name,
                     uint64_t expected_elems, std::vector<float>& out);
     bool mapQuantView(GGUFLoader& gguf, const std::string& name,
@@ -208,7 +229,7 @@ private:
     bool loaded_ = false;
     bool quantized_mmap_ = false;
     bool lm_head_tied_ = false;
-    std::shared_ptr<MmapRegion> mmap_;
+    std::vector<std::shared_ptr<MmapRegion>> mmaps_;  ///< one per GGUF shard
     std::vector<uint8_t> raw_buf_;
 
     Qwen2HParams hparams_;

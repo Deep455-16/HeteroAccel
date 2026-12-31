@@ -1,0 +1,3669 @@
+{
+ "fetched": "2026-12-31",
+ "gguf": {
+  "acemusic-decoder": {
+   "downloads": 50286,
+   "max_params": 181083522,
+   "models": 1,
+   "tasks": [
+    "text-to-audio"
+   ]
+  },
+  "acestep-lm": {
+   "downloads": 1091447,
+   "max_params": 662884352,
+   "models": 1,
+   "tasks": []
+  },
+  "aion": {
+   "downloads": 104504,
+   "max_params": 2288831488,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "apertus": {
+   "downloads": 105658,
+   "max_params": 70599864384,
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "asr": {
+   "downloads": 1082790,
+   "max_params": 1072885841,
+   "models": 4,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "audiocpp": {
+   "downloads": 18989511,
+   "max_params": 3630684224,
+   "models": 18,
+   "tasks": [
+    "audio-to-audio",
+    "feature-extraction",
+    "image-to-video",
+    "text-to-audio",
+    "text-to-speech",
+    "voice-activity-detection"
+   ]
+  },
+  "bailingmoe2": {
+   "downloads": 87031,
+   "max_params": 999705328640,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "bailingmoe3": {
+   "downloads": 2993641,
+   "max_params": 572120680768,
+   "models": 39,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "bert": {
+   "downloads": 5774370,
+   "max_params": 567753729,
+   "models": 14,
+   "tasks": [
+    "feature-extraction",
+    "sentence-similarity",
+    "text-classification",
+    "text-generation"
+   ]
+  },
+  "bienenelfe1": {
+   "downloads": 24404,
+   "max_params": 11924513024,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "birefnet-swinl": {
+   "downloads": 378226,
+   "max_params": 220674162,
+   "models": 1,
+   "tasks": [
+    "image-to-3d"
+   ]
+  },
+  "bitnet-b1.58": {
+   "downloads": 19543,
+   "max_params": 2412820480,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "breeze-tts-2": {
+   "downloads": 257842,
+   "max_params": 3011962721,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "bs_roformer": {
+   "downloads": 43550,
+   "max_params": 51053325,
+   "models": 1,
+   "tasks": [
+    "audio-to-audio"
+   ]
+  },
+  "canary": {
+   "downloads": 475335,
+   "max_params": 980046848,
+   "models": 2,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "canary_qwen": {
+   "downloads": 95856,
+   "max_params": 2533757456,
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "chibi-tts": {
+   "downloads": 52096,
+   "max_params": 4533067,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "chibi-yomi": {
+   "downloads": 90549,
+   "max_params": 10276003,
+   "models": 1,
+   "tasks": [
+    "token-classification"
+   ]
+  },
+  "clef": {
+   "downloads": 276109,
+   "max_params": 27024054788,
+   "models": 6,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "clef2": {
+   "downloads": 91266,
+   "max_params": 55627241604,
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "clip": {
+   "downloads": 12419665,
+   "max_params": 1669618688,
+   "models": 37,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "cohere-transcribe-v2": {
+   "downloads": 65267,
+   "max_params": 2147302279,
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "cohere2moe": {
+   "downloads": 259216,
+   "max_params": 218254938112,
+   "models": 4,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "cohere_asr": {
+   "downloads": 395821,
+   "max_params": 2049026832,
+   "models": 2,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "cohere_v2": {
+   "downloads": 5532250,
+   "max_params": 2147302279,
+   "models": 2,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "command-r": {
+   "downloads": 97376,
+   "max_params": 32296476672,
+   "models": 1,
+   "tasks": []
+  },
+  "controlvector": {
+   "downloads": 3183430,
+   "max_params": 339456,
+   "models": 16,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "cosmos": {
+   "downloads": 283670,
+   "max_params": 2091068928,
+   "models": 2,
+   "tasks": [
+    "text-to-image"
+   ]
+  },
+  "cosyvoice3-2512": {
+   "downloads": 46107,
+   "max_params": 859171197,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "dac": {
+   "downloads": 104335,
+   "max_params": 63540929,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "deberta": {
+   "downloads": 236105,
+   "max_params": 183763200,
+   "models": 1,
+   "tasks": []
+  },
+  "deepseek2": {
+   "downloads": 2994727,
+   "max_params": 1026408232448,
+   "models": 37,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "deepseek2-ocr": {
+   "downloads": 206882,
+   "max_params": 2934734080,
+   "models": 5,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "deepseek4": {
+   "downloads": 4659098,
+   "max_params": 1572999528803,
+   "models": 30,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "deepseek4-vision": {
+   "downloads": 987894,
+   "max_params": 485268480,
+   "models": 1,
+   "tasks": []
+  },
+  "deepseek41": {
+   "downloads": 17504713,
+   "max_params": 877023169920,
+   "models": 94,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "dflash": {
+   "downloads": 16455211,
+   "max_params": 14225362923,
+   "models": 57,
+   "tasks": [
+    "automatic-speech-recognition",
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "dflash2": {
+   "downloads": 110623,
+   "max_params": 395158784,
+   "models": 3,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "dia": {
+   "downloads": 44739,
+   "max_params": 1665408353,
+   "models": 1,
+   "tasks": []
+  },
+  "diffusion-gemma": {
+   "downloads": 23284,
+   "max_params": 25250987068,
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "dinov3-vitl16": {
+   "downloads": 259341,
+   "max_params": 303079424,
+   "models": 2,
+   "tasks": [
+    "image-to-3d"
+   ]
+  },
+  "dory": {
+   "downloads": 17938,
+   "max_params": 3975229440,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "dory2": {
+   "downloads": 623130,
+   "max_params": 4116202816,
+   "models": 8,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "dots1": {
+   "downloads": 208853,
+   "max_params": 142774381696,
+   "models": 5,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "dots3note": {
+   "downloads": 38982,
+   "max_params": 280685923264,
+   "models": 1,
+   "tasks": [
+    "any-to-any"
+   ]
+  },
+  "drama3": {
+   "downloads": 149358,
+   "max_params": 35774376977,
+   "models": 2,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "ecapa_tdnn": {
+   "downloads": 107427,
+   "max_params": 21244679,
+   "models": 1,
+   "tasks": [
+    "audio-classification"
+   ]
+  },
+  "echo_tts": {
+   "downloads": 65273,
+   "max_params": 2772309825,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "ergo": {
+   "downloads": 1644917,
+   "max_params": 1106268159744,
+   "models": 11,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "ernie4_5": {
+   "downloads": 56354,
+   "max_params": 360748032,
+   "models": 1,
+   "tasks": []
+  },
+  "ernie4_5-moe": {
+   "downloads": 155963,
+   "max_params": 299484163264,
+   "models": 4,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "ernie55_vq": {
+   "downloads": 20103,
+   "max_params": 8185980767,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "ernie5_5": {
+   "downloads": 116440,
+   "max_params": 279591615959,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "exaone4": {
+   "downloads": 60790,
+   "max_params": 33063614784,
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "fish-speech": {
+   "downloads": 108758,
+   "max_params": 4953250801,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "flint": {
+   "downloads": 1077826,
+   "max_params": 39785323896,
+   "models": 11,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "flux": {
+   "downloads": 5326063,
+   "max_params": 32223281152,
+   "models": 23,
+   "tasks": [
+    "image-to-3d",
+    "image-to-image",
+    "text-to-image"
+   ]
+  },
+  "funasr_nano": {
+   "downloads": 187907,
+   "max_params": 829791840,
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "gemma": {
+   "downloads": 36736,
+   "max_params": 2506434560,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "gemma-embedding": {
+   "downloads": 438924,
+   "max_params": 307581696,
+   "models": 2,
+   "tasks": [
+    "feature-extraction"
+   ]
+  },
+  "gemma-embedding2": {
+   "downloads": 208126,
+   "max_params": 271002648,
+   "models": 2,
+   "tasks": [
+    "feature-extraction"
+   ]
+  },
+  "gemma2": {
+   "downloads": 637795,
+   "max_params": 27227128320,
+   "models": 12,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "gemma3": {
+   "downloads": 5328895,
+   "max_params": 39808862976,
+   "models": 62,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "gemma3n": {
+   "downloads": 222442,
+   "max_params": 6866172400,
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "gemma4": {
+   "downloads": 136386219,
+   "max_params": 32106631740,
+   "models": 248,
+   "tasks": [
+    "any-to-any",
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "gemma4-assistant": {
+   "downloads": 38107,
+   "max_params": 422857220,
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "gigaam": {
+   "downloads": 234612,
+   "max_params": 239090433,
+   "models": 3,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "gigachat35": {
+   "downloads": 23370,
+   "max_params": 433747019520,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "gigachat4": {
+   "downloads": 227001,
+   "max_params": 38257903040,
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "glimmer-loop": {
+   "downloads": 27413,
+   "max_params": 2569216,
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "glm-dsa": {
+   "downloads": 1014822,
+   "max_params": 753864139008,
+   "models": 6,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "glm-loop": {
+   "downloads": 355153,
+   "max_params": 743377032194,
+   "models": 6,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "glm4": {
+   "downloads": 624281,
+   "max_params": 32566081536,
+   "models": 15,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "glm4moe": {
+   "downloads": 2476867,
+   "max_params": 358337791296,
+   "models": 27,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "glm5-next": {
+   "downloads": 4986324,
+   "max_params": 320778593630,
+   "models": 32,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "glm54_vq": {
+   "downloads": 21725,
+   "max_params": 17649718274,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "glm5next": {
+   "downloads": 88607,
+   "max_params": 320759404382,
+   "models": 4,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "gpt-oss": {
+   "downloads": 7906337,
+   "max_params": 116829156672,
+   "models": 45,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "granite": {
+   "downloads": 1606102,
+   "max_params": 29276770304,
+   "models": 16,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "granite_speech5_ctc": {
+   "downloads": 46492,
+   "max_params": 473014752,
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "granitehybrid": {
+   "downloads": 119890,
+   "max_params": 32207337984,
+   "models": 2,
+   "tasks": []
+  },
+  "haru": {
+   "downloads": 74699,
+   "max_params": 5270006017,
+   "models": 1,
+   "tasks": [
+    "audio-to-audio"
+   ]
+  },
+  "higgs_tts": {
+   "downloads": 839240,
+   "max_params": 4654850537,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "hunyuan-dense": {
+   "downloads": 3392987,
+   "max_params": 7504568320,
+   "models": 7,
+   "tasks": [
+    "translation"
+   ]
+  },
+  "hunyuan_vl": {
+   "downloads": 25505,
+   "max_params": 539010048,
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "hy_v3": {
+   "downloads": 335665,
+   "max_params": 295033543488,
+   "models": 5,
+   "tasks": [
+    "text-generation",
+    "translation"
+   ]
+  },
+  "hy_v4_flash": {
+   "downloads": 3349308,
+   "max_params": 222679844717,
+   "models": 32,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "hy_v4_flash_dfly": {
+   "downloads": 25089,
+   "max_params": 852115240,
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "hy_v4_next_dfly": {
+   "downloads": 1153062,
+   "max_params": 852115240,
+   "models": 6,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "hyv4": {
+   "downloads": 337137,
+   "max_params": 769907408797,
+   "models": 1,
+   "tasks": []
+  },
+  "hyvid": {
+   "downloads": 1266824,
+   "max_params": 20113670232,
+   "models": 1,
+   "tasks": [
+    "text-to-image"
+   ]
+  },
+  "ideogram": {
+   "downloads": 93331,
+   "max_params": 9281661568,
+   "models": 1,
+   "tasks": [
+    "text-to-image"
+   ]
+  },
+  "inkling": {
+   "downloads": 18693,
+   "max_params": 263655199274,
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "inkling2": {
+   "downloads": 213953,
+   "max_params": 593722979328,
+   "models": 8,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "inkling2_loop": {
+   "downloads": 41906052,
+   "max_params": 26070390272,
+   "models": 91,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "irodori-tts": {
+   "downloads": 286448,
+   "max_params": 1305031158,
+   "models": 3,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "jamba": {
+   "downloads": 96562,
+   "max_params": 51570323328,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "k2-horizon": {
+   "downloads": 3966606,
+   "max_params": 37444792020,
+   "models": 8,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "kandinsky-imagesr": {
+   "downloads": 42119,
+   "max_params": 3958950976,
+   "models": 1,
+   "tasks": [
+    "image-to-image"
+   ]
+  },
+  "kimi-k3": {
+   "downloads": 417012,
+   "max_params": 2779483135584,
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "kimi-k31": {
+   "downloads": 338012,
+   "max_params": 2779661661792,
+   "models": 4,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "kimi-linear": {
+   "downloads": 264816,
+   "max_params": 49122681728,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "kimodo-llm2vec": {
+   "downloads": 149164,
+   "max_params": 7546867712,
+   "models": 1,
+   "tasks": []
+  },
+  "kolibri1": {
+   "downloads": 118860,
+   "max_params": 78103074560,
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "krea2": {
+   "downloads": 377834,
+   "max_params": 12895570508,
+   "models": 3,
+   "tasks": [
+    "text-to-image"
+   ]
+  },
+  "laguna": {
+   "downloads": 559739,
+   "max_params": 225795725568,
+   "models": 9,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "lfm2": {
+   "downloads": 8515146,
+   "max_params": 2697198592,
+   "models": 34,
+   "tasks": [
+    "audio-to-audio",
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "lfm2moe": {
+   "downloads": 9469682,
+   "max_params": 23971587712,
+   "models": 18,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "lfm3": {
+   "downloads": 6720299,
+   "max_params": 1990945600,
+   "models": 42,
+   "tasks": [
+    "any-to-any",
+    "audio-text-to-text",
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "llama": {
+   "downloads": 21279351,
+   "max_params": 410081247232,
+   "models": 284,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation",
+    "text-to-speech"
+   ]
+  },
+  "llama4": {
+   "downloads": 327402,
+   "max_params": 400711848960,
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "longcat-flash-sparse": {
+   "downloads": 74792,
+   "max_params": 69127158912,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "ltxv": {
+   "downloads": 3533127,
+   "max_params": 21005004544,
+   "models": 12,
+   "tasks": [
+    "image-to-video",
+    "text-to-video"
+   ]
+  },
+  "lumina2": {
+   "downloads": 2361656,
+   "max_params": 6154908736,
+   "models": 6,
+   "tasks": [
+    "text-to-image"
+   ]
+  },
+  "mallard": {
+   "downloads": 23015,
+   "max_params": 26971332096,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "mellum": {
+   "downloads": 184327,
+   "max_params": 12149923072,
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "mert2": {
+   "downloads": 495103,
+   "max_params": 632429312,
+   "models": 1,
+   "tasks": []
+  },
+  "mimo2": {
+   "downloads": 17662,
+   "max_params": 1023182841600,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "minicpm": {
+   "downloads": 262417,
+   "max_params": 1471744128,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "minicpm5_moe": {
+   "downloads": 1765100,
+   "max_params": 15002556640,
+   "models": 15,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "minimax-m2": {
+   "downloads": 567525,
+   "max_params": 228689764864,
+   "models": 7,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "minimax-m3": {
+   "downloads": 338458,
+   "max_params": 426186392064,
+   "models": 6,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "minimax_h3": {
+   "downloads": 191744,
+   "max_params": 20111438744,
+   "models": 2,
+   "tasks": [
+    "image-to-video"
+   ]
+  },
+  "mistral-large4": {
+   "downloads": 15688,
+   "max_params": 1049357365536,
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "mistral3": {
+   "downloads": 1332083,
+   "max_params": 125025988608,
+   "models": 25,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "mistral4": {
+   "downloads": 850055,
+   "max_params": 118972826624,
+   "models": 12,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "mistral5": {
+   "downloads": 654728,
+   "max_params": 433775133995,
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "mm3-cond": {
+   "downloads": 128881,
+   "max_params": 25167881,
+   "models": 2,
+   "tasks": []
+  },
+  "moss-aud": {
+   "downloads": 43680,
+   "max_params": 861728128,
+   "models": 1,
+   "tasks": [
+    "audio-text-to-text"
+   ]
+  },
+  "moss_image": {
+   "downloads": 731094,
+   "max_params": 5082308624,
+   "models": 2,
+   "tasks": [
+    "text-to-image"
+   ]
+  },
+  "muscriptor": {
+   "downloads": 49080,
+   "max_params": 1366399488,
+   "models": 1,
+   "tasks": []
+  },
+  "muse-glimmer": {
+   "downloads": 47426452,
+   "max_params": 29776640000,
+   "models": 154,
+   "tasks": [
+    "image-text-to-text",
+    "robotics",
+    "text-generation"
+   ]
+  },
+  "muse-spark": {
+   "downloads": 192983,
+   "max_params": 819991575808,
+   "models": 3,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "naf-upsampler": {
+   "downloads": 40107,
+   "max_params": 662544,
+   "models": 1,
+   "tasks": [
+    "image-to-3d"
+   ]
+  },
+  "nanbeige": {
+   "downloads": 885186,
+   "max_params": 4169800704,
+   "models": 8,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "nemochonk": {
+   "downloads": 18674684,
+   "max_params": 433775134547,
+   "models": 89,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "nemochonk_vq": {
+   "downloads": 21956,
+   "max_params": 14883942955,
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "nemotron": {
+   "downloads": 15662,
+   "max_params": 4190509056,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "nemotron_h": {
+   "downloads": 402205,
+   "max_params": 12310001152,
+   "models": 7,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "nemotron_h_moe": {
+   "downloads": 5820035,
+   "max_params": 549308993536,
+   "models": 60,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "nomic-bert": {
+   "downloads": 310724,
+   "max_params": 136727040,
+   "models": 1,
+   "tasks": [
+    "sentence-similarity"
+   ]
+  },
+  "nomic-bert-moe": {
+   "downloads": 200352,
+   "max_params": 475288320,
+   "models": 1,
+   "tasks": [
+    "sentence-similarity"
+   ]
+  },
+  "olala": {
+   "downloads": 29923,
+   "max_params": 6775272608,
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "omnivoice-lm": {
+   "downloads": 1227051,
+   "max_params": 612577280,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "paddleocr": {
+   "downloads": 327351,
+   "max_params": 466654208,
+   "models": 5,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "paham": {
+   "downloads": 78696,
+   "max_params": 951701100,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "parakeet": {
+   "downloads": 6376457,
+   "max_params": 637991968,
+   "models": 7,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "phi2": {
+   "downloads": 26626,
+   "max_params": 2779683840,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "phi3": {
+   "downloads": 2402423,
+   "max_params": 14659507200,
+   "models": 20,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "pig": {
+   "downloads": 556185,
+   "max_params": 17453334976,
+   "models": 6,
+   "tasks": [
+    "text-to-image",
+    "text-to-video"
+   ]
+  },
+  "plamo3": {
+   "downloads": 41489,
+   "max_params": 890344960,
+   "models": 1,
+   "tasks": [
+    "translation"
+   ]
+  },
+  "pockettts": {
+   "downloads": 59440,
+   "max_params": 2075904,
+   "models": 1,
+   "tasks": []
+  },
+  "quokka": {
+   "downloads": 24683,
+   "max_params": 39523515648,
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "qwen2": {
+   "downloads": 18918526,
+   "max_params": 77965463552,
+   "models": 147,
+   "tasks": [
+    "automatic-speech-recognition",
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "qwen2vl": {
+   "downloads": 5850069,
+   "max_params": 72706203648,
+   "models": 40,
+   "tasks": [
+    "any-to-any",
+    "image-text-to-text",
+    "text-to-image",
+    "visual-question-answering"
+   ]
+  },
+  "qwen3": {
+   "downloads": 30829538,
+   "max_params": 72703307776,
+   "models": 152,
+   "tasks": [
+    "any-to-any",
+    "image-text-to-text",
+    "sentence-similarity",
+    "text-generation",
+    "text-ranking",
+    "text-to-speech"
+   ]
+  },
+  "qwen3-tts": {
+   "downloads": 2004055,
+   "max_params": 2030704577,
+   "models": 2,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "qwen35": {
+   "downloads": 236550854,
+   "max_params": 39072596736,
+   "models": 592,
+   "tasks": [
+    "image-text-to-text",
+    "text-classification",
+    "text-generation",
+    "text-to-3d",
+    "text-to-video",
+    "translation"
+   ]
+  },
+  "qwen35moe": {
+   "downloads": 63065399,
+   "max_params": 402941918464,
+   "models": 227,
+   "tasks": [
+    "audio-text-to-text",
+    "audio-to-audio",
+    "image-text-to-text",
+    "text-generation",
+    "text-to-speech"
+   ]
+  },
+  "qwen3_asr": {
+   "downloads": 3465589,
+   "max_params": 2038078608,
+   "models": 2,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "qwen3moe": {
+   "downloads": 6174642,
+   "max_params": 480154875392,
+   "models": 50,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "qwen3next": {
+   "downloads": 4579714,
+   "max_params": 79674391296,
+   "models": 41,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "qwen3tts": {
+   "downloads": 142785,
+   "max_params": 1916676352,
+   "models": 2,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "qwen3vl": {
+   "downloads": 20319470,
+   "max_params": 32762123264,
+   "models": 70,
+   "tasks": [
+    "automatic-speech-recognition",
+    "image-text-to-text",
+    "image-to-video",
+    "text-to-image",
+    "text-to-video"
+   ]
+  },
+  "qwen3vlmoe": {
+   "downloads": 1295816,
+   "max_params": 235093634560,
+   "models": 16,
+   "tasks": [
+    "image-text-to-text",
+    "robotics"
+   ]
+  },
+  "qwen4exp": {
+   "downloads": 386457396,
+   "max_params": 210290858624,
+   "models": 650,
+   "tasks": [
+    "image-text-to-text",
+    "reinforcement-learning",
+    "text-generation"
+   ]
+  },
+  "qwen4exp-ablit": {
+   "downloads": 135087,
+   "max_params": 106496,
+   "models": 1,
+   "tasks": []
+  },
+  "qwen_image": {
+   "downloads": 6571842,
+   "max_params": 20430407232,
+   "models": 16,
+   "tasks": [
+    "image-text-to-image",
+    "image-to-image",
+    "text-to-image"
+   ]
+  },
+  "qwen_image21": {
+   "downloads": 2254215,
+   "max_params": 7115124736,
+   "models": 3,
+   "tasks": [
+    "text-to-image"
+   ]
+  },
+  "raon1": {
+   "downloads": 110938,
+   "max_params": 28783231402,
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "raon1nano": {
+   "downloads": 38138,
+   "max_params": 3130811440,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "ricursive": {
+   "downloads": 161707,
+   "max_params": 64782689360,
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "rwkv7": {
+   "downloads": 80500,
+   "max_params": 7200194560,
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "sanotts": {
+   "downloads": 592430,
+   "max_params": 294279,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "sdxl": {
+   "downloads": 98437,
+   "max_params": 2567463684,
+   "models": 1,
+   "tasks": []
+  },
+  "seed_oss": {
+   "downloads": 103628,
+   "max_params": 36151104512,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "seedvr": {
+   "downloads": 236875,
+   "max_params": 3391476448,
+   "models": 2,
+   "tasks": [
+    "video-to-video"
+   ]
+  },
+  "sensenova_loop": {
+   "downloads": 140880,
+   "max_params": 9200240000,
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "sensevoice": {
+   "downloads": 77915,
+   "max_params": 234000287,
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "silero_vad": {
+   "downloads": 450987,
+   "max_params": 309633,
+   "models": 1,
+   "tasks": [
+    "audio-classification"
+   ]
+  },
+  "smollm3": {
+   "downloads": 1034475,
+   "max_params": 3075098624,
+   "models": 5,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "sortformer": {
+   "downloads": 243014,
+   "max_params": 122862212,
+   "models": 2,
+   "tasks": [
+    "automatic-speech-recognition",
+    "voice-activity-detection"
+   ]
+  },
+  "spark2_5": {
+   "downloads": 8976536,
+   "max_params": 4447623680,
+   "models": 19,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "starcoder": {
+   "downloads": 56549,
+   "max_params": 20066993152,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "step35": {
+   "downloads": 385923,
+   "max_params": 196956130432,
+   "models": 5,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "strata-ple": {
+   "downloads": 13915965,
+   "max_params": 51200245760,
+   "models": 22,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "t5encoder": {
+   "downloads": 4079025,
+   "max_params": 5680910336,
+   "models": 2,
+   "tasks": []
+  },
+  "voxcpm-acoustic": {
+   "downloads": 121098,
+   "max_params": 912440644,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "voxcpm2": {
+   "downloads": 44619,
+   "max_params": 2384865558,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "voxtral": {
+   "downloads": 172728,
+   "max_params": 4676297232,
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "voxtral_realtime": {
+   "downloads": 355654,
+   "max_params": 4429707024,
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "wan": {
+   "downloads": 11075513,
+   "max_params": 33122992912,
+   "models": 41,
+   "tasks": [
+    "image-text-to-video",
+    "image-to-video",
+    "text-to-image",
+    "text-to-video",
+    "video-to-video"
+   ]
+  },
+  "wemm_audio": {
+   "downloads": 58491,
+   "max_params": 1070382088,
+   "models": 1,
+   "tasks": [
+    "feature-extraction"
+   ]
+  },
+  "whisper": {
+   "downloads": 2253428,
+   "max_params": 1543516688,
+   "models": 5,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "xtts_v2": {
+   "downloads": 182346,
+   "max_params": 434170538,
+   "models": 1,
+   "tasks": []
+  },
+  "yuan2_moe": {
+   "downloads": 24441,
+   "max_params": 40219404288,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "yue2": {
+   "downloads": 173025,
+   "max_params": 4587072576,
+   "models": 2,
+   "tasks": [
+    "text-to-audio"
+   ]
+  },
+  "zaya1": {
+   "downloads": 160760,
+   "max_params": 8840069624,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "zonos3": {
+   "downloads": 468561,
+   "max_params": 886342504,
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "zonos3_small": {
+   "downloads": 157474,
+   "max_params": 61122467648,
+   "models": 1,
+   "tasks": [
+    "any-to-any"
+   ]
+  }
+ },
+ "transformers": {
+  "AionInstructForCausalLM": {
+   "downloads": 30861,
+   "model_type": "aion_instruct",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "ApertusForCausalLM": {
+   "downloads": 17245,
+   "model_type": "apertus",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "ArceeForCausalLM": {
+   "downloads": 33586,
+   "model_type": "arcee",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "AriaForConditionalGeneration": {
+   "downloads": 16252,
+   "model_type": "aria",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "ArkasrForConditionalGeneration": {
+   "downloads": 32795,
+   "model_type": "arkasr",
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "BaiChuanForCausalLM": {
+   "downloads": 23324,
+   "model_type": "baichuan",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "BaichuanForCausalLM": {
+   "downloads": 29806,
+   "model_type": "baichuan",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "BailingMMNativeForConditionalGeneration": {
+   "downloads": 24004,
+   "model_type": "dense",
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "BailingMoeV3ForCausalLM": {
+   "downloads": 1011348,
+   "model_type": "bailing_hybrid",
+   "models": 4,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "BailingMoeV3VLForConditionalGeneration": {
+   "downloads": 165314,
+   "model_type": "bailing_moe_v3_vl",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "BertModel": {
+   "downloads": 2092702,
+   "model_type": "bert",
+   "models": 5,
+   "tasks": [
+    "feature-extraction",
+    "sentence-similarity"
+   ]
+  },
+  "BharatGPTForConditionalGeneration": {
+   "downloads": 39586,
+   "model_type": "bharatgpt",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Blip2ForConditionalGeneration": {
+   "downloads": 82431,
+   "model_type": "blip-2",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "BlipForConditionalGeneration": {
+   "downloads": 1387471,
+   "model_type": "blip",
+   "models": 2,
+   "tasks": [
+    "image-to-text"
+   ]
+  },
+  "BloomForCausalLM": {
+   "downloads": 1432507,
+   "model_type": "bloom",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "BreezeForConditionalGeneration": {
+   "downloads": 19760,
+   "model_type": "breeze",
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "CloverMoeModelLM": {
+   "downloads": 23729,
+   "model_type": "clover_moe",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "CodeGenForCausalLM": {
+   "downloads": 39973,
+   "model_type": "codegen",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Cohere2ForCausalLM": {
+   "downloads": 26253,
+   "model_type": "cohere2",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Cohere2VisionForConditionalGeneration": {
+   "downloads": 30543,
+   "model_type": "cohere2_vision",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "CohereCompassForConditionalGeneration": {
+   "downloads": 17125,
+   "model_type": "cohere_compass",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "CohereForCausalLM": {
+   "downloads": 53563,
+   "model_type": "cohere",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "CostWiseGemmaForCausalLM": {
+   "downloads": 162516,
+   "model_type": "cost_wise_gemma",
+   "models": 1,
+   "tasks": [
+    "text-classification"
+   ]
+  },
+  "CrowdForCausalLM": {
+   "downloads": 71263,
+   "model_type": "crowd",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "CrowdV17ForCausalLM": {
+   "downloads": 22612,
+   "model_type": "crowd_v1_7",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "D1Model": {
+   "downloads": 14989,
+   "model_type": "lfm3_vl",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "DFlash2DraftModel": {
+   "downloads": 1053053,
+   "model_type": "qwen3",
+   "models": 7,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "DFlashDraftModel": {
+   "downloads": 113740,
+   "model_type": "qwen3",
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "DSparkDraftModel": {
+   "downloads": 34174,
+   "model_type": "qwen3",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "DeciLMForCausalLM": {
+   "downloads": 23650,
+   "model_type": "nemotron-nas",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "DeepseekOCR2ForCausalLM": {
+   "downloads": 85322,
+   "model_type": "deepseek_vl_v2",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "DeepseekOCRForCausalLM": {
+   "downloads": 2111754,
+   "model_type": "deepseek_vl_v2",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "DeepseekV2ForCausalLM": {
+   "downloads": 335274,
+   "model_type": "deepseek_v2",
+   "models": 5,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "DeepseekV32ForCausalLM": {
+   "downloads": 12786367,
+   "model_type": "Xing4.1-Preview",
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "DeepseekV3ForCausalLM": {
+   "downloads": 5233239,
+   "model_type": "deepseek_v3",
+   "models": 22,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "DeepseekV41ForCausalLM": {
+   "downloads": 3392668,
+   "model_type": "deepseek_v41",
+   "models": 20,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "DeepseekV4ForCausalLM": {
+   "downloads": 1575176,
+   "model_type": "deepseek_v4",
+   "models": 12,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "DiffusionGemmaForBlockDiffusion": {
+   "downloads": 606151,
+   "model_type": "diffusion_gemma",
+   "models": 5,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "Dory2ForCausalLM": {
+   "downloads": 20628,
+   "model_type": "dory2",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "DoryForCausalLM": {
+   "downloads": 26066,
+   "model_type": "dory",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "DotsOCRForCausalLM": {
+   "downloads": 170526,
+   "model_type": "dots_ocr",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "DreamModel": {
+   "downloads": 33029,
+   "model_type": "Dream",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Eagle2_5_VLForConditionalGeneration": {
+   "downloads": 14258,
+   "model_type": "eagle_2_5_vl",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Eagle3Speculator": {
+   "downloads": 23327,
+   "model_type": null,
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "ErgoForCausalLM": {
+   "downloads": 124156,
+   "model_type": "ergo",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Ernie4_5_MoeForCausalLM": {
+   "downloads": 156419,
+   "model_type": "ernie4_5_moe",
+   "models": 4,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Ernie4_5_VLMoeForConditionalGeneration": {
+   "downloads": 16865,
+   "model_type": "ernie4_5_moe_vl",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Ernie5_5_MoeForCausalLM": {
+   "downloads": 46706,
+   "model_type": "ernie5_5_moe",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Exaone4_5_ForConditionalGeneration": {
+   "downloads": 25714,
+   "model_type": "exaone4_5",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "ExaoneForCausalLM": {
+   "downloads": 235395,
+   "model_type": "exaone",
+   "models": 4,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "FalconForCausalLM": {
+   "downloads": 139352,
+   "model_type": "falcon",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "FlintForCausalLM": {
+   "downloads": 26541,
+   "model_type": "flint",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Florence2ForConditionalGeneration": {
+   "downloads": 9777529,
+   "model_type": "florence2",
+   "models": 10,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "GOTQwenForCausalLM": {
+   "downloads": 79240,
+   "model_type": "GOT",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "GPT2LMHeadModel": {
+   "downloads": 29443935,
+   "model_type": "gpt2",
+   "models": 18,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "GPTBigCodeForCausalLM": {
+   "downloads": 64313,
+   "model_type": "gpt_bigcode",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "GPTJForCausalLM": {
+   "downloads": 110824,
+   "model_type": "gptj",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "GPTNeoForCausalLM": {
+   "downloads": 741960,
+   "model_type": "gpt_neo",
+   "models": 5,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "GPTNeoXForCausalLM": {
+   "downloads": 1873399,
+   "model_type": "gpt_neox",
+   "models": 12,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Gemma2ForCausalLM": {
+   "downloads": 1757947,
+   "model_type": "gemma2",
+   "models": 10,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Gemma3ForCausalLM": {
+   "downloads": 885336,
+   "model_type": "gemma3_text",
+   "models": 13,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "Gemma3ForConditionalGeneration": {
+   "downloads": 6493155,
+   "model_type": "gemma3",
+   "models": 39,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "Gemma3nForConditionalGeneration": {
+   "downloads": 178288,
+   "model_type": "gemma3n",
+   "models": 7,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Gemma4AssistantForCausalLM": {
+   "downloads": 304262,
+   "model_type": "gemma4_assistant",
+   "models": 2,
+   "tasks": [
+    "any-to-any"
+   ]
+  },
+  "Gemma4ForCausalLM": {
+   "downloads": 38715,
+   "model_type": "gemma4_text",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Gemma4ForConditionalGeneration": {
+   "downloads": 46791508,
+   "model_type": "gemma4",
+   "models": 104,
+   "tasks": [
+    "any-to-any",
+    "image-text-to-text",
+    "text-classification",
+    "text-generation"
+   ]
+  },
+  "Gemma4UnifiedAssistantForCausalLM": {
+   "downloads": 28516,
+   "model_type": "gemma4_unified_assistant",
+   "models": 1,
+   "tasks": [
+    "any-to-any"
+   ]
+  },
+  "Gemma4UnifiedForConditionalGeneration": {
+   "downloads": 5940014,
+   "model_type": "gemma4_unified",
+   "models": 22,
+   "tasks": [
+    "any-to-any",
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "GemmaForCausalLM": {
+   "downloads": 56147,
+   "model_type": "gemma",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Glm4ForCausalLM": {
+   "downloads": 161001,
+   "model_type": "glm4",
+   "models": 4,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Glm4MoeForCausalLM": {
+   "downloads": 307858,
+   "model_type": "glm4_moe",
+   "models": 4,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Glm4MoeLiteForCausalLM": {
+   "downloads": 745384,
+   "model_type": "glm4_moe_lite",
+   "models": 6,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Glm4vForConditionalGeneration": {
+   "downloads": 223044,
+   "model_type": "glm4v",
+   "models": 5,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Glm4vMoeForConditionalGeneration": {
+   "downloads": 14971,
+   "model_type": "glm4v_moe",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Glm5NextForConditionalGeneration": {
+   "downloads": 2463756,
+   "model_type": "glm5_next",
+   "models": 8,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "GlmLoopForConditionalGeneration": {
+   "downloads": 117539,
+   "model_type": "glm_loop",
+   "models": 5,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "GlmMoeDsaForCausalLM": {
+   "downloads": 2741016,
+   "model_type": "glm_moe_dsa",
+   "models": 12,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "GlmOcrForConditionalGeneration": {
+   "downloads": 1563861,
+   "model_type": "glm_ocr",
+   "models": 2,
+   "tasks": [
+    "image-to-text"
+   ]
+  },
+  "GmeQwen2VL": {
+   "downloads": 19153,
+   "model_type": "qwen2_vl",
+   "models": 1,
+   "tasks": [
+    "sentence-similarity"
+   ]
+  },
+  "GotOcr2ForConditionalGeneration": {
+   "downloads": 152845,
+   "model_type": "got_ocr2",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "GptOssForCausalLM": {
+   "downloads": 8164258,
+   "model_type": "gpt_oss",
+   "models": 21,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "GradiumPhononTTSForConditionalGeneration": {
+   "downloads": 1002463,
+   "model_type": "gradium_phonon_tts",
+   "models": 4,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "Granite4VisionForConditionalGeneration": {
+   "downloads": 19222,
+   "model_type": "granite4_vision",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "GraniteDoclingForConditionalGeneration": {
+   "downloads": 112925,
+   "model_type": "granite_docling",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "GraniteForCausalLM": {
+   "downloads": 1572100,
+   "model_type": "granite",
+   "models": 16,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "GraniteMoeForCausalLM": {
+   "downloads": 138263,
+   "model_type": "granitemoe",
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "GraniteMoeHybridForCausalLM": {
+   "downloads": 171801,
+   "model_type": "granitemoehybrid",
+   "models": 5,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "H2OVLChatModel": {
+   "downloads": 33957,
+   "model_type": "h2ovl_chat",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "HYV3ForCausalLM": {
+   "downloads": 143348,
+   "model_type": "hy_v3",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "HYV4FlashForCausalLM": {
+   "downloads": 75168,
+   "model_type": "hy_v4_flash",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "HYV4FlashForConditionalGeneration": {
+   "downloads": 93349,
+   "model_type": "hy_v4_flash",
+   "models": 3,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "HYV4VLForConditionalGeneration": {
+   "downloads": 15723,
+   "model_type": "hy_v4_vl",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "HaruForConditionalGeneration": {
+   "downloads": 72312,
+   "model_type": "haru",
+   "models": 1,
+   "tasks": [
+    "audio-to-audio"
+   ]
+  },
+  "HfMoondream": {
+   "downloads": 2888532,
+   "model_type": "moondream3",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "HiggsMultimodalQwen3ForConditionalGeneration": {
+   "downloads": 82363,
+   "model_type": "higgs_multimodal_qwen3",
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "HunYuanDenseV1ForCausalLM": {
+   "downloads": 17672,
+   "model_type": "hunyuan_v1_dense",
+   "models": 1,
+   "tasks": [
+    "translation"
+   ]
+  },
+  "HunYuanMoEV1ForCausalLM": {
+   "downloads": 85154,
+   "model_type": "hunyuan_v1_moe",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "HunYuanVLForConditionalGeneration": {
+   "downloads": 391990,
+   "model_type": "hunyuan_vl",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Idefics3ForConditionalGeneration": {
+   "downloads": 763730,
+   "model_type": "idefics3",
+   "models": 7,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Inkling2ForConditionalGeneration": {
+   "downloads": 299020,
+   "model_type": "inkling2",
+   "models": 3,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Inkling2LoopForConditionalGeneration": {
+   "downloads": 5128906,
+   "model_type": "inkling2_loop",
+   "models": 15,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "InklingForConditionalGeneration": {
+   "downloads": 120993,
+   "model_type": "inkling_mm_model",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "InternLM2ForCausalLM": {
+   "downloads": 162891,
+   "model_type": "internlm2",
+   "models": 8,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "InternLM3ForCausalLM": {
+   "downloads": 24660,
+   "model_type": "internlm3",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "InternLMForCausalLM": {
+   "downloads": 39823,
+   "model_type": "internlm",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "InternS1ForConditionalGeneration": {
+   "downloads": 39512,
+   "model_type": "interns1",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "InternVLChatModel": {
+   "downloads": 1503876,
+   "model_type": "internvl_chat",
+   "models": 11,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "InternVLForConditionalGeneration": {
+   "downloads": 687725,
+   "model_type": "internvl",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "JaisASRForConditionalGeneration": {
+   "downloads": 99644,
+   "model_type": "jais_asr",
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "JambaForCausalLM": {
+   "downloads": 20772,
+   "model_type": "jamba",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "KimiK25ForConditionalGeneration": {
+   "downloads": 689463,
+   "model_type": "kimi_k25",
+   "models": 6,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "KimiK31ForConditionalGeneration": {
+   "downloads": 582020,
+   "model_type": "kimi_k31",
+   "models": 6,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "KimiK3ForConditionalGeneration": {
+   "downloads": 300558,
+   "model_type": "kimi_k3",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "KimiLinearForCausalLM": {
+   "downloads": 41083,
+   "model_type": "kimi_linear",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "KimiVLForConditionalGeneration": {
+   "downloads": 111910,
+   "model_type": "kimi_vl",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "KohakuForCausalLM": {
+   "downloads": 88290,
+   "model_type": "kohaku",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "LLaDA2MoeModelLM": {
+   "downloads": 20558,
+   "model_type": "llada2_moe",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "LLaDAModelLM": {
+   "downloads": 64304,
+   "model_type": "llada",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "LTXForVideoGeneration": {
+   "downloads": 84212,
+   "model_type": "ltx-video",
+   "models": 1,
+   "tasks": []
+  },
+  "LagunaForCausalLM": {
+   "downloads": 40776,
+   "model_type": "laguna",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Lfm2ForCausalLM": {
+   "downloads": 305274,
+   "model_type": "lfm2",
+   "models": 8,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Lfm2MoeForCausalLM": {
+   "downloads": 233231,
+   "model_type": "lfm2_moe",
+   "models": 6,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Lfm2VlForConditionalGeneration": {
+   "downloads": 137039,
+   "model_type": "lfm2_vl",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Lfm3ForCausalLM": {
+   "downloads": 375026,
+   "model_type": "lfm3",
+   "models": 5,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Lfm3OmniForConditionalGeneration": {
+   "downloads": 26903,
+   "model_type": "lfm3_omni",
+   "models": 1,
+   "tasks": [
+    "any-to-any"
+   ]
+  },
+  "Lfm3VlForConditionalGeneration": {
+   "downloads": 77890,
+   "model_type": "lfm3_vl",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "LightOnOCRForConditionalGeneration": {
+   "downloads": 441747,
+   "model_type": "mistral3",
+   "models": 3,
+   "tasks": [
+    "image-text-to-text",
+    "image-to-text"
+   ]
+  },
+  "Llama4ForConditionalGeneration": {
+   "downloads": 814811,
+   "model_type": "llama4",
+   "models": 7,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "LlamaForCausalLM": {
+   "downloads": 29289328,
+   "model_type": "llama",
+   "models": 153,
+   "tasks": [
+    "text-classification",
+    "text-generation",
+    "text-to-speech"
+   ]
+  },
+  "LlavaForConditionalGeneration": {
+   "downloads": 1067499,
+   "model_type": "llava",
+   "models": 5,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "LlavaLlamaForCausalLM": {
+   "downloads": 108770,
+   "model_type": "llava",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "LlavaLlamaModel": {
+   "downloads": 19562,
+   "model_type": "llava_llama",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "LlavaNextForConditionalGeneration": {
+   "downloads": 173117,
+   "model_type": "llava_next",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "LlavaNextVideoForConditionalGeneration": {
+   "downloads": 20038,
+   "model_type": "llava_next_video",
+   "models": 1,
+   "tasks": [
+    "video-text-to-text"
+   ]
+  },
+  "LlavaOnevisionForConditionalGeneration": {
+   "downloads": 137772,
+   "model_type": "llava_onevision",
+   "models": 3,
+   "tasks": [
+    "image-text-to-text",
+    "image-to-text"
+   ]
+  },
+  "LlavaQwen2ForCausalLM": {
+   "downloads": 31026,
+   "model_type": "llava_qwen2",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "LocateAnythingForConditionalGeneration": {
+   "downloads": 13707,
+   "model_type": "locateanything",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "MPTForCausalLM": {
+   "downloads": 74757,
+   "model_type": "mpt",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MallardForCausalLM": {
+   "downloads": 23015,
+   "model_type": "mallard",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MambaForCausalLM": {
+   "downloads": 33567,
+   "model_type": "mamba",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MiMoForCausalLM": {
+   "downloads": 22913,
+   "model_type": "mimo",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MiMoV2ForCausalLM": {
+   "downloads": 170859,
+   "model_type": "mimo_v2",
+   "models": 4,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MiniCPM5MoEForCausalLM": {
+   "downloads": 267691,
+   "model_type": "minicpm5_moe",
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MiniCPMForCausalLM": {
+   "downloads": 44139,
+   "model_type": null,
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MiniCPMOcrForConditionalGeneration": {
+   "downloads": 519756,
+   "model_type": "minicpm_ocr",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "MiniCPMSALAForCausalLM": {
+   "downloads": 637395,
+   "model_type": "minicpm_sala",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MiniCPMV": {
+   "downloads": 123033,
+   "model_type": "minicpmv",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "MiniCPMV4_6ForConditionalGeneration": {
+   "downloads": 207265,
+   "model_type": "minicpmv4_6",
+   "models": 6,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "MiniCPMV4_7ForConditionalGeneration": {
+   "downloads": 1670552,
+   "model_type": "minicpmv4_7",
+   "models": 9,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "MiniMaxM1ForCausalLM": {
+   "downloads": 60945,
+   "model_type": "minimax_m1",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MiniMaxM2ForCausalLM": {
+   "downloads": 266885,
+   "model_type": "minimax_m2",
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MiniMaxM3SparseForConditionalGeneration": {
+   "downloads": 258311,
+   "model_type": "minimax_m3_vl",
+   "models": 5,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "MiniMaxMusic3ForConditionalGeneration": {
+   "downloads": 637713,
+   "model_type": "minimax_music3",
+   "models": 1,
+   "tasks": [
+    "text-to-audio"
+   ]
+  },
+  "Mistral3ForConditionalGeneration": {
+   "downloads": 485818,
+   "model_type": "mistral3",
+   "models": 10,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "MistralForCausalLM": {
+   "downloads": 1676938,
+   "model_type": "mistral",
+   "models": 13,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MistralLarge4ForConditionalGeneration": {
+   "downloads": 807070,
+   "model_type": "mistral_large4",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "MistralLarge5ForConditionalGeneration": {
+   "downloads": 56563,
+   "model_type": "mistral_large5",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "MixtralForCausalLM": {
+   "downloads": 461040,
+   "model_type": "mixtral",
+   "models": 7,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "MllamaForConditionalGeneration": {
+   "downloads": 43986,
+   "model_type": "mllama",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Molmo2ForConditionalGeneration": {
+   "downloads": 92840,
+   "model_type": "molmo2",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Molmo3ForConditionalGeneration": {
+   "downloads": 48155,
+   "model_type": "molmo3",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "MonkeyOCRv2ForCausalLM": {
+   "downloads": 37662,
+   "model_type": "monkeyocrv2",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "MuseGlimmerForConditionalGeneration": {
+   "downloads": 2096656,
+   "model_type": "muse_glimmer",
+   "models": 8,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "MuseSparkForConditionalGeneration": {
+   "downloads": 240417,
+   "model_type": "muse_spark",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "NanbeigeForCausalLM": {
+   "downloads": 33115,
+   "model_type": "nanbeige",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "NeedleForToolCalling": {
+   "downloads": 1065583,
+   "model_type": "needle",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Nemotron3DiarizationForAudioFrameClassification": {
+   "downloads": 205644,
+   "model_type": "nemotron3_diarization",
+   "models": 1,
+   "tasks": [
+    "voice-activity-detection"
+   ]
+  },
+  "Nemotron3_5AsrForRNNT": {
+   "downloads": 619374,
+   "model_type": "nemotron3_5_asr",
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "NemotronAsrStreamingForRNNT": {
+   "downloads": 61652,
+   "model_type": "nemotron_asr_streaming",
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "NemotronForCausalLM": {
+   "downloads": 160566,
+   "model_type": "nemotron",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "NemotronHForCausalLM": {
+   "downloads": 3989601,
+   "model_type": "nemotron_h",
+   "models": 23,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "NemotronH_Omni_Reasoning_V3": {
+   "downloads": 169517,
+   "model_type": "nemotron_h_omni",
+   "models": 3,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "NemotronLabsDiffusionModel": {
+   "downloads": 389090,
+   "model_type": "nemotron_labs_diffusion",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "NemotronParseForConditionalGeneration": {
+   "downloads": 600545,
+   "model_type": "nemotron_parse",
+   "models": 3,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Neutrino": {
+   "downloads": 32134,
+   "model_type": "neutrino",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Neutrino2": {
+   "downloads": 19361,
+   "model_type": "neutrino2",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "OPTForCausalLM": {
+   "downloads": 5797456,
+   "model_type": "opt",
+   "models": 9,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "OlmicroForCausalLM": {
+   "downloads": 211106,
+   "model_type": "olmicro",
+   "models": 5,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Olmo2ForCausalLM": {
+   "downloads": 403959,
+   "model_type": "olmo2",
+   "models": 4,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Olmo3ForCausalLM": {
+   "downloads": 428966,
+   "model_type": "olmo3",
+   "models": 8,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "OlmoeForCausalLM": {
+   "downloads": 205313,
+   "model_type": "olmoe",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "OpenAIGPTLMHeadModel": {
+   "downloads": 38725,
+   "model_type": "openai-gpt",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "OpenCUAForConditionalGeneration": {
+   "downloads": 12824,
+   "model_type": "opencua",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "OpenVLAForActionPrediction": {
+   "downloads": 53863,
+   "model_type": "openvla",
+   "models": 1,
+   "tasks": [
+    "robotics"
+   ]
+  },
+  "OuroForCausalLM": {
+   "downloads": 50338,
+   "model_type": "ouro",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Ovis2_5": {
+   "downloads": 12376,
+   "model_type": "ovis2_5",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "PaddleOCRVLForConditionalGeneration": {
+   "downloads": 310317,
+   "model_type": "paddleocr_vl",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "PahamStage4ForCausalLM": {
+   "downloads": 78696,
+   "model_type": "paham_stage4_open",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "PaliGemmaForConditionalGeneration": {
+   "downloads": 226992,
+   "model_type": "paligemma",
+   "models": 4,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "ParakeetForCTC": {
+   "downloads": 74672,
+   "model_type": "parakeet_ctc",
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "ParakeetForTDT": {
+   "downloads": 327092,
+   "model_type": "parakeet_tdt",
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "ParlerTTSForConditionalGeneration": {
+   "downloads": 282398,
+   "model_type": "parler_tts",
+   "models": 2,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "Patram15ForConditionalGeneration": {
+   "downloads": 16186,
+   "model_type": "patram15",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Phi3ForCausalLM": {
+   "downloads": 3052716,
+   "model_type": "phi3",
+   "models": 15,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Phi3VForCausalLM": {
+   "downloads": 350044,
+   "model_type": "phi3_v",
+   "models": 3,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "Phi4MMForCausalLM": {
+   "downloads": 67748,
+   "model_type": "phi4mm",
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "PhiForCausalLM": {
+   "downloads": 178008,
+   "model_type": "phi",
+   "models": 3,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "PhiMoEForCausalLM": {
+   "downloads": 72841,
+   "model_type": "phimoe",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Pix2StructForConditionalGeneration": {
+   "downloads": 33251,
+   "model_type": "pix2struct",
+   "models": 1,
+   "tasks": [
+    "visual-question-answering"
+   ]
+  },
+  "QWenLMHeadModel": {
+   "downloads": 54002,
+   "model_type": "qwen",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "QianfanOCRForConditionalGeneration": {
+   "downloads": 21304,
+   "model_type": "qianfan_ocr",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Qwen2ForCausalLM": {
+   "downloads": 28655897,
+   "model_type": "qwen2",
+   "models": 98,
+   "tasks": [
+    "feature-extraction",
+    "sentence-similarity",
+    "text-generation",
+    "text-ranking"
+   ]
+  },
+  "Qwen2MoeForCausalLM": {
+   "downloads": 66131,
+   "model_type": "qwen2_moe",
+   "models": 2,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Qwen2VLForConditionalGeneration": {
+   "downloads": 1749568,
+   "model_type": "qwen2_vl",
+   "models": 11,
+   "tasks": [
+    "image-text-to-text",
+    "sentence-similarity"
+   ]
+  },
+  "Qwen2_5_VLForConditionalGeneration": {
+   "downloads": 8192158,
+   "model_type": "qwen2_5_vl",
+   "models": 32,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "Qwen3ASRForConditionalGeneration": {
+   "downloads": 95555,
+   "model_type": "qwen3_asr",
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "Qwen3DSparkModel": {
+   "downloads": 645664,
+   "model_type": "qwen3",
+   "models": 5,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Qwen3ForCausalLM": {
+   "downloads": 65594542,
+   "model_type": "qwen3",
+   "models": 106,
+   "tasks": [
+    "feature-extraction",
+    "text-classification",
+    "text-generation",
+    "text-ranking",
+    "text-to-audio",
+    "text-to-speech"
+   ]
+  },
+  "Qwen3Model": {
+   "downloads": 97314,
+   "model_type": "qwen3",
+   "models": 1,
+   "tasks": [
+    "sentence-similarity"
+   ]
+  },
+  "Qwen3MoeForCausalLM": {
+   "downloads": 7390231,
+   "model_type": "qwen3_moe",
+   "models": 32,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Qwen3NextForCausalLM": {
+   "downloads": 1991779,
+   "model_type": "qwen3_next",
+   "models": 14,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Qwen3OmniMoeForConditionalGeneration": {
+   "downloads": 12505,
+   "model_type": "qwen3_omni_moe",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Qwen3VLForConditionalGeneration": {
+   "downloads": 9381995,
+   "model_type": "qwen3_vl",
+   "models": 43,
+   "tasks": [
+    "any-to-any",
+    "image-text-to-image",
+    "image-text-to-text",
+    "sentence-similarity",
+    "text-ranking"
+   ]
+  },
+  "Qwen3VLMoeForConditionalGeneration": {
+   "downloads": 541129,
+   "model_type": "qwen3_vl_moe",
+   "models": 10,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Qwen3_5ForCausalLM": {
+   "downloads": 931669,
+   "model_type": "qwen3_5",
+   "models": 8,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "Qwen3_5ForConditionalGeneration": {
+   "downloads": 60633021,
+   "model_type": "qwen3_5",
+   "models": 181,
+   "tasks": [
+    "feature-extraction",
+    "image-text-to-text",
+    "image-to-text",
+    "reinforcement-learning",
+    "text-classification",
+    "text-generation"
+   ]
+  },
+  "Qwen3_5ForSequenceClassification": {
+   "downloads": 111722,
+   "model_type": "qwen3_5",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Qwen3_5MoeForCausalLM": {
+   "downloads": 24650,
+   "model_type": "qwen3_5_moe_text",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Qwen3_5MoeForConditionalGeneration": {
+   "downloads": 27236888,
+   "model_type": "qwen3_5_moe",
+   "models": 87,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "Qwen4ExpForConditionalGeneration": {
+   "downloads": 968230,
+   "model_type": "qwen4_exp",
+   "models": 13,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Qwen4MoeForConditionalGeneration": {
+   "downloads": 13269838,
+   "model_type": "qwen4_moe",
+   "models": 55,
+   "tasks": [
+    "image-text-to-text",
+    "text-generation"
+   ]
+  },
+  "RadioMBartPrefixForCausalLM": {
+   "downloads": 46030,
+   "model_type": "nemotron_parse",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "RavenForCausalLM": {
+   "downloads": 16417,
+   "model_type": "huginn_raven",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "SeedOssForCausalLM": {
+   "downloads": 84252,
+   "model_type": "seed_oss",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "SmolLM3ForCausalLM": {
+   "downloads": 913649,
+   "model_type": "smollm3",
+   "models": 4,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "SmolVLMForConditionalGeneration": {
+   "downloads": 934958,
+   "model_type": "smolvlm",
+   "models": 3,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "SolarOpen2ForCausalLM": {
+   "downloads": 20657,
+   "model_type": "solar_open2",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Starcoder2ForCausalLM": {
+   "downloads": 35818,
+   "model_type": "starcoder2",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Step3VLForConditionalGeneration": {
+   "downloads": 95782,
+   "model_type": "step3_vl",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "Step3p5ForCausalLM": {
+   "downloads": 160106,
+   "model_type": "step3p5",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "Step3p7ForConditionalGeneration": {
+   "downloads": 18932,
+   "model_type": "step3p7",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "SundialForPrediction": {
+   "downloads": 36118,
+   "model_type": "sundial",
+   "models": 1,
+   "tasks": [
+    "time-series-forecasting"
+   ]
+  },
+  "T5ForConditionalGeneration": {
+   "downloads": 132392,
+   "model_type": "t5",
+   "models": 3,
+   "tasks": [
+    "text-generation",
+    "translation"
+   ]
+  },
+  "T5Gemma2ForConditionalGeneration": {
+   "downloads": 26401,
+   "model_type": "t5gemma2",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "T5WithLMHeadModel": {
+   "downloads": 170159,
+   "model_type": "t5",
+   "models": 1,
+   "tasks": [
+    "translation"
+   ]
+  },
+  "UnlimitedOCRForCausalLM": {
+   "downloads": 3337210,
+   "model_type": "unlimited-ocr",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "UnlimitedSVGForCausalLM": {
+   "downloads": 77536,
+   "model_type": "deepseek_vl_v2",
+   "models": 1,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "VLXSeek1_5ForCausalLM": {
+   "downloads": 179042,
+   "model_type": "vlx_seek_1_5",
+   "models": 2,
+   "tasks": [
+    "image-text-to-text"
+   ]
+  },
+  "VibeVoiceForASRTraining": {
+   "downloads": 70413,
+   "model_type": "vibevoice",
+   "models": 1,
+   "tasks": [
+    "automatic-speech-recognition"
+   ]
+  },
+  "VieNeuV3TurboForTTS": {
+   "downloads": 3568237,
+   "model_type": "vieneu_v3_turbo",
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "VisionEncoderDecoderModel": {
+   "downloads": 1612600,
+   "model_type": "vision-encoder-decoder",
+   "models": 19,
+   "tasks": [
+    "image-text-to-text",
+    "image-to-text"
+   ]
+  },
+  "WeMMEmbeddingOmniMoeModel": {
+   "downloads": 58491,
+   "model_type": "qwen3_5_moe",
+   "models": 1,
+   "tasks": [
+    "feature-extraction"
+   ]
+  },
+  "XLNetLMHeadModel": {
+   "downloads": 74277,
+   "model_type": "xlnet",
+   "models": 1,
+   "tasks": [
+    "text-generation"
+   ]
+  },
+  "YuE2ForCausalLM": {
+   "downloads": 173025,
+   "model_type": "yue2",
+   "models": 2,
+   "tasks": [
+    "text-to-audio"
+   ]
+  },
+  "Zonos3MiniForConditionalGeneration": {
+   "downloads": 468561,
+   "model_type": "zonos3_mini",
+   "models": 1,
+   "tasks": [
+    "text-to-speech"
+   ]
+  },
+  "Zonos3SmallForConditionalGeneration": {
+   "downloads": 157474,
+   "model_type": "zonos3_small",
+   "models": 1,
+   "tasks": [
+    "any-to-any"
+   ]
+  }
+ }
+}

@@ -2,6 +2,7 @@
 // Phase 17 / Phase 27: Universal model weight loader and dequantizer for HydroXL.
 
 #include "hydroxl/HydroXLModel.h"
+#include "hydroxl/ArchRegistry.h"
 #include "hydroxl/HydroXLDequant.h"
 #include "hydroxl/HydroXLOps.h"
 
@@ -158,17 +159,15 @@ HydroXLModel::HydroXLModel(HydroXLModel&&) noexcept = default;
 HydroXLModel& HydroXLModel::operator=(HydroXLModel&&) noexcept = default;
 
 const uint8_t* HydroXLModel::mappedData() const noexcept {
-    return mmap_ ? mmap_->data() : nullptr;
+    return mmaps_.empty() ? nullptr : mmaps_.front()->data();
 }
 
 size_t HydroXLModel::mappedSize() const noexcept {
-    return mmap_ ? mmap_->size() : 0;
+    return mmaps_.empty() ? 0 : mmaps_.front()->size();
 }
 
 void HydroXLModel::adviseResidency(bool full_prefetch) const noexcept {
-    if (mmap_) {
-        mmap_->adviseForResidency(full_prefetch);
-    }
+    for (const auto& m : mmaps_) m->adviseForResidency(full_prefetch);
 }
 
 bool HydroXLModel::embedToken(uint32_t token_id, float* out_embd) const noexcept {
@@ -187,196 +186,7 @@ bool HydroXLModel::embedToken(uint32_t token_id, float* out_embd) const noexcept
 // Load hyperparameters from GGUF metadata
 // ---------------------------------------------------------------------------
 bool HydroXLModel::loadHParams(GGUFLoader& gguf) {
-    hparams_ = Qwen2HParams{};
-
-    std::string raw_arch = gguf.kvString("general.architecture", "");
-    std::string arch = raw_arch.empty() ? "qwen2" : raw_arch;
-
-    ModelArch parsed_arch = parse_model_arch(arch);
-    if (parsed_arch == ModelArch::UNKNOWN) {
-        last_error_ = "Unsupported architecture '" + arch +
-                      "' (supported: llama, mistral, mistral3, qwen2, qwen3, qwen3moe, phi3, gemma, gemma2)";
-        return false;
-    }
-
-    hparams_.arch      = parsed_arch;
-    hparams_.arch_name = arch;
-
-    // Canonical metadata prefix per architecture family
-    std::string primary_prefix = arch;
-    if (arch == "qwen2_vl") primary_prefix = "qwen2";
-
-    auto kvU32 = [&](const std::string& suffix, uint32_t def) -> uint32_t {
-        std::string k1 = primary_prefix + "." + suffix;
-        if (gguf.kv(k1)) return gguf.kvUInt32(k1, def);
-        if (arch != primary_prefix) {
-            std::string k2 = arch + "." + suffix;
-            if (gguf.kv(k2)) return gguf.kvUInt32(k2, def);
-        }
-        if (parsed_arch == ModelArch::MISTRAL) {
-            if (gguf.kv("mistral." + suffix))  return gguf.kvUInt32("mistral." + suffix, def);
-            if (gguf.kv("mistral3." + suffix)) return gguf.kvUInt32("mistral3." + suffix, def);
-            if (gguf.kv("llama." + suffix))    return gguf.kvUInt32("llama." + suffix, def);
-        }
-        if (parsed_arch == ModelArch::PHI3) {
-            if (gguf.kv("phi3." + suffix)) return gguf.kvUInt32("phi3." + suffix, def);
-            if (gguf.kv("phi2." + suffix)) return gguf.kvUInt32("phi2." + suffix, def);
-        }
-        return def;
-    };
-
-    auto kvF32 = [&](const std::string& suffix, float def) -> float {
-        std::string k1 = primary_prefix + "." + suffix;
-        if (gguf.kv(k1)) return gguf.kvFloat(k1, def);
-        if (arch != primary_prefix) {
-            std::string k2 = arch + "." + suffix;
-            if (gguf.kv(k2)) return gguf.kvFloat(k2, def);
-        }
-        if (parsed_arch == ModelArch::MISTRAL) {
-            if (gguf.kv("mistral." + suffix))  return gguf.kvFloat("mistral." + suffix, def);
-            if (gguf.kv("mistral3." + suffix)) return gguf.kvFloat("mistral3." + suffix, def);
-            if (gguf.kv("llama." + suffix))    return gguf.kvFloat("llama." + suffix, def);
-        }
-        if (parsed_arch == ModelArch::PHI3) {
-            if (gguf.kv("phi3." + suffix)) return gguf.kvFloat("phi3." + suffix, def);
-            if (gguf.kv("phi2." + suffix)) return gguf.kvFloat("phi2." + suffix, def);
-        }
-        return def;
-    };
-
-    // Determine vocab_size from explicit metadata, tokenizer array, or token_embd tensor shape
-    hparams_.vocab_size = gguf.kvUInt32("llm.vocab_size", 0);
-    if (hparams_.vocab_size == 0) {
-        hparams_.vocab_size = kvU32("vocab_size", 0);
-    }
-    if (hparams_.vocab_size == 0) {
-        if (const auto* tok_desc = gguf.findTensor("token_embd.weight")) {
-            if (tok_desc->shape.size() >= 2) {
-                hparams_.vocab_size = static_cast<uint32_t>(tok_desc->shape[1]);
-            }
-        }
-    }
-    if (hparams_.vocab_size == 0) {
-        auto toks = gguf.kvStringArray("tokenizer.ggml.tokens");
-        if (!toks.empty()) {
-            hparams_.vocab_size = static_cast<uint32_t>(toks.size());
-        }
-    }
-    if (hparams_.vocab_size == 0 && parsed_arch == ModelArch::QWEN2) {
-        hparams_.vocab_size = 151936;
-    }
-
-    // Core dimensions (preserve Qwen2 fallback defaults when arch is qwen2 and keys are omitted)
-    const bool is_qwen_fallback = (parsed_arch == ModelArch::QWEN2);
-    hparams_.n_embd     = kvU32("embedding_length",         is_qwen_fallback ? 896u   : 0u);
-    hparams_.n_heads    = kvU32("attention.head_count",     is_qwen_fallback ? 14u    : 0u);
-    hparams_.n_kv_heads = kvU32("attention.head_count_kv",  is_qwen_fallback ? 2u     : hparams_.n_heads);
-    hparams_.n_layers   = kvU32("block_count",              is_qwen_fallback ? 24u    : 0u);
-    hparams_.n_ff       = kvU32("feed_forward_length",      is_qwen_fallback ? 4864u  : 0u);
-    hparams_.n_ctx_max  = kvU32("context_length",           is_qwen_fallback ? 32768u : 4096u);
-
-    // Architecture-specific default norms, RoPE, and activations
-    float default_eps       = 1e-6f;
-    float default_rope_base = 10000.0f;
-
-    switch (parsed_arch) {
-        case ModelArch::LLAMA:
-            hparams_.rope_type       = RoPEType::NORM;
-            hparams_.ffn_activation  = FFNActivation::SWIGLU;
-            hparams_.embedding_scale = 1.0f;
-            default_eps              = 1e-5f;
-            default_rope_base        = 10000.0f;
-            break;
-        case ModelArch::MISTRAL:
-            hparams_.rope_type       = RoPEType::NORM;
-            hparams_.ffn_activation  = FFNActivation::SWIGLU;
-            hparams_.embedding_scale = 1.0f;
-            default_eps              = 1e-5f;
-            default_rope_base        = 10000.0f;
-            hparams_.sliding_window  = kvU32("attention.sliding_window", 0);
-            break;
-        case ModelArch::QWEN2:
-            hparams_.rope_type       = RoPEType::NEOX;
-            hparams_.ffn_activation  = FFNActivation::SWIGLU;
-            hparams_.embedding_scale = 1.0f;
-            default_eps              = 1e-6f;
-            default_rope_base        = 1000000.0f;
-            break;
-        case ModelArch::QWEN3:
-            hparams_.rope_type       = RoPEType::NEOX;
-            hparams_.ffn_activation  = FFNActivation::SWIGLU;
-            hparams_.embedding_scale = 1.0f;
-            hparams_.has_qk_norm     = true;
-            default_eps              = 1e-6f;
-            default_rope_base        = 1000000.0f;
-            break;
-        case ModelArch::QWEN3MOE:
-            hparams_.rope_type            = RoPEType::NEOX;
-            hparams_.ffn_activation       = FFNActivation::SWIGLU;
-            hparams_.embedding_scale      = 1.0f;
-            hparams_.has_qk_norm          = true;
-            hparams_.is_moe               = true;
-            hparams_.norm_expert_weights  = true;
-            hparams_.n_experts            = kvU32("expert_count", 0);
-            hparams_.n_experts_used       = kvU32("expert_used_count", 0);
-            hparams_.n_ff_exp             = kvU32("expert_feed_forward_length", 0);
-            hparams_.expert_weights_scale = kvF32("expert_weights_scale", 1.0f);
-            if (hparams_.expert_weights_scale == 0.0f) hparams_.expert_weights_scale = 1.0f;
-            if (hparams_.n_ff == 0) hparams_.n_ff = hparams_.n_ff_exp;
-            default_eps                   = 1e-6f;
-            default_rope_base             = 1000000.0f;
-            break;
-        case ModelArch::PHI3:
-            hparams_.rope_type       = RoPEType::NEOX;
-            hparams_.ffn_activation  = FFNActivation::SWIGLU;
-            hparams_.embedding_scale = 1.0f;
-            default_eps              = 1e-5f;
-            default_rope_base        = 10000.0f;
-            hparams_.sliding_window  = kvU32("attention.sliding_window", 0);
-            break;
-        case ModelArch::GEMMA:
-            hparams_.rope_type       = RoPEType::NEOX;
-            hparams_.ffn_activation  = FFNActivation::GEGLU;
-            hparams_.embedding_scale = std::sqrt(static_cast<float>(hparams_.n_embd));
-            default_eps              = 1e-6f;
-            default_rope_base        = 10000.0f;
-            break;
-        case ModelArch::GEMMA2:
-            hparams_.rope_type           = RoPEType::NEOX;
-            hparams_.ffn_activation      = FFNActivation::GEGLU;
-            hparams_.embedding_scale     = std::sqrt(static_cast<float>(hparams_.n_embd));
-            default_eps                  = 1e-6f;
-            default_rope_base            = 10000.0f;
-            hparams_.attn_logit_softcap  = kvF32("attn_logit_softcapping", 0.0f);
-            hparams_.final_logit_softcap = kvF32("final_logit_softcapping", 0.0f);
-            hparams_.sliding_window      = kvU32("attention.sliding_window", 0);
-            break;
-        default:
-            break;
-    }
-
-    hparams_.rms_norm_eps   = kvF32("attention.layer_norm_rms_epsilon", default_eps);
-    hparams_.rope_freq_base = kvF32("rope.freq_base", default_rope_base);
-
-    float scaling_factor = kvF32("rope.scaling.factor", 0.0f);
-    if (scaling_factor <= 0.0f) {
-        scaling_factor = kvF32("rope.scale_linear", 0.0f);
-    }
-    hparams_.rope_freq_scale = (scaling_factor > 0.0f) ? (1.0f / scaling_factor) : 1.0f;
-
-    uint32_t default_head_dim = (hparams_.n_heads > 0) ? (hparams_.n_embd / hparams_.n_heads) : 0;
-    hparams_.n_head_dim = kvU32("attention.key_length", default_head_dim);
-    hparams_.n_rope_dim = kvU32("rope.dimension_count", hparams_.n_head_dim);
-    if (hparams_.n_rope_dim == 0 || hparams_.n_rope_dim > hparams_.n_head_dim) {
-        hparams_.n_rope_dim = hparams_.n_head_dim;
-    }
-
-    if (!hparams_.isValid() || hparams_.n_head_dim == 0 || hparams_.n_rope_dim % 2 != 0) {
-        last_error_ = "Invalid hyperparameters for architecture '" + arch + "'";
-        return false;
-    }
-
-    return true;
+    return parseModelHParams(gguf, hparams_, last_error_);
 }
 
 // ---------------------------------------------------------------------------
@@ -466,7 +276,8 @@ bool HydroXLModel::mapQuantView(GGUFLoader& gguf, const std::string& name,
     out = QuantTensorView{};
     const GGUFTensorDesc* desc = gguf.findTensor(name);
     if (!desc) return false;
-    if (!mmap_ || !mmap_->data()) {
+    const MmapRegion* map = desc->shard < mmaps_.size() ? mmaps_[desc->shard].get() : nullptr;
+    if (!map || !map->data()) {
         last_error_ = "Memory map unavailable while binding tensor '" + name + "'";
         return false;
     }
@@ -509,12 +320,13 @@ bool HydroXLModel::mapQuantView(GGUFLoader& gguf, const std::string& name,
                       " < expected " + std::to_string(min_bytes);
         return false;
     }
-    const uint64_t file_off = gguf.dataOffset() + desc->offset;
-    if (file_off > mmap_->size() || min_bytes > mmap_->size() - file_off) {
+    const uint64_t file_off = gguf.tensorFileOffset(*desc);
+    if (file_off > map->size() || min_bytes > map->size() - file_off) {
         last_error_ = "Tensor '" + name + "' out of mapped file bounds";
         return false;
     }
-    out.data        = mmap_->data() + file_off;
+    out.data        = map->data() + file_off;
+    out.shard       = desc->shard;
     out.file_offset = file_off;
     out.n_bytes     = desc->n_bytes;
     out.row_bytes   = row_bytes;
@@ -523,6 +335,25 @@ bool HydroXLModel::mapQuantView(GGUFLoader& gguf, const std::string& name,
     out.cols        = expected_cols;
     out.n_slices    = expected_slices;
     out.type        = desc->type;
+    return true;
+}
+
+bool HydroXLModel::loadGatedDeltaLayer(GGUFLoader& gguf, const std::string& prefix, Qwen2LayerWeights& w) {
+    const auto& hp = hparams_;
+    const uint32_t kd = hp.gdn_k_heads * hp.gdn_head_dim, vd = hp.gdn_v_heads * hp.gdn_head_dim;
+    // MoE models always stay memory-mapped, so only the views are needed.
+    auto fail = [&](const char* name) {
+        if (last_error_.empty()) last_error_ = "Missing required tensor '" + prefix + name + "'";
+        return false;
+    };
+    if (!mapQuantView(gguf, prefix + "attn_qkv.weight", 2 * kd + vd, hp.n_embd, 1, w.gdn_qkv_view)) return fail("attn_qkv.weight");
+    if (!mapQuantView(gguf, prefix + "attn_gate.weight", vd, hp.n_embd, 1, w.gdn_gate_view)) return fail("attn_gate.weight");
+    if (!mapQuantView(gguf, prefix + "ssm_ba.weight", 2 * hp.gdn_v_heads, hp.n_embd, 1, w.gdn_ba_view)) return fail("ssm_ba.weight");
+    if (!mapQuantView(gguf, prefix + "ssm_out.weight", hp.n_embd, vd, 1, w.gdn_out_view)) return fail("ssm_out.weight");
+    if (!loadTensor(gguf, prefix + "ssm_conv1d.weight", static_cast<uint64_t>(2 * kd + vd) * hp.gdn_conv, w.gdn_conv)) return fail("ssm_conv1d.weight");
+    if (!loadTensor(gguf, prefix + "ssm_a", hp.gdn_v_heads, w.gdn_a)) return fail("ssm_a");
+    if (!loadTensor(gguf, prefix + "ssm_dt.bias", hp.gdn_v_heads, w.gdn_dt)) return fail("ssm_dt.bias");
+    if (!loadTensor(gguf, prefix + "ssm_norm.weight", hp.gdn_head_dim, w.gdn_norm)) return fail("ssm_norm.weight");
     return true;
 }
 
@@ -542,7 +373,7 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
     tok_embd_view_ = QuantTensorView{};
     lm_head_view_  = QuantTensorView{};
     layers_.clear();
-    mmap_.reset();
+    mmaps_.clear();
 
     if (!std::filesystem::exists(path)) {
         last_error_ = "Model file not found: " + path;
@@ -557,13 +388,22 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
 
     if (!loadHParams(gguf)) return false;
 
-    auto region = std::make_shared<MmapRegion>();
-    std::string mmap_err;
-    if (!region->open(path, mmap_err)) {
-        last_error_ = mmap_err;
+    if (const std::string extra = firstUnhandledTensor(gguf, hparams_); !extra.empty()) {
+        last_error_ = "Tensor '" + extra + "' is not used by the '" + hparams_.arch_name +
+                      "' graph; running without it would give wrong output";
         return false;
     }
-    mmap_ = region;
+
+    for (uint32_t i = 0; i < gguf.shardCount(); ++i) {
+        auto region = std::make_shared<MmapRegion>();
+        std::string mmap_err;
+        if (!region->open(gguf.shardPath(i), mmap_err)) {
+            last_error_ = mmap_err;
+            mmaps_.clear();
+            return false;
+        }
+        mmaps_.push_back(std::move(region));
+    }
 
     const auto& hp = hparams_;
     uint32_t head_dim = hp.n_head_dim;
@@ -575,7 +415,7 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
                                 (gguf.fileSize() >= kLargeModelMmapThresholdBytes);
     quantized_mmap_ = use_quant_mmap;
     if (use_quant_mmap) {
-        memory_bytes_ += mmap_->size();
+        memory_bytes_ += static_cast<size_t>(gguf.fileSize());
     }
 
     auto loadMatrix = [&](const std::string& name, uint32_t rows, uint32_t cols,
@@ -623,6 +463,8 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
     }
 
     // --- Transformer layers ---
+    const std::string ffn_norm_name = ArchRegistry::instance().find(hp.arch_name)->ffn_norm_tensor;
+    const bool post_attn_norm_is_ffn_norm = ffn_norm_name == "post_attention_norm.weight";
     layers_.resize(hp.n_layers);
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
         std::string prefix = "blk." + std::to_string(l) + ".";
@@ -633,11 +475,14 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
             if (last_error_.empty()) last_error_ = "Missing " + prefix + "attn_norm.weight";
             return false;
         }
-        if (!loadTensor(gguf, prefix + "ffn_norm.weight", hp.n_embd, w.ffn_norm)) {
-            if (last_error_.empty()) last_error_ = "Missing " + prefix + "ffn_norm.weight";
+        if (!loadTensor(gguf, prefix + ffn_norm_name, hp.n_embd, w.ffn_norm)) {
+            if (last_error_.empty()) last_error_ = "Missing " + prefix + ffn_norm_name;
             return false;
         }
 
+        if (hp.isRecurrentLayer(l)) {
+            if (!loadGatedDeltaLayer(gguf, prefix, w)) return false;
+        } else {
         // Qwen3 / Qwen3-MoE per-head QK RMSNorm (optional unless arch has_qk_norm)
         if (gguf.findTensor(prefix + "attn_q_norm.weight")) {
             if (!loadTensor(gguf, prefix + "attn_q_norm.weight", head_dim, w.attn_q_norm)) {
@@ -657,7 +502,7 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
         }
 
         // Optional Gemma 2 post-attention and post-FFN norms
-        if (gguf.findTensor(prefix + "post_attention_norm.weight")) {
+        if (!post_attn_norm_is_ffn_norm && gguf.findTensor(prefix + "post_attention_norm.weight")) {
             if (!loadTensor(gguf, prefix + "post_attention_norm.weight", hp.n_embd, w.post_attn_norm)) {
                 return false;
             }
@@ -670,10 +515,12 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
 
         // QKV projections (separate attn_q/k/v OR fused attn_qkv as in Phi-3)
         uint32_t q_rows  = hp.n_heads    * head_dim;
+        // The hybrid graph's query projection also yields the output gate.
+        const uint32_t q_proj_rows = hp.graph == GraphKind::GATED_DELTA_HYBRID ? 2 * q_rows : q_rows;
         uint32_t kv_rows = hp.n_kv_heads * head_dim;
 
         if (gguf.findTensor(prefix + "attn_q.weight")) {
-            if (!loadMatrix(prefix + "attn_q.weight", q_rows,  hp.n_embd, w.attn_q_view, w.attn_q)) return false;
+            if (!loadMatrix(prefix + "attn_q.weight", q_proj_rows, hp.n_embd, w.attn_q_view, w.attn_q)) return false;
             if (!loadMatrix(prefix + "attn_k.weight", kv_rows, hp.n_embd, w.attn_k_view, w.attn_k)) return false;
             if (!loadMatrix(prefix + "attn_v.weight", kv_rows, hp.n_embd, w.attn_v_view, w.attn_v)) return false;
         } else if (gguf.findTensor(prefix + "attn_qkv.weight")) {
@@ -726,6 +573,8 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
             }
         }
 
+        } // attention layer
+
         // FFN projections: MoE packed experts vs Dense SwiGLU/GeGLU
         if (hp.is_moe) {
             uint64_t router_elems = static_cast<uint64_t>(hp.n_experts) * hp.n_embd;
@@ -747,6 +596,18 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
                               hp.n_embd, hp.n_ff_exp, hp.n_experts, w.ffn_down_exps_view)) {
                 if (last_error_.empty()) last_error_ = "Missing " + prefix + "ffn_down_exps.weight";
                 return false;
+            }
+            if (hp.n_ff_shexp > 0) {
+                if (!loadMatrix(prefix + "ffn_gate_shexp.weight", hp.n_ff_shexp, hp.n_embd, w.shexp_gate_view, w.shexp_gate) ||
+                    !loadMatrix(prefix + "ffn_up_shexp.weight", hp.n_ff_shexp, hp.n_embd, w.shexp_up_view, w.shexp_up) ||
+                    !loadMatrix(prefix + "ffn_down_shexp.weight", hp.n_embd, hp.n_ff_shexp, w.shexp_down_view, w.shexp_down)) {
+                    return false;
+                }
+                if (hp.shexp_gated &&
+                    !loadTensor(gguf, prefix + "ffn_gate_inp_shexp.weight", hp.n_embd, w.shexp_gate_inp)) {
+                    if (last_error_.empty()) last_error_ = "Missing " + prefix + "ffn_gate_inp_shexp.weight";
+                    return false;
+                }
             }
         } else {
             if (gguf.findTensor(prefix + "ffn_gate.weight")) {
@@ -783,7 +644,7 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
             }
         }
 
-        if (!w.isComplete(hp.is_moe)) {
+        if (!w.isComplete(hp.is_moe, hp.isRecurrentLayer(l))) {
             last_error_ = "Layer " + std::to_string(l) + " is incomplete after loading";
             return false;
         }
@@ -811,7 +672,7 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
             w.ffn_up_exps_view   = QuantTensorView{};
             w.ffn_down_exps_view = QuantTensorView{};
         }
-        mmap_.reset();
+        mmaps_.clear();
     }
 
     loaded_ = true;

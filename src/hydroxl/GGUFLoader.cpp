@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 
 namespace agr {
@@ -18,7 +19,108 @@ static constexpr uint32_t GGUF_VER_MIN = 2;
 static constexpr uint32_t GGUF_VER_MAX = 3;
 static constexpr uint32_t GGUF_DEFAULT_ALIGN = 32;
 
+namespace {
+
+// Splits "<prefix>-00002-of-00005.gguf" into prefix, 2 and 5.
+bool parseShardName(const std::string& path, std::string& prefix, uint32_t& no, uint32_t& count) {
+    static const char kTail[] = "-00000-of-00000.gguf";
+    constexpr size_t n = sizeof(kTail) - 1;
+    if (path.size() <= n) return false;
+    const std::string tail = path.substr(path.size() - n);
+    for (size_t i = 0; i < n; ++i) {
+        const bool digit = tail[i] >= '0' && tail[i] <= '9';
+        if (kTail[i] == '0' ? !digit : tail[i] != kTail[i]) return false;
+    }
+    prefix = path.substr(0, path.size() - n);
+    no     = static_cast<uint32_t>(std::stoul(tail.substr(1, 5)));
+    count  = static_cast<uint32_t>(std::stoul(tail.substr(10, 5)));
+    return no >= 1 && count >= 1 && no <= count;
+}
+
+std::string shardName(const std::string& prefix, uint32_t no, uint32_t count) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "-%05u-of-%05u.gguf", no, count);
+    return prefix + buf;
+}
+
+} // namespace
+
 bool GGUFLoader::open(const std::string& path) {
+    std::string prefix;
+    uint32_t no = 0, count = 0;
+    std::string first = path;
+    if (parseShardName(path, prefix, no, count) && no != 1) {
+        // Metadata lives in the first shard, whichever one the caller named.
+        first = shardName(prefix, 1, count);
+        std::ifstream probe(first, std::ios::binary);
+        std::ifstream given(path, std::ios::binary);
+        if (given.is_open() && !probe.is_open()) {
+            last_error_ = "Missing GGUF shard 1 of " + std::to_string(count) + ": " + first;
+            return false;
+        }
+        if (!given.is_open()) first = path;  // report the path the caller used
+    }
+    if (!openSingle(first)) return false;
+    if (!openShards()) {
+        open_ = false;
+        return false;
+    }
+    tensor_index_.reserve(tensors_.size());
+    for (size_t i = 0; i < tensors_.size(); ++i) tensor_index_.emplace(tensors_[i].name, i);
+    return true;
+}
+
+bool GGUFLoader::openShards() {
+    const uint32_t count = kvUInt32("split.count", 0);
+    if (count <= 1) return true;
+    std::string prefix;
+    uint32_t no = 0, name_count = 0;
+    if (!parseShardName(path_, prefix, no, name_count) || name_count != count) {
+        last_error_ = "Missing GGUF shard: metadata declares " + std::to_string(count) +
+                      " shards but the file is not named <prefix>-00001-of-NNNNN.gguf: " + path_;
+        return false;
+    }
+    if (kvUInt32("split.no", 0) != 0) {
+        last_error_ = "GGUF shard order mismatch: " + path_ + " is not the first shard";
+        return false;
+    }
+    std::string missing;
+    for (uint32_t i = 2; i <= count; ++i) {
+        const std::string p = shardName(prefix, i, count);
+        if (!std::ifstream(p, std::ios::binary).is_open()) missing += (missing.empty() ? "" : ", ") + p;
+    }
+    if (!missing.empty()) {
+        last_error_ = "Missing GGUF shard(s) of " + std::to_string(count) + ": " + missing;
+        return false;
+    }
+    for (uint32_t i = 2; i <= count; ++i) {
+        auto s = std::make_unique<GGUFLoader>();
+        const std::string p = shardName(prefix, i, count);
+        if (!s->openSingle(p)) {
+            last_error_ = s->lastError() + " (shard " + std::to_string(i) + " of " + std::to_string(count) + ")";
+            return false;
+        }
+        if (s->kvUInt32("split.no", UINT32_MAX) != i - 1 || s->kvUInt32("split.count", 0) != count) {
+            last_error_ = "GGUF shard order mismatch: " + p + " does not declare itself shard " + std::to_string(i);
+            return false;
+        }
+        for (auto t : s->tensors_) {
+            t.shard = i - 1;
+            tensors_.push_back(std::move(t));
+        }
+        s->tensors_.clear();
+        extra_shards_.push_back(std::move(s));
+    }
+    const uint32_t declared = kvUInt32("split.tensors.count", 0);
+    if (declared != 0 && declared != tensors_.size()) {
+        last_error_ = "GGUF shards hold " + std::to_string(tensors_.size()) + " tensors but split.tensors.count is " +
+                      std::to_string(declared);
+        return false;
+    }
+    return true;
+}
+
+bool GGUFLoader::openSingle(const std::string& path) {
     path_ = path;
     file_.open(path, std::ios::binary);
     if (!file_.is_open()) {
@@ -438,15 +540,19 @@ std::vector<std::string> GGUFLoader::kvStringArray(const std::string& key) const
 }
 
 const GGUFTensorDesc* GGUFLoader::findTensor(const std::string& name) const {
-    for (const auto& t : tensors_) {
-        if (t.name == name) return &t;
-    }
-    return nullptr;
+    auto it = tensor_index_.find(name);
+    return it == tensor_index_.end() ? nullptr : &tensors_[it->second];
 }
 
 bool GGUFLoader::readTensorData(const GGUFTensorDesc& desc,
                                  void* dst, uint64_t max_bytes) const {
     if (!open_) { return false; }
+    if (desc.shard != 0) {
+        if (desc.shard >= shardCount()) return false;
+        GGUFTensorDesc local = desc;
+        local.shard = 0;
+        return shard(desc.shard).readTensorData(local, dst, max_bytes);
+    }
     if (desc.n_bytes == 0 || !dst) return false;
     if (desc.n_bytes > max_bytes) return false;
 

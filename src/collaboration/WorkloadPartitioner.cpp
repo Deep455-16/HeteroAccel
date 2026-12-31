@@ -2,6 +2,8 @@
 // Query Understanding, Task Decomposition, and Dynamic Workload Partitioning.
 
 #include "collaboration/WorkloadPartitioner.h"
+
+#include "hydroxl/ArchRegistry.h"
 #include "execution/ExecutionGraph.h"
 #include "generation/GenerationBudget.h"
 #include "generation/PromptTemplates.h"
@@ -32,16 +34,13 @@ bool hasAnyKeyword(const std::string& lower, std::initializer_list<const char*> 
 }
 
 bool hydroxlSupportsArch(const std::string& arch_raw) {
+    return arch_raw.empty() || hydroxl::ArchRegistry::instance().find(toLower(arch_raw)) != nullptr;
+}
+
+bool hydroxlSupportsArchOnGpu(const std::string& arch_raw, bool vulkan) {
     if (arch_raw.empty()) return true;
-    std::string a = toLower(arch_raw);
-    static const char* kSupported[] = {
-        "llama", "qwen2", "qwen2_vl", "qwen3", "qwen3moe", "mistral", "mistral3",
-        "phi", "phi2", "phi3", "gemma", "gemma2"
-    };
-    for (const char* s : kSupported) {
-        if (a == s) return true;
-    }
-    return false;
+    const auto* d = hydroxl::ArchRegistry::instance().find(toLower(arch_raw));
+    return d && hydroxl::archHasGpuGraph(*d, vulkan);
 }
 
 bool hydroxlSupportsVulkanQuant(int quant_type) {
@@ -230,6 +229,7 @@ HardwareBackend WorkloadPartitioner::selectHardwareBackendForEngine(
             orchestration::HardwareDetector::metal_inference_compiled() &&
             hw.has_metal() &&
             hydroxlSupportsMetalQuant(model_profile.quant_type) &&
+            hydroxlSupportsArchOnGpu(model_profile.arch, /*vulkan=*/false) &&
             !gpu_already_claimed_in_wave) {
             const auto* mgpu = hw.best_metal_gpu();
             size_t vram = mgpu ? mgpu->vram_bytes : 0;
@@ -242,6 +242,7 @@ HardwareBackend WorkloadPartitioner::selectHardwareBackendForEngine(
         }
         if (!force_cpu && !prefer_cuda && !prefer_metal && hw.has_vulkan() &&
             hydroxlSupportsVulkanQuant(model_profile.quant_type) &&
+            hydroxlSupportsArchOnGpu(model_profile.arch, /*vulkan=*/true) &&
             !gpu_already_claimed_in_wave) {
             const auto* gpu = hw.best_gpu();
             size_t vram = gpu ? gpu->vram_bytes : 0;
