@@ -1,0 +1,29 @@
+{
+  "timestamp": "20270101_010058",
+  "model": "/Users/apple/Downloads/heteroaccel-main/models/Qwen3-Coder-Next-Q4_1/Qwen_Qwen3-Coder-Next-Q4_1/Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf",
+  "prompt": "Explain heterogeneous Mixture-of-Experts inference.",
+  "n_ctx": 2048,
+  "max_tokens": 32,
+  "warmup_runs": 1,
+  "measured_runs": 3,
+  "results": [
+    {
+      "backend": "hydroxl_cpu",
+      "device_name": "CPU",
+      "gpu_used": false,
+      "prefill_tps_median": 5.6507,
+      "prefill_tps_mean": 5.7182,
+      "decode_tps_median": 5.3208,
+      "decode_tps_mean": 5.3919,
+      "decode_tps_stddev": 0.1328,
+      "decode_tps_min": 5.3098,
+      "decode_tps_max": 5.5451,
+      "ttft_ms_median": 1769.9568,
+      "ms_per_token_median": 187.9426,
+      "peak_rss_bytes": 12484952064,
+      "memory_pressure": "NORMAL",
+      "swap_delta_bytes": 0,
+      "raw_log": ".hydroxl/logs/bench_hydroxl_cpu_20270101_010058.log"
+    }
+  ]
+}

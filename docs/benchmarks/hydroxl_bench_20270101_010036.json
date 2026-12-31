@@ -1,0 +1,29 @@
+{
+  "timestamp": "20270101_010036",
+  "model": "/Users/apple/Downloads/HeteroAccel-main/models/Qwen3-Coder-Next-Q4_1/Qwen_Qwen3-Coder-Next-Q4_1/Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf",
+  "prompt": "Summarise the causes of World War I.",
+  "n_ctx": 2048,
+  "max_tokens": 64,
+  "warmup_runs": 0,
+  "measured_runs": 1,
+  "results": [
+    {
+      "backend": "hydroxl_cpu",
+      "device_name": "CPU",
+      "gpu_used": false,
+      "prefill_tps_median": 11.2780,
+      "prefill_tps_mean": 11.2780,
+      "decode_tps_median": 17.5729,
+      "decode_tps_mean": 17.5729,
+      "decode_tps_stddev": 0.0000,
+      "decode_tps_min": 17.5729,
+      "decode_tps_max": 17.5729,
+      "ttft_ms_median": 886.8616,
+      "ms_per_token_median": 56.9058,
+      "peak_rss_bytes": 14428635136,
+      "memory_pressure": "NORMAL",
+      "swap_delta_bytes": 0,
+      "raw_log": ".hydroxl/logs/bench_hydroxl_cpu_20270101_010036.log"
+    }
+  ]
+}

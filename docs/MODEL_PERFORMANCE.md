@@ -1,6 +1,6 @@
 # Performance by model
 
-Measured on an Apple M5 Pro (5 + 10 cores, 24 GB unified memory, macOS 26.5), greedy decoding, context 2048, on 31 December 2026 and 1 January 2027. Only models that were actually run are listed. "Before" is commit `f40fd8e`.
+Measured on an Apple M5 Pro (5 + 10 cores, 24 GB unified memory, macOS 26.5), greedy decoding, context 2048, on 31 December 2026 and 1 January 2027. Only models that were actually run are listed. "Before" is commit `f40fd8e`, "after" is `b1c4b12`. Raw results: [benchmarks/README.md](benchmarks/README.md).
 
 ## Qwen3-Coder-Next 80B Q4_1, hydroxl_cpu
 
@@ -8,17 +8,17 @@ Measured on an Apple M5 Pro (5 + 10 cores, 24 GB unified memory, macOS 26.5), gr
 
 | Metric | Before | After |
 |---|---|---|
-| Decode, new prompts (tok/s) | 3.3 / 3.6 | **19.1 / 20.2** |
-| Decode, repeated prompt (tok/s) | 5.04 | **45.68** |
-| Prefill, repeated prompt (tok/s) | 5.78 | **64.51** |
-| First token, repeated prompt (ms) | 1731 | **155** |
-| Peak resident memory (GiB) | 11.64 | 11.62 |
+| Decode, new prompts (tok/s) | 3.40 | **19.32 / 19.57** |
+| Decode, repeated prompt (tok/s) | 5.32 | **42.01** |
+| Prefill, repeated prompt (tok/s) | 5.65 | **57.44** |
+| First token, repeated prompt (ms) | 1770 | **174** |
+| Peak resident memory, repeated prompt (GiB) | 11.63 | 11.64 |
 | Swap used by the run | 0 | 0 |
 | GPU used | no | no |
 | Same top token as llama.cpp | 29/29 | 29/29 |
 
-- *New prompts*: harmonic mean over four different prompts, 64 tokens each, one run each, repeated twice. Together they need more experts than the file cache holds. **This is the number to expect in use.** A 1024-token coding answer in the chat ran at 16.2 tok/s.
-- *Repeated prompt*: 32 tokens, one warm-up, median of 3 runs before and 5 after. All experts are already in memory.
+- *New prompts*: harmonic mean over four different prompts, 64 tokens each, one run each. The "after" pass was done twice. Together they need more experts than the file cache holds. **This is the number to expect in use.** A 1024-token coding answer in the chat ran at 16.2 tok/s.
+- *Repeated prompt*: 32 tokens, one warm-up, median of 3 runs before and 5 after. Most experts are already in memory. A 256-token answer to a repeated prompt ran at 25.33 tok/s.
 
 ### What was slow
 
@@ -59,8 +59,8 @@ Reproduce with `test_arch_parity <model.gguf> 96`.
 
 | Metric | Before | After |
 |---|---|---|
-| Metal decode, 256 tokens (tok/s) | 100.97 | 100.35 |
-| Metal decode, 1024 tokens (tok/s) | 95.37 | 95.34 |
+| Metal decode, 256 tokens (tok/s) | 100.97 | 100.57 |
+| Metal decode, 1024 tokens (tok/s) | 95.37 | 95.16 |
 | CPU decode, 64 tokens (tok/s) | 76.5 | 75.8 |
 | CPU prefill (tok/s) | 119 | 143 |
 

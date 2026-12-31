@@ -1,0 +1,29 @@
+{
+  "timestamp": "20270101_005847",
+  "model": "/Users/apple/Downloads/HeteroAccel-main/models/Qwen3-Coder-Next-Q4_1/Qwen_Qwen3-Coder-Next-Q4_1/Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf",
+  "prompt": "Explain TCP slow start to a network engineer.",
+  "n_ctx": 2048,
+  "max_tokens": 64,
+  "warmup_runs": 0,
+  "measured_runs": 1,
+  "results": [
+    {
+      "backend": "hydroxl_cpu",
+      "device_name": "CPU",
+      "gpu_used": false,
+      "prefill_tps_median": 1.2331,
+      "prefill_tps_mean": 1.2331,
+      "decode_tps_median": 3.1454,
+      "decode_tps_mean": 3.1454,
+      "decode_tps_stddev": 0.0000,
+      "decode_tps_min": 3.1454,
+      "decode_tps_max": 3.1454,
+      "ttft_ms_median": 8109.6585,
+      "ms_per_token_median": 317.9275,
+      "peak_rss_bytes": 16339091456,
+      "memory_pressure": "NORMAL",
+      "swap_delta_bytes": 0,
+      "raw_log": ".hydroxl/logs/bench_hydroxl_cpu_20270101_005847.log"
+    }
+  ]
+}

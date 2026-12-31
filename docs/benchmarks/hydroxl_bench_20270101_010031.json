@@ -1,0 +1,29 @@
+{
+  "timestamp": "20270101_010031",
+  "model": "/Users/apple/Downloads/HeteroAccel-main/models/Qwen3-Coder-Next-Q4_1/Qwen_Qwen3-Coder-Next-Q4_1/Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf",
+  "prompt": "Implement quicksort in Rust with comments.",
+  "n_ctx": 2048,
+  "max_tokens": 64,
+  "warmup_runs": 0,
+  "measured_runs": 1,
+  "results": [
+    {
+      "backend": "hydroxl_cpu",
+      "device_name": "CPU",
+      "gpu_used": false,
+      "prefill_tps_median": 12.2989,
+      "prefill_tps_mean": 12.2989,
+      "decode_tps_median": 16.6280,
+      "decode_tps_mean": 16.6280,
+      "decode_tps_stddev": 0.0000,
+      "decode_tps_min": 16.6280,
+      "decode_tps_max": 16.6280,
+      "ttft_ms_median": 650.6528,
+      "ms_per_token_median": 60.1395,
+      "peak_rss_bytes": 15575007232,
+      "memory_pressure": "NORMAL",
+      "swap_delta_bytes": 0,
+      "raw_log": ".hydroxl/logs/bench_hydroxl_cpu_20270101_010031.log"
+    }
+  ]
+}

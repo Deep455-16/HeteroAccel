@@ -1,0 +1,1 @@
+MEASURED run=0 backend=hydroxl_cpu gpu_used=false device="CPU" pp_tps=1.23314 tg_tps=3.14537 ttft_ms=8109.66 out_tok=64 rss=16339091456 pressure=NORMAL swap_delta=0

@@ -28,6 +28,23 @@ This directory preserves machine-readable JSON benchmark evidence for every vali
 
 - **Summary:** decode median **`95.87 tok/s`** (`mean = 95.83 ± 0.11`, `min = 95.64`, `max = 95.89`, `10.43 ms/tok`), prefill median `112.14 tok/s`, TTFT median `89.18 ms`, peak RSS `15.33 GiB`, macOS pressure `NORMAL`, swap delta `0.00 MiB`.
 
+### Re-check at `b1c4b12` (1 January 2027)
+
+| Config | Decode Median | Mean ± Std | Prefill Median | TTFT Median | Pressure | Swap Δ | Artifact |
+|---|---:|---:|---:|---:|---|---:|---|
+| 256-token, 1 + 5 runs | `100.57 tok/s` | `100.57 ± 0.02` | `113.00 tok/s` | `88.49 ms` | `NORMAL` | `0 MiB` | [`20270101_005814`](hydroxl_bench_20270101_005814.json) |
+| 1024-token, one run, no warm-up | `95.16 tok/s` | — | `109.21 tok/s` | `91.57 ms` | `NORMAL` | `0 MiB` | [`20270101_005834`](hydroxl_bench_20270101_005834.json) |
+
+### Qwen3-Coder-Next 80B `Q4_1` on the CPU (`hydroxl_cpu`)
+
+| Test | Tokens | Runs | Before (`f40fd8e`) | After (`b1c4b12`) | Artifacts |
+|---|---:|---|---:|---:|---|
+| **Four new prompts** (harmonic mean) | 64 | 1 per prompt, no warm-up; two passes after | `3.40 tok/s` | **`19.32` / `19.57 tok/s`** | Before: [`20270101_005847`](hydroxl_bench_20270101_005847.json) [`20270101_005915`](hydroxl_bench_20270101_005915.json) [`20270101_005936`](hydroxl_bench_20270101_005936.json) [`20270101_010000`](hydroxl_bench_20270101_010000.json)<br>After: [`20270101_010023`](hydroxl_bench_20270101_010023.json) [`20270101_010027`](hydroxl_bench_20270101_010027.json) [`20270101_010031`](hydroxl_bench_20270101_010031.json) [`20270101_010036`](hydroxl_bench_20270101_010036.json) and [`20270101_010041`](hydroxl_bench_20270101_010041.json) [`20270101_010045`](hydroxl_bench_20270101_010045.json) [`20270101_010049`](hydroxl_bench_20270101_010049.json) [`20270101_010054`](hydroxl_bench_20270101_010054.json) |
+| Repeated prompt (median) | 32 | 1 warm-up + 3 before, + 5 after | `5.32 tok/s` | `42.01 tok/s` | [`20270101_010058`](hydroxl_bench_20270101_010058.json) → [`20270101_010134`](hydroxl_bench_20270101_010134.json) |
+| Repeated prompt, longer answer (median) | 256 | 1 warm-up + 3 | not measured | `25.33 tok/s` | [`20270101_011935`](hydroxl_bench_20270101_011935.json) |
+
+Expect the *new prompts* figure in use. With a repeated prompt the experts it needs are mostly in memory already. All runs: `NORMAL` pressure, `0 MiB` swap, no GPU. Peak RSS was 11.6–15.2 GiB, and 17.5 GiB for the 256-token test.
+
 ---
 
 ## 2. M0 → M2.5 Milestone Progression (`hydroxl_metal`, M5 Pro)
@@ -64,6 +81,39 @@ This directory preserves machine-readable JSON benchmark evidence for every vali
 
 | File | Description |
 |---|---|
+| [`hydroxl_bench_20270101_011935.json`](hydroxl_bench_20270101_011935.json) | Coder-Next 80B, `hydroxl_cpu`, 256 tok, 1+3 runs: `25.33 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_010134.json`](hydroxl_bench_20270101_010134.json) | Coder-Next 80B, `hydroxl_cpu`, 32 tok, 1+5 runs: `42.01 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_010058.json`](hydroxl_bench_20270101_010058.json) | Coder-Next 80B, `hydroxl_cpu`, 32 tok, 1+3 runs: `5.32 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_010054.json`](hydroxl_bench_20270101_010054.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `19.06 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_010049.json`](hydroxl_bench_20270101_010049.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `15.79 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_010045.json`](hydroxl_bench_20270101_010045.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `25.21 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_010041.json`](hydroxl_bench_20270101_010041.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `20.44 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_010036.json`](hydroxl_bench_20270101_010036.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `17.57 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_010031.json`](hydroxl_bench_20270101_010031.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `16.63 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_010027.json`](hydroxl_bench_20270101_010027.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `25.86 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_010023.json`](hydroxl_bench_20270101_010023.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `19.50 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_010000.json`](hydroxl_bench_20270101_010000.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `3.57 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_005936.json`](hydroxl_bench_20270101_005936.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `3.01 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_005915.json`](hydroxl_bench_20270101_005915.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `4.08 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_005847.json`](hydroxl_bench_20270101_005847.json) | Coder-Next 80B, `hydroxl_cpu`, 64 tok, 0+1 runs: `3.15 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_005834.json`](hydroxl_bench_20270101_005834.json) | 30B-A3B, `hydroxl_metal`, 1024 tok, 0+1 runs: `95.16 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_005814.json`](hydroxl_bench_20270101_005814.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `100.57 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_002743.json`](hydroxl_bench_20270101_002743.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `100.34 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20270101_002716.json`](hydroxl_bench_20270101_002716.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `100.08 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20261231_225644.json`](hydroxl_bench_20261231_225644.json) | Coder-Next 80B, `hydroxl_cpu`, 32 tok, 0+1 runs: `3.68 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20261231_220141.json`](hydroxl_bench_20261231_220141.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `100.74 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20261231_165811.json`](hydroxl_bench_20261231_165811.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `98.61 tok/s` median, `WARNING`, `206 MiB` swap |
+| [`hydroxl_bench_20261231_150046.json`](hydroxl_bench_20261231_150046.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `98.89 tok/s` median, `WARNING`, `0 MiB` swap |
+| [`hydroxl_bench_20261231_150018.json`](hydroxl_bench_20261231_150018.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `98.68 tok/s` median, `WARNING`, `41 MiB` swap |
+| [`hydroxl_bench_20261231_140254.json`](hydroxl_bench_20261231_140254.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `100.45 tok/s` median, `WARNING`, `140 MiB` swap |
+| [`hydroxl_bench_20261231_132817.json`](hydroxl_bench_20261231_132817.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `100.61 tok/s` median, `WARNING`, `0 MiB` swap |
+| [`hydroxl_bench_20261231_132735.json`](hydroxl_bench_20261231_132735.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `100.18 tok/s` median, `WARNING`, `156 MiB` swap |
+| [`hydroxl_bench_20261231_120853.json`](hydroxl_bench_20261231_120853.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `100.58 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20261231_115045.json`](hydroxl_bench_20261231_115045.json) | 30B-A3B, `hydroxl_metal`, 1024 tok, 0+1 runs: `76.05 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20261231_115034.json`](hydroxl_bench_20261231_115034.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+2 runs: `95.53 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20261231_113246.json`](hydroxl_bench_20261231_113246.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `95.90 tok/s` median, `NORMAL`, `0 MiB` swap |
+| [`hydroxl_bench_20261231_103054.json`](hydroxl_bench_20261231_103054.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `96.14 tok/s` median, `WARNING`, `256 MiB` swap |
+| [`hydroxl_bench_20261231_004135.json`](hydroxl_bench_20261231_004135.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `95.39 tok/s` median, `WARNING`, `0 MiB` swap |
 | [`hydroxl_bench_20261231_120932.json`](hydroxl_bench_20261231_120932.json) | **Latest verified M2.5 256-tok 5-run baseline (`100.97 tok/s`, `NORMAL`, `0 MiB` swap Δ)** |
 | [`hydroxl_bench_20261231_121026.json`](hydroxl_bench_20261231_121026.json) | **Latest verified M2.5 1024-tok 5-run baseline (`95.37 tok/s`, `NORMAL`, `0 MiB` swap Δ)** |
 | [`hydroxl_bench_20261231_115829.json`](hydroxl_bench_20261231_115829.json) | Post-change FlashDecoding 256-tok run under `WARNING` pressure (`99.77 tok/s`) |

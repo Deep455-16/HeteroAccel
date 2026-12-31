@@ -23,7 +23,9 @@ HeteroAccel is a unified, hardware-adaptive, collaborative multi-engine inferenc
 <img src="docs/pipeline.svg" alt="Pipeline: detect, check, plan, execute, fall back safely" width="100%">
 
 > [!IMPORTANT]
-> **M2.5 Release Status (HEAD `bf6c48a`):** On **Apple M5 Pro (`24 GiB` unified memory, Metal)** running **`Qwen3-30B-A3B-IQ4_XS.gguf`** (`15.33 GiB`, `n_ctx=2048`, greedy), native **HydroXL Metal (`hydroxl_metal`)** achieves **`100.97 tok/s` median** at 256 tokens (`mean 100.94 ± 0.07`, `NORMAL` pressure, `0 MiB` additional swap, **`+31.54%`** above M0 `76.76 tok/s`) and **`95.37 tok/s` median** at 1024 tokens (`mean 95.22 ± 0.28`, `NORMAL` pressure, `0 MiB` additional swap) — paired with universal multi-model conversational intelligence (`ModelChatAdapter`, `ReasoningStreamParser`, `ConversationManager`). All **`148/148`** CTest suites pass with zero skips on both `HETEROACCEL_ENABLE_METAL=ON` and `HETEROACCEL_ENABLE_METAL=OFF`. See [M2.5 90+ tok/s Throughput Report](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md), [M2.5 Conversational Intelligence Report](docs/phases/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md), [M2.5 Memory Pressure Audit](docs/phases/M2_5_MEMORY_PRESSURE_AUDIT.md), and raw JSON artifacts ([256-tok](docs/benchmarks/hydroxl_bench_20261231_120932.json), [1024-tok](docs/benchmarks/hydroxl_bench_20261231_121026.json)).
+> **M2.5 Release Status (HEAD `bf6c48a`):** On **Apple M5 Pro (`24 GiB` unified memory, Metal)** running **`Qwen3-30B-A3B-IQ4_XS.gguf`** (`15.33 GiB`, `n_ctx=2048`, greedy), native **HydroXL Metal (`hydroxl_metal`)** achieves **`100.97 tok/s` median** at 256 tokens (`mean 100.94 ± 0.07`, `NORMAL` pressure, `0 MiB` additional swap, **`+31.54%`** above M0 `76.76 tok/s`) and **`95.37 tok/s` median** at 1024 tokens (`mean 95.22 ± 0.28`, `NORMAL` pressure, `0 MiB` additional swap) — paired with universal multi-model conversational intelligence (`ModelChatAdapter`, `ReasoningStreamParser`, `ConversationManager`). All **`155/155`** CTest suites pass at `b1c4b12` on both `HETEROACCEL_ENABLE_METAL=ON` and `HETEROACCEL_ENABLE_METAL=OFF`. See [M2.5 90+ tok/s Throughput Report](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md), [M2.5 Conversational Intelligence Report](docs/phases/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md), [M2.5 Memory Pressure Audit](docs/phases/M2_5_MEMORY_PRESSURE_AUDIT.md), and raw JSON artifacts ([256-tok](docs/benchmarks/hydroxl_bench_20261231_120932.json), [1024-tok](docs/benchmarks/hydroxl_bench_20261231_121026.json)).
+>
+> **Large models on the CPU (`b1c4b12`):** **`Qwen3-Coder-Next` 80B `Q4_1`** (`46.8 GiB`, larger than the Mac's memory) went from `3.40` to **`19.3–19.6 tok/s`** on new prompts with `hydroxl_cpu`. It does not run on Metal yet. See [the results](#2-qwen3-coder-next-80b-on-the-cpu) and [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md).
 >
 > **Hardware validation scope (`Physically validated` vs. `Compile/Runtime-tested` vs. `Planned`).** Physical hardware validation spans **(a)** **Apple M5 Pro (15C arm64, 24 GiB Unified Memory, Metal)** running `Qwen3-30B-A3B-IQ4_XS.gguf` (M0–M2.5 + Phases 36–39.1) and **(b)** Windows 11 **Intel Core i5-1235U (10C/12T) + Intel Iris Xe Graphics (Vulkan 1.3.250, 16 GB RAM)** running `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` (Phases 29–35). CUDA (`GGML_CUDA`, Linux CUDA 12.6 CI) is compile- and fallback-tested; physical NVIDIA GPU, native AMD ROCm, and multi-node execution remain **Planned / Pending Hardware**.
 
@@ -524,6 +526,10 @@ Detailed methodology and all preserved JSON reports are indexed in [docs/benchma
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|
 | **256-token** | `256` | **`100.97 tok/s`** | `100.94 tok/s` | `0.07 tok/s` | `100.86 / 100.99` | `112.38 tok/s` | `88.99 ms` | `15.20 GiB` | `NORMAL` | `0 MiB` | [`hydroxl_bench_20261231_120932.json`](docs/benchmarks/hydroxl_bench_20261231_120932.json) |
 | **1024-token** | `1024` | **`95.37 tok/s`** | `95.22 tok/s` | `0.28 tok/s` | `94.78 / 95.44` | `112.07 tok/s` | `89.23 ms` | `15.07 GiB` | `NORMAL` | `0 MiB` | [`hydroxl_bench_20261231_121026.json`](docs/benchmarks/hydroxl_bench_20261231_121026.json) |
+| **256-token, re-check at `b1c4b12`** | `256` | `100.57 tok/s` | `100.57 tok/s` | `0.02 tok/s` | `100.55 / 100.60` | `113.00 tok/s` | `88.49 ms` | `0.15 GiB`¹ | `NORMAL` | `0 MiB` | [`hydroxl_bench_20270101_005814.json`](docs/benchmarks/hydroxl_bench_20270101_005814.json) |
+| **1024-token, re-check at `b1c4b12`** (one run, no warm-up) | `1024` | `95.16 tok/s` | — | — | — | `109.21 tok/s` | `91.57 ms` | `15.48 GiB` | `NORMAL` | `0 MiB` | [`hydroxl_bench_20270101_005834.json`](docs/benchmarks/hydroxl_bench_20270101_005834.json) |
+
+¹ macOS does not always count the memory-mapped model file in RSS. The model still occupies about 15.3 GiB.
 
 > **Scope note:** Prefill throughput (`pp`) and autoregressive decode throughput (`tg`) are distinct metrics and must not be conflated. These five-run figures apply to the tested model (`Qwen3-30B-A3B-IQ4_XS.gguf`), prompt, context window (`n_ctx=2048`), greedy decoding, and Apple M5 Pro hardware; they do not represent all possible contexts, prompts, models, or hardware configurations.
 
@@ -598,7 +604,20 @@ Observed interactive decode throughput:
 
 > **Qualification:** `scripts/benchmark_unified.py` runs each repetition in a fresh OS process (cold mmap bind), while `./hydroxl bench` reuses a loaded engine across warmup + 5 runs. Results are labeled by harness accordingly. Note also that pure batch=1 decode at `150 tok/s` would require `277.2 GB/s` weight reads alone (`100.5%` of measured `275.85 GB/s` Triad BW).
 
-### 2. Historical Individual Engine Benchmarks (Intel Core i5-1235U + Intel Iris Xe, `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`)
+### 2. Qwen3-Coder-Next 80B on the CPU
+
+- **Hardware:** the same Apple M5 Pro, 24 GiB, `backend=hydroxl_cpu`, `n_ctx=2048`, greedy
+- **Model:** `Qwen3-Coder-Next` 80B `Q4_1` (`46.8 GiB` in two files, `qwen3next`, 512 experts / 10 active)
+
+| Test | Tokens | Runs | Before (`f40fd8e`) | After (`b1c4b12`) | Artifacts |
+|---|---:|---|---:|---:|---|
+| **Four new prompts** (harmonic mean) | 64 | 1 per prompt, no warm-up; two passes after | `3.40 tok/s` | **`19.32` / `19.57 tok/s`** | Before: [`20270101_005847`](docs/benchmarks/hydroxl_bench_20270101_005847.json) [`20270101_005915`](docs/benchmarks/hydroxl_bench_20270101_005915.json) [`20270101_005936`](docs/benchmarks/hydroxl_bench_20270101_005936.json) [`20270101_010000`](docs/benchmarks/hydroxl_bench_20270101_010000.json)<br>After: [`20270101_010023`](docs/benchmarks/hydroxl_bench_20270101_010023.json) [`20270101_010027`](docs/benchmarks/hydroxl_bench_20270101_010027.json) [`20270101_010031`](docs/benchmarks/hydroxl_bench_20270101_010031.json) [`20270101_010036`](docs/benchmarks/hydroxl_bench_20270101_010036.json) and [`20270101_010041`](docs/benchmarks/hydroxl_bench_20270101_010041.json) [`20270101_010045`](docs/benchmarks/hydroxl_bench_20270101_010045.json) [`20270101_010049`](docs/benchmarks/hydroxl_bench_20270101_010049.json) [`20270101_010054`](docs/benchmarks/hydroxl_bench_20270101_010054.json) |
+| Repeated prompt (median) | 32 | 1 warm-up + 3 before, + 5 after | `5.32 tok/s` | `42.01 tok/s` | [`20270101_010058`](docs/benchmarks/hydroxl_bench_20270101_010058.json) → [`20270101_010134`](docs/benchmarks/hydroxl_bench_20270101_010134.json) |
+| Repeated prompt, longer answer (median) | 256 | 1 warm-up + 3 | not measured | `25.33 tok/s` | [`20270101_011935`](docs/benchmarks/hydroxl_bench_20270101_011935.json) |
+
+Expect the *new prompts* figure in use. With a repeated prompt the experts it needs are mostly in memory already. All runs: `NORMAL` pressure, `0 MiB` swap, no GPU. Peak RSS was 11.6–15.2 GiB, and 17.5 GiB for the 256-token test. Causes, limits and a llama.cpp comparison: [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md).
+
+### 3. Historical Individual Engine Benchmarks (Intel Core i5-1235U + Intel Iris Xe, `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`)
 
 | Engine / Backend | Cold Load (ms) | TTFT (ms) | Decode (tok/s) | E2E (tok/s) | Peak RSS (MB) | Effective BW (GB/s) | Validation Status |
 |---|---|---|---|---|---|---|---|
@@ -609,7 +628,7 @@ Observed interactive decode throughput:
 | `llamacpp_vulkan` *(llama.cpp b9999 Intel Iris Xe)* | 1300.9 | 127.0 | 31.34 | 26.78 | 3129.0 | 11.83 | **`PHYSICALLY HARDWARE-VALIDATED` (`gpu_used: true`)** |
 | `colibri_cpu` *(Deterministic structural/metadata engine)* | < 1.0 | < 5.0 | Deterministic | N/A (`85–196 ms` total) | 82.0 | N/A | **`PHYSICALLY HARDWARE-VALIDATED`** |
 
-### 3. Historical Collaborative Multi-Engine Benchmarks (`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`, 24 tokens)
+### 4. Historical Collaborative Multi-Engine Benchmarks (`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`, 24 tokens)
 
 | Collaborative Mode | Active Engines & Backends | Waves / Parallel | Total Time (ms) | HydroXL Time (ms) | llama.cpp Time (ms) | Colibri Time (ms) | Actual RSS (MB) | Peak RSS (MB) | Evictions |
 |---|---|---|---|---|---|---|---|---|---|
@@ -619,7 +638,7 @@ Observed interactive decode throughput:
 | **Selective 1-Engine (`SIMPLE_FACTUAL_QA`)** | `HydroXL (CPU)` only | 1 wave (`1` task) | **2,792.11–3,736.33** | 3,662.28 | *Skipped* | *Skipped* | 2,537 | 2,601 | 0 |
 | **Selective 1-Engine (`MODEL_METADATA_INSPECTION`)** | `Colibri (CPU)` only | 1 wave (`1` task) | **119.38** | *Skipped* | *Skipped* | 85.20 | **82** | **97** | 0 |
 
-### 4. Historical Phase 37–38 Apple Silicon Metal Benchmarks (`Qwen3-30B-A3B-IQ4_XS.gguf`, `15.33 GiB`, `max_tokens=64`)
+### 5. Historical Phase 37–38 Apple Silicon Metal Benchmarks (`Qwen3-30B-A3B-IQ4_XS.gguf`, `15.33 GiB`, `max_tokens=64`)
 
 Measured on **Apple M5 Pro (`arm64`, 24.00 GiB Unified Memory, macOS 26.5.1)** with `n_ctx = 2048`, `max_tokens = 64`, `temperature = 0.0`, identical 35-token ChatML `--no-think` prompt, 5 sequential warm repetitions (mean ± stddev). Raw per-run telemetry is saved in [`docs/benchmarks/phase38_qwen30b_mac.json`](docs/benchmarks/phase38_qwen30b_mac.json).
 
@@ -643,15 +662,15 @@ Measured on **Apple M5 Pro (`arm64`, 24.00 GiB Unified Memory, macOS 26.5.1)** w
 ## 🧪 Testing
 
 ```bash
-# Run the complete 148-test suite in Release mode
+# Run the complete 155-test suite in Release mode
 ctest --test-dir build --output-on-failure -j 4
 
 # Run M1/M2/M2.5 Metal kernel parity, conversational intelligence, CLI & Phase 36–39.1 suites
 ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|test_m1_m2_metal_kernels|test_conversational_intelligence" --output-on-failure
 ```
 
-- **148 automated test targets** registered in `tests/CMakeLists.txt`.
-- Latest full-suite verification on macOS (`Apple M5 Pro` arm64, `24 GiB` unified memory): **`100% passed (148/148), 0 failed, 0 skipped`** on both `HETEROACCEL_ENABLE_METAL=ON` and clean `HETEROACCEL_ENABLE_METAL=OFF` (portable build).
+- **155 automated test targets** registered in `tests/CMakeLists.txt`.
+- Latest full-suite verification on macOS (`Apple M5 Pro` arm64, `24 GiB` unified memory): **`100% passed (155/155), 0 failed`** on both `HETEROACCEL_ENABLE_METAL=ON` and clean `HETEROACCEL_ENABLE_METAL=OFF` (portable build).
 - **`test_m1_m2_metal_kernels` (282/282):** `M1 vs Serial max|d| = 0`, `M2 vs Serial max|d| = 4.66108e-05`, `M2.5 vs Serial max|d| = 4.66108e-05`, `FlashGQA (pos=15, n_splits=1) max|d| = 3.19481e-05`, `FlashGQA (pos=70, n_splits>1) max|d| = 8.53837e-06` (`< 1e-3`), plus bit-identical `GpuSampleFilter` and penalized greedy parity. **256-token greedy parity:** exact `1325/1325` chars across M0 → M1 → M2 → M2.5.
 - **`test_conversational_intelligence` (117/117):** Multi-family chat templates, SentencePiece & GPT-2 `parse_special`/EOG encoding, streaming reasoning parser, identity isolation, `HydroXLSampler::sampleCandidates()` bit-identical parity, and conversational rubric checks.
 - **Phase 26 (`test_p26_*`)**: CUDA Driver API probing, `CUDAAllocator` allocation/transfer/cleanup, `LlamaCppEngineAdapter` registration, and CUDA-to-CPU fallback.
@@ -729,7 +748,7 @@ ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|
 ├── examples/                 Public C (c_example.c) and C++ (cpp_example.cpp) consumer examples
 ├── python/                   Python ctypes bindings (heteroaccel.py) and unit tests
 ├── shaders/                  GLSL compute shaders compiled to SPIR-V at build time
-├── tests/                    148 automated CTest executables (Phases 1–39.1, M0–M2.5)
+├── tests/                    155 automated CTest executables (Phases 1–39.1, M0–M2.5)
 ├── docs/                     Architecture, CLI.md, benchmarks/README.md, phases/M0–M2.5 reports, COMPATIBILITY_MATRIX.md
 ├── LICENSE                   MIT License
 └── Security.md               Security policy and vulnerability reporting
@@ -778,6 +797,7 @@ ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|
 - **HydroXL CLI Reference:** [docs/CLI.md](docs/CLI.md)
 - **Architecture Overview:** [docs/architecture.md](docs/architecture.md)
 - **Benchmark Index & M0–M2.5 Artifacts:** [docs/benchmarks/README.md](docs/benchmarks/README.md)
+- **Performance by Model (before/after, limits):** [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md)
 - **M2.5 90+ tok/s Throughput Report (`100.97` / `95.37 tok/s` verified):** [docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md)
 - **M2.5 Conversational Intelligence Report:** [docs/phases/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md](docs/phases/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md)
 - **M2.5 Results Report (`95.87 tok/s` post-memfix baseline):** [docs/phases/M2_5_90TOKS_RESULTS_REPORT.md](docs/phases/M2_5_90TOKS_RESULTS_REPORT.md)

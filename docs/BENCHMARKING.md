@@ -2,6 +2,8 @@
 
 > **Latest Apple Silicon M2.5 Results (`470c692`):** Native HydroXL Metal (`hydroxl_metal`) on Apple M5 Pro (`24 GiB` unified memory, `Qwen3-30B-A3B-IQ4_XS.gguf`, `n_ctx=2048`, `256` tokens, greedy) reached **`95.87 tok/s` median** (`mean=95.83 ± 0.11`, `NORMAL` memory pressure, `0.00 MiB` swap delta) — see [`docs/benchmarks/README.md`](benchmarks/README.md) and [`hydroxl_bench_20261231_003638.json`](benchmarks/hydroxl_bench_20261231_003638.json).
 >
+> **Newer results (`b1c4b12`, 1 January 2027):** 30B-A3B on Metal `100.57 tok/s`; Qwen3-Coder-Next 80B on the CPU `19.3–19.6 tok/s` on new prompts. See [`docs/benchmarks/README.md`](benchmarks/README.md).
+>
 > Reproduce on macOS Metal:
 > ```bash
 > ./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256

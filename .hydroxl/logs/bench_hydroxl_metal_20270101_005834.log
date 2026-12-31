@@ -1,0 +1,1 @@
+MEASURED run=0 backend=hydroxl_metal gpu_used=true device="Apple M5 Pro" pp_tps=109.211 tg_tps=95.16 ttft_ms=91.5667 out_tok=1024 rss=16620322816 pressure=NORMAL swap_delta=0
