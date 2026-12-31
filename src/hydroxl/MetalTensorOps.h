@@ -17,6 +17,35 @@
 namespace agr {
 namespace hydroxl {
 
+// Portable GPU-side repeat-penalty + exact top-k candidate pre-filter.
+// Eliminates the 607 KB stateLogits CPU copy on every sampled chat token.
+struct GpuSampleFilter {
+    static constexpr uint32_t kMaxCandidates = 1024u;
+    bool enabled = false;
+    float temperature = 0.0f;
+    float repeat_penalty = 1.0f;
+    uint32_t top_k = 0;
+    const uint32_t* recent_tokens = nullptr;
+    uint32_t n_recent = 0;
+
+    // Outputs written by forwardTokenGpu / forwardBatchGpu
+    bool used_gpu_greedy = false;
+    uint32_t greedy_token = 0;
+    bool used_gpu_candidates = false;
+    bool repeat_penalty_applied_on_gpu = false;
+    uint32_t cand_count = 0;
+    float cand_vals[kMaxCandidates]{};
+    uint32_t cand_idxs[kMaxCandidates]{};
+
+    void clearOutputs() {
+        used_gpu_greedy = false;
+        greedy_token = 0;
+        used_gpu_candidates = false;
+        repeat_penalty_applied_on_gpu = false;
+        cand_count = 0;
+    }
+};
+
 class MetalTensorOps {
 public:
     explicit MetalTensorOps(int deviceIndex = 0);
@@ -64,11 +93,13 @@ public:
                          uint32_t token_id, uint32_t pos,
                          float* logits_out, bool compute_logits,
                          bool batched = true,
-                         uint32_t* greedy_token_out = nullptr);
+                         uint32_t* greedy_token_out = nullptr,
+                         GpuSampleFilter* sample_filter = nullptr);
     bool forwardBatchGpu(const HydroXLModel& model,
                          const uint32_t* token_ids, uint32_t n_tokens, uint32_t start_pos,
                          float* last_logits_out, bool compute_last_logits,
-                         uint32_t* greedy_token_out = nullptr);
+                         uint32_t* greedy_token_out = nullptr,
+                         GpuSampleFilter* sample_filter = nullptr);
     size_t kvCacheMemoryBytes() const;
     uint32_t maxBatchLen() const;
 

@@ -445,6 +445,21 @@ void testFastTopKSampler() {
         std::chrono::steady_clock::now() - t0).count() / 40.0;
     std::cout << "  Fast top-k sampler (V=" << V << ", k=5): " << ms_per_sample << " ms/sample\n";
     CHECK(ms_per_sample < 10.0, "Fast top-k sampler completes well under 10 ms/sample");
+
+    // Verify sampleCandidates() produces bit-identical results to full-vocab sample()
+    const float cand_vals[] = {5.2f, 6.0f, 5.0f, 5.5f, 5.1f, -5.0f};
+    const uint32_t cand_idxs[] = {12345u, 10u, 151000u, 500u, 99999u, 1u};
+    for (uint32_t seed : {1u, 42u, 123u, 777u, 9999u}) {
+        for (float temp : {0.0f, 0.6f, 1.0f}) {
+            SamplerParams cp;
+            cp.temperature = temp; cp.top_k = 5; cp.top_p = 0.9f;
+            cp.repeat_penalty = 1.0f; cp.seed = seed;
+            HydroXLSampler sf(cp), sc(cp);
+            TokenID tf = sf.sample(logits.data(), V, empty);
+            TokenID tc = sc.sampleCandidates(cand_vals, cand_idxs, 6u);
+            CHECK(tf == tc, "sampleCandidates matches full-vocab sample bit-identically");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

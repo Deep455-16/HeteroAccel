@@ -373,6 +373,7 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     auto t_first_token = t_gen_start;
     bool recorded_first_token = false;
     bool cancelled = false;
+    int cpu_decode_steps = 0;
     for (int i = 0; i < max_new; ++i) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
             cancelled = true;
@@ -437,6 +438,7 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
             if (req.reuse_kv_prefix) {
                 kv_prefix_tokens_.push_back(next_tok);
             }
+            ++cpu_decode_steps;
             ++pos;
         }
     }
@@ -459,8 +461,8 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
         ? std::chrono::duration<double, std::milli>(t_first_token - t_prefill_start).count()
         : res.prompt_eval_ms;
     double gen_sec = std::chrono::duration<double>(t_gen_end - t_gen_start).count();
-    if (res.output_tokens > 1 && gen_sec > 0.0) {
-        res.tokens_per_second = static_cast<float>(static_cast<double>(res.output_tokens - 1) / gen_sec);
+    if (cpu_decode_steps > 0 && gen_sec > 0.0) {
+        res.tokens_per_second = static_cast<float>(static_cast<double>(cpu_decode_steps) / gen_sec);
     } else if (res.output_tokens == 1) {
         double total_sec = (res.prompt_eval_ms + res.generation_ms) / 1000.0;
         if (total_sec > 0.0) {
@@ -999,6 +1001,7 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
     auto t_first_token = t_gen_start;
     bool recorded_first_token = false;
     bool cancelled = false;
+    int vk_decode_steps = 0;
     for (int i = 0; i < max_new; ++i) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
             cancelled = true;
@@ -1059,6 +1062,7 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
                 res.output_tokens = static_cast<int>(out_ids.size());
                 return false;
             }
+            ++vk_decode_steps;
             ++pos;
         }
     }
@@ -1081,8 +1085,8 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
         ? std::chrono::duration<double, std::milli>(t_first_token - t_prefill_start).count()
         : res.prompt_eval_ms;
     double gen_sec = std::chrono::duration<double>(t_gen_end - t_gen_start).count();
-    if (res.output_tokens > 1 && gen_sec > 0.0) {
-        res.tokens_per_second = static_cast<float>(static_cast<double>(res.output_tokens - 1) / gen_sec);
+    if (vk_decode_steps > 0 && gen_sec > 0.0) {
+        res.tokens_per_second = static_cast<float>(static_cast<double>(vk_decode_steps) / gen_sec);
     } else if (res.output_tokens == 1) {
         double total_sec = (res.prompt_eval_ms + res.generation_ms) / 1000.0;
         if (total_sec > 0.0) {
@@ -1379,7 +1383,8 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
                             InferenceResult& res,
                             ForwardTokFn&& fwd_tok,
                             ForwardBatchFn&& fwd_batch,
-                            std::vector<hydroxl::TokenID>* kv_prefix_tokens = nullptr) {
+                            std::vector<hydroxl::TokenID>* kv_prefix_tokens = nullptr,
+                            hydroxl::GpuSampleFilter* sample_filter = nullptr) {
     res = InferenceResult();
     res.backend_used = backend_id;
     res.gpu_used = gpu_used;
@@ -1441,6 +1446,18 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
     const bool use_gpu_greedy = can_gpu_greedy_argmax &&
                                 sp.temperature <= 0.0f &&
                                 sp.repeat_penalty == 1.0f;
+    const bool use_gpu_filter = can_gpu_greedy_argmax && !use_gpu_greedy &&
+                                sample_filter != nullptr &&
+                                (sp.temperature <= 0.0f || (sp.top_k > 0 && sp.top_k <= 256));
+    if (sample_filter != nullptr) {
+        sample_filter->enabled = use_gpu_filter;
+        sample_filter->temperature = sp.temperature;
+        sample_filter->repeat_penalty = sp.repeat_penalty;
+        sample_filter->top_k = static_cast<uint32_t>(std::max(0, sp.top_k));
+        sample_filter->recent_tokens = nullptr;
+        sample_filter->n_recent = 0;
+        sample_filter->clearOutputs();
+    }
 
     generation::Deadline deadline(req.time_budget_ms);
     std::vector<float> logits;
@@ -1527,6 +1544,10 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
     bool recorded_first_token = false;
     bool cancelled = false;
     double cpu_sample_detok_ms = 0.0;
+    int decode_steps = 0;
+    std::vector<uint32_t> recent_u32;
+    recent_u32.reserve(64);
+    static const std::vector<hydroxl::TokenID> kEmptyPast;
     for (int i = 0; i < max_new; ++i) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
             cancelled = true;
@@ -1547,14 +1568,22 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
         if (have_gpu_tok) {
             next_tok = static_cast<hydroxl::TokenID>(gpu_next_tok);
             have_gpu_tok = false;
+        } else if (use_gpu_filter && sample_filter->used_gpu_greedy) {
+            next_tok = static_cast<hydroxl::TokenID>(sample_filter->greedy_token);
+        } else if (use_gpu_filter && sample_filter->used_gpu_candidates) {
+            next_tok = sampler.sampleCandidates(
+                sample_filter->cand_vals,
+                sample_filter->cand_idxs,
+                sample_filter->cand_count);
         } else {
-            if (sp.repeat_penalty != 1.0f) {
+            const bool already_penalized = use_gpu_filter && sample_filter->repeat_penalty_applied_on_gpu;
+            if (!already_penalized && sp.repeat_penalty != 1.0f) {
                 collectRecentUniqueTokens(out_ids, recent_tokens);
             }
             next_tok = sampler.sample(
                 logits.data(),
                 static_cast<uint32_t>(logits.size()),
-                recent_tokens);
+                already_penalized ? kEmptyPast : recent_tokens);
         }
         if (!recorded_first_token) {
             t_first_token = std::chrono::steady_clock::now();
@@ -1589,6 +1618,18 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
         }
 
         if (i + 1 < max_new) {
+            if (use_gpu_filter && sp.repeat_penalty > 1.0f) {
+                collectRecentUniqueTokens(out_ids, recent_tokens);
+                recent_u32.resize(recent_tokens.size());
+                for (size_t ri = 0; ri < recent_tokens.size(); ++ri) {
+                    recent_u32[ri] = static_cast<uint32_t>(recent_tokens[ri]);
+                }
+                sample_filter->recent_tokens = recent_u32.empty() ? nullptr : recent_u32.data();
+                sample_filter->n_recent = static_cast<uint32_t>(recent_u32.size());
+            } else if (use_gpu_filter) {
+                sample_filter->recent_tokens = nullptr;
+                sample_filter->n_recent = 0;
+            }
             uint32_t* gptr = use_gpu_greedy ? &gpu_next_tok : nullptr;
             if (!fwd_tok(static_cast<uint32_t>(next_tok), pos, logits, err, true, gptr, "decode")) {
                 if (kv_prefix_tokens) kv_prefix_tokens->clear();
@@ -1603,6 +1644,7 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
             if (req.reuse_kv_prefix && kv_prefix_tokens) {
                 kv_prefix_tokens->push_back(next_tok);
             }
+            ++decode_steps;
             ++pos;
         }
     }
@@ -1630,8 +1672,8 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
         ? std::chrono::duration<double, std::milli>(t_first_token - t_prefill_start).count()
         : res.prompt_eval_ms;
     double gen_sec = std::chrono::duration<double>(t_gen_end - t_gen_start).count();
-    if (res.output_tokens > 1 && gen_sec > 0.0) {
-        res.tokens_per_second = static_cast<float>(static_cast<double>(res.output_tokens - 1) / gen_sec);
+    if (decode_steps > 0 && gen_sec > 0.0) {
+        res.tokens_per_second = static_cast<float>(static_cast<double>(decode_steps) / gen_sec);
     } else if (res.output_tokens == 1) {
         double total_sec = (res.prompt_eval_ms + res.generation_ms) / 1000.0;
         if (total_sec > 0.0) {
@@ -1942,7 +1984,8 @@ bool HydroXLMetalEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
                                               std::string& err,
                                               bool compute_logits,
                                               uint32_t* greedy_token_out,
-                                              hydroxl::ExecutionTransparencyReport* trace_out) {
+                                              hydroxl::ExecutionTransparencyReport* trace_out,
+                                              hydroxl::GpuSampleFilter* sample_filter) {
     if (!model_ || !kv_cache_) {
         err = "Model or KV cache not ready";
         return false;
@@ -1953,7 +1996,7 @@ bool HydroXLMetalEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
         }
         if (!metal_ops_.forwardTokenGpu(*model_, token_id, pos,
                                         (compute_logits && greedy_token_out == nullptr) ? logits.data() : nullptr,
-                                        compute_logits, !unbatched_, greedy_token_out)) {
+                                        compute_logits, !unbatched_, greedy_token_out, sample_filter)) {
             err = metal_ops_.lastError();
             return false;
         }
@@ -1968,7 +2011,8 @@ bool HydroXLMetalEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
 bool HydroXLMetalEngineAdapter::forward_batch(const uint32_t* token_ids, uint32_t n_tokens,
                                               uint32_t start_pos, std::vector<float>& logits,
                                               std::string& err, bool compute_logits,
-                                              uint32_t* greedy_token_out) {
+                                              uint32_t* greedy_token_out,
+                                              hydroxl::GpuSampleFilter* sample_filter) {
     if (!model_ || !kv_cache_ || !use_quant_gpu_) {
         err = "forward_batch requires quantized mmap Metal mode";
         return false;
@@ -1978,7 +2022,7 @@ bool HydroXLMetalEngineAdapter::forward_batch(const uint32_t* token_ids, uint32_
     }
     if (!metal_ops_.forwardBatchGpu(*model_, token_ids, n_tokens, start_pos,
                                     (compute_logits && greedy_token_out == nullptr) ? logits.data() : nullptr,
-                                    compute_logits, greedy_token_out)) {
+                                    compute_logits, greedy_token_out, sample_filter)) {
         err = metal_ops_.lastError();
         return false;
     }
@@ -2009,20 +2053,24 @@ bool HydroXLMetalEngineAdapter::run_stream(const InferenceRequest& req,
 
     const bool use_batch = use_quant_gpu_ && !unbatched_ && metal_ops_.maxBatchLen() > 1u;
     const bool can_greedy_argmax = use_quant_gpu_ && (model_->hparams().final_logit_softcap <= 0.0f);
+    hydroxl::GpuSampleFilter sample_filter;
 
     bool ok = runHydroXLStreamLoopEx(
         "hydroxl_metal", true, use_batch, can_greedy_argmax,
         *tokenizer_, *kv_cache_, req, std::move(cb), res,
-        [this, &res](uint32_t tok, uint32_t p, std::vector<float>& lg, std::string& e,
-                     bool cl, uint32_t* greedy_out, const std::string&) {
+        [this, &res, &sample_filter](uint32_t tok, uint32_t p, std::vector<float>& lg, std::string& e,
+                                     bool cl, uint32_t* greedy_out, const std::string&) {
             return forward_token(tok, p, lg, e, cl, greedy_out,
-                                 use_quant_gpu_ ? nullptr : &res.transparency);
+                                 use_quant_gpu_ ? nullptr : &res.transparency,
+                                 sample_filter.enabled ? &sample_filter : nullptr);
         },
-        [this](const uint32_t* toks, uint32_t n, uint32_t sp, std::vector<float>& lg,
-               std::string& e, bool cl, uint32_t* greedy_out) {
-            return forward_batch(toks, n, sp, lg, e, cl, greedy_out);
+        [this, &sample_filter](const uint32_t* toks, uint32_t n, uint32_t sp, std::vector<float>& lg,
+                               std::string& e, bool cl, uint32_t* greedy_out) {
+            return forward_batch(toks, n, sp, lg, e, cl, greedy_out,
+                                 sample_filter.enabled ? &sample_filter : nullptr);
         },
-        &kv_prefix_tokens_);
+        &kv_prefix_tokens_,
+        &sample_filter);
 
     metal_ops_.consumeTelemetry(res.transparency);
     res.transparency.sys_mem_before = sys_before;

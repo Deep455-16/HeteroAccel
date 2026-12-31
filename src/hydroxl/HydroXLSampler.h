@@ -35,15 +35,23 @@ public:
     TokenID sample(const float* logits, uint32_t vocab_size,
                    const std::vector<TokenID>& past_tokens);
 
+    /// Sample next token from pre-filtered (already repeat-penalized) candidates.
+    /// Used by the GPU candidate pre-filter fast path to avoid copying/scanning
+    /// the entire vocabulary on CPU.
+    TokenID sampleCandidates(const float* cand_vals,
+                             const uint32_t* cand_idxs,
+                             uint32_t count);
+
 private:
     SamplerParams params_;
     uint64_t      rng_state_;
 
     float nextRandom();  ///< Uniform [0, 1)
 
-    // Reusable scratch buffers across calls to sample()
+    // Reusable scratch buffers across calls to sample() / sampleCandidates()
     std::vector<float>    scores_;
     std::vector<uint32_t> indices_;
+    std::vector<TokenID>  seen_tokens_;
 };
 
 } // namespace hydroxl

@@ -151,10 +151,12 @@ private:
     bool forward_token(uint32_t token_id, uint32_t pos, std::vector<float>& logits,
                        std::string& err, bool compute_logits = true,
                        uint32_t* greedy_token_out = nullptr,
-                       hydroxl::ExecutionTransparencyReport* trace_out = nullptr);
+                       hydroxl::ExecutionTransparencyReport* trace_out = nullptr,
+                       hydroxl::GpuSampleFilter* sample_filter = nullptr);
     bool forward_batch(const uint32_t* token_ids, uint32_t n_tokens, uint32_t start_pos,
                        std::vector<float>& logits, std::string& err,
-                       bool compute_logits = true, uint32_t* greedy_token_out = nullptr);
+                       bool compute_logits = true, uint32_t* greedy_token_out = nullptr,
+                       hydroxl::GpuSampleFilter* sample_filter = nullptr);
 
     int                                          device_index_ = 0;
     std::unique_ptr<hydroxl::HydroXLModel>       model_;

@@ -51,17 +51,22 @@ TokenID HydroXLSampler::sample(const float* logits, uint32_t vocab_size,
     }
     std::vector<float>& scores = scores_;
 
-    // ---- Repetition penalty (deduplicated: each unique token penalized at most once) ----
+    // ---- Repetition penalty (zero-alloc deduplicated via sorted scratch vector) ----
     if (params_.repeat_penalty != 1.0f && !past_tokens.empty()) {
-        std::unordered_set<TokenID> seen;
-        seen.reserve(past_tokens.size());
+        seen_tokens_.clear();
+        seen_tokens_.reserve(past_tokens.size());
         for (TokenID t : past_tokens) {
-            if (t >= 0 && static_cast<uint32_t>(t) < vocab_size && seen.insert(t).second) {
-                float& s = scores[static_cast<uint32_t>(t)];
-                if (std::isfinite(s)) {
-                    if (s > 0.0f) s /= params_.repeat_penalty;
-                    else          s *= params_.repeat_penalty;
-                }
+            if (t >= 0 && static_cast<uint32_t>(t) < vocab_size) {
+                seen_tokens_.push_back(t);
+            }
+        }
+        std::sort(seen_tokens_.begin(), seen_tokens_.end());
+        auto last = std::unique(seen_tokens_.begin(), seen_tokens_.end());
+        for (auto it = seen_tokens_.begin(); it != last; ++it) {
+            float& s = scores[static_cast<uint32_t>(*it)];
+            if (std::isfinite(s)) {
+                if (s > 0.0f) s /= params_.repeat_penalty;
+                else          s *= params_.repeat_penalty;
             }
         }
     }
@@ -206,6 +211,81 @@ TokenID HydroXLSampler::sample(const float* logits, uint32_t vocab_size,
     }
 
     return static_cast<TokenID>(indices[0]);
+}
+
+TokenID HydroXLSampler::sampleCandidates(const float* cand_vals,
+                                         const uint32_t* cand_idxs,
+                                         uint32_t count) {
+    if (!cand_vals || !cand_idxs || count == 0) return TOKEN_INVALID;
+
+    indices_.resize(count);
+    std::iota(indices_.begin(), indices_.end(), 0u);
+    auto better = [&](uint32_t a, uint32_t b) {
+        const float sa = cand_vals[a], sb = cand_vals[b];
+        const bool fa = !std::isnan(sa), fb = !std::isnan(sb);
+        if (fa != fb) return fa;
+        if (!fa && !fb) return cand_idxs[a] < cand_idxs[b];
+        return (sa > sb) || (sa == sb && cand_idxs[a] < cand_idxs[b]);
+    };
+    std::sort(indices_.begin(), indices_.end(), better);
+
+    if (params_.temperature <= 0.0f) {
+        return static_cast<TokenID>(cand_idxs[indices_[0]]);
+    }
+
+    size_t k = count;
+    if (params_.top_k > 0 && static_cast<size_t>(params_.top_k) < k) {
+        k = static_cast<size_t>(params_.top_k);
+    }
+
+    const float inv_temp = 1.0f / params_.temperature;
+    float max_s = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < k; ++i) {
+        const float v = cand_vals[indices_[i]];
+        if (!std::isnan(v)) {
+            const float sc = v * inv_temp;
+            if (sc > max_s) max_s = sc;
+        }
+    }
+    if (!std::isfinite(max_s)) {
+        return static_cast<TokenID>(cand_idxs[indices_[0]]);
+    }
+
+    scores_.resize(k);
+    double sum = 0.0;
+    for (size_t i = 0; i < k; ++i) {
+        const float v = cand_vals[indices_[i]];
+        const float sc = std::isnan(v) ? -std::numeric_limits<float>::infinity() : (v * inv_temp);
+        const float p = std::isfinite(sc) ? std::exp(sc - max_s) : 0.0f;
+        scores_[i] = p;
+        sum += static_cast<double>(p);
+    }
+    if (sum <= 0.0 || !std::isfinite(sum)) {
+        return static_cast<TokenID>(cand_idxs[indices_[0]]);
+    }
+    const float inv_sum = static_cast<float>(1.0 / sum);
+    for (size_t i = 0; i < k; ++i) scores_[i] *= inv_sum;
+
+    size_t keep = k;
+    if (params_.top_p < 1.0f) {
+        float cumsum = 0.0f;
+        keep = 0;
+        for (size_t i = 0; i < k; ++i) {
+            cumsum += scores_[i];
+            ++keep;
+            if (cumsum >= params_.top_p) break;
+        }
+    }
+
+    float sub_sum = 0.0f;
+    for (size_t i = 0; i < keep; ++i) sub_sum += scores_[i];
+    const float r = nextRandom() * sub_sum;
+    float running = 0.0f;
+    for (size_t i = 0; i < keep; ++i) {
+        running += scores_[i];
+        if (running >= r) return static_cast<TokenID>(cand_idxs[indices_[i]]);
+    }
+    return static_cast<TokenID>(cand_idxs[indices_[0]]);
 }
 
 } // namespace hydroxl

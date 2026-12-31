@@ -133,6 +133,31 @@ struct AttnF16PC {
     float softcap;
 };
 
+struct AttnF16FlashPC {
+    uint  seq_len;
+    uint  start_t;
+    uint  n_heads;
+    uint  n_kv_heads;
+    uint  head_dim;
+    uint  max_seq_len;
+    uint  layer_idx;
+    uint  n_splits;
+    float scale;
+    float softcap;
+};
+
+struct RepeatPenaltyPC {
+    uint  vocab_size;
+    uint  n_recent;
+    float repeat_penalty;
+};
+
+struct FilterLogitsPC {
+    uint  vocab_size;
+    float margin;
+    uint  max_candidates;
+};
+
 struct AttnF16BatchPC {
     uint  start_pos;
     uint  batch_n;
@@ -5391,6 +5416,236 @@ kernel void hydroxl_moe_decode_down_reduce_iq4xs_sg2(
         if (has1) hidden[row0 + 1u] += tot1;
     }
 }
+
+// =========================================================================
+// M2.5+ Kernels: GQA-Grouped Split-KV FlashDecoding + GPU Sample Pre-Filter
+// =========================================================================
+// Cooperative GQA-grouped FlashDecoding Stage 1:
+//   - Grid: (n_kv_heads, n_splits, 1), Threads/TG: (gqa_ratio * 32, 1, 1)
+//   - Supports gqa_ratio in [2..8], head_dim <= 128, (head_dim % 4) == 0.
+//   - Loads K and V ONCE into 4 KB threadgroup SRAM for all gqa_ratio Q heads
+//     (8x KV bandwidth reduction on Qwen3-30B-A3B where n_heads=32, n_kv=4!).
+//   - Block-wise online softmax with fast::exp2 (1 rescale per tile of gqa_ratio).
+kernel void hydroxl_gqa_attention_f16kv_flash_s1(
+    device const float*       q       [[buffer(0)]],
+    device const half*        k_cache [[buffer(1)]],
+    device const half*        v_cache [[buffer(2)]],
+    device float*             out     [[buffer(3)]],
+    device float*             part_m  [[buffer(4)]],
+    device float*             part_l  [[buffer(5)]],
+    device float*             part_o  [[buffer(6)]],
+    constant AttnF16FlashPC&  pc      [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr float kLog2E = 1.44269504f;
+    uint gqa = pc.n_heads / pc.n_kv_heads;
+    uint kv_h = tgid.x;
+    uint split_idx = tgid.y;
+    if (kv_h >= pc.n_kv_heads || sg >= gqa) return;
+
+    uint h = kv_h * gqa + sg;
+    uint hd = pc.head_dim;
+    uint d4 = lane * 4u;
+    bool has0 = (d4 < hd);
+
+    uint active_len = (pc.seq_len > pc.start_t) ? (pc.seq_len - pc.start_t) : 0u;
+    uint chunk_t = (active_len + pc.n_splits - 1u) / pc.n_splits;
+    uint t_begin = pc.start_t + split_idx * chunk_t;
+    uint t_end   = min(pc.seq_len, t_begin + chunk_t);
+
+    if (t_begin >= t_end) {
+        if (pc.n_splits == 1u) {
+            if (has0) *(device float4*)(out + ulong(h) * ulong(hd) + d4) = float4(0.0f);
+        } else {
+            ulong slot = ulong(h) * ulong(pc.n_splits) + ulong(split_idx);
+            if (lane == 0) {
+                part_m[slot] = -INFINITY;
+                part_l[slot] = 0.0f;
+            }
+            if (has0) *(device float4*)(part_o + slot * ulong(hd) + d4) = float4(0.0f);
+        }
+        return;
+    }
+
+    ulong layer_stride = ulong(pc.n_kv_heads) * ulong(pc.max_seq_len) * ulong(hd);
+    ulong kv_base = ulong(pc.layer_idx) * layer_stride + ulong(kv_h) * ulong(pc.max_seq_len) * ulong(hd);
+
+    float4 q0 = has0 ? *(device const float4*)(q + ulong(h) * ulong(hd) + d4) : float4(0.0f);
+    float m = -INFINITY;
+    float l = 0.0f;
+    float4 acc0 = float4(0.0f);
+
+    threadgroup half4 k_tile[8][32];
+    threadgroup half4 v_tile[8][32];
+
+    for (uint t0 = t_begin; t0 < t_end; t0 += gqa) {
+        uint n_valid = min(gqa, t_end - t0);
+        uint t_load = t0 + sg;
+        if (t_load < t_end && has0) {
+            ulong row_off = kv_base + ulong(t_load) * ulong(hd) + d4;
+            k_tile[sg][lane] = *(device const half4*)(k_cache + row_off);
+            v_tile[sg][lane] = *(device const half4*)(v_cache + row_off);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float scores_u[8];
+        float tile_max = -INFINITY;
+        for (uint u = 0u; u < n_valid; ++u) {
+            float p_dot = has0 ? dot(q0, float4(k_tile[u][lane])) : 0.0f;
+            float s = simd_sum(p_dot) * pc.scale;
+            if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+            scores_u[u] = s;
+            tile_max = max(tile_max, s);
+        }
+
+        float nm = max(m, tile_max);
+        float alpha = (m == -INFINITY) ? 0.0f : fast::exp2((m - nm) * kLog2E);
+        l *= alpha;
+        acc0 *= alpha;
+        for (uint u = 0u; u < n_valid; ++u) {
+            float p = fast::exp2((scores_u[u] - nm) * kLog2E);
+            l += p;
+            if (has0) acc0 += p * float4(v_tile[u][lane]);
+        }
+        m = nm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (pc.n_splits == 1u) {
+        float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        if (has0) *(device float4*)(out + ulong(h) * ulong(hd) + d4) = acc0 * inv;
+    } else {
+        ulong slot = ulong(h) * ulong(pc.n_splits) + ulong(split_idx);
+        if (lane == 0) {
+            part_m[slot] = m;
+            part_l[slot] = l;
+        }
+        if (has0) *(device float4*)(part_o + slot * ulong(hd) + d4) = acc0;
+    }
+}
+
+kernel void hydroxl_gqa_attention_f16kv_flash_s2(
+    device const float*       part_m [[buffer(0)]],
+    device const float*       part_l [[buffer(1)]],
+    device const float*       part_o [[buffer(2)]],
+    device float*             out    [[buffer(3)]],
+    constant AttnF16FlashPC&  pc     [[buffer(4)]],
+    uint h    [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr float kLog2E = 1.44269504f;
+    if (h >= pc.n_heads) return;
+    uint hd = pc.head_dim;
+    uint d4 = lane * 4u;
+    bool has0 = (d4 < hd);
+
+    ulong base = ulong(h) * ulong(pc.n_splits);
+    float gm = -INFINITY;
+    for (uint s = 0u; s < pc.n_splits; ++s) {
+        gm = max(gm, part_m[base + s]);
+    }
+    if (gm == -INFINITY) {
+        if (has0) *(device float4*)(out + ulong(h) * ulong(hd) + d4) = float4(0.0f);
+        return;
+    }
+
+    float gl = 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint s = 0u; s < pc.n_splits; ++s) {
+        float ls = part_l[base + s];
+        if (ls > 0.0f) {
+            float w = fast::exp2((part_m[base + s] - gm) * kLog2E);
+            gl += ls * w;
+            if (has0) {
+                float4 os = *(device const float4*)(part_o + (base + s) * ulong(hd) + d4);
+                acc += os * w;
+            }
+        }
+    }
+    float inv = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+    if (has0) *(device float4*)(out + ulong(h) * ulong(hd) + d4) = acc * inv;
+}
+
+kernel void hydroxl_apply_repeat_penalty_f32(
+    device float*              logits        [[buffer(0)]],
+    device const uint*         recent_tokens [[buffer(1)]],
+    constant RepeatPenaltyPC&  pc            [[buffer(2)]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (tid >= pc.n_recent || pc.repeat_penalty == 1.0f) return;
+    uint idx = recent_tokens[tid];
+    if (idx < pc.vocab_size) {
+        float v = logits[idx];
+        if (isfinite(v)) {
+            logits[idx] = (v > 0.0f) ? (v / pc.repeat_penalty) : (v * pc.repeat_penalty);
+        }
+    }
+}
+
+kernel void hydroxl_argmax_val_stage2(
+    device const float* partial_val [[buffer(0)]],
+    device const uint*  partial_idx [[buffer(1)]],
+    device uint*        best_token  [[buffer(2)]],
+    device float*       best_val    [[buffer(3)]],
+    device uint*        cand_count  [[buffer(4)]],
+    constant ArgmaxPC&  pc          [[buffer(5)]],
+    uint tid     [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup float tv[128];
+    threadgroup uint  ti[128];
+    float bv = (tid < pc.n) ? partial_val[tid] : -INFINITY;
+    uint  bi = (tid < pc.n) ? partial_idx[tid] : 0u;
+    tv[tid] = bv;
+    ti[tid] = bi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tg_size >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            float rv = tv[tid + s];
+            uint  ri = ti[tid + s];
+            if (rv > tv[tid] || (rv == tv[tid] && ri < ti[tid])) {
+                tv[tid] = rv;
+                ti[tid] = ri;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        best_token[0] = ti[0];
+        best_val[0]   = tv[0];
+        cand_count[0] = 0u;
+    }
+}
+
+kernel void hydroxl_filter_logits_f32(
+    device const float*      logits     [[buffer(0)]],
+    device const float*      best_val   [[buffer(1)]],
+    device atomic_uint*      cand_count [[buffer(2)]],
+    device float*            cand_vals  [[buffer(3)]],
+    device uint*             cand_idxs  [[buffer(4)]],
+    constant FilterLogitsPC& pc         [[buffer(5)]],
+    uint tgid    [[threadgroup_position_in_grid]],
+    uint n_tg    [[threadgroups_per_grid]],
+    uint tid     [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    float bmax = best_val[0];
+    if (!isfinite(bmax)) return;
+    float thresh = bmax - pc.margin;
+    uint stride = n_tg * tg_size;
+    for (uint i = tgid * tg_size + tid; i < pc.vocab_size; i += stride) {
+        float v = logits[i];
+        if (isfinite(v) && v >= thresh) {
+            uint slot = atomic_fetch_add_explicit(cand_count, 1u, memory_order_relaxed);
+            if (slot < pc.max_candidates) {
+                cand_vals[slot] = v;
+                cand_idxs[slot] = i;
+            }
+        }
+    }
+}
 )";
 
 
@@ -5435,6 +5690,12 @@ struct AttnF16BatchPC    {
     uint32_t head_dim, max_seq_len, layer_idx;
     float    scale, softcap;
 };
+struct AttnF16FlashPC    {
+    uint32_t seq_len, start_t, n_heads, n_kv_heads, head_dim, max_seq_len, layer_idx, n_splits;
+    float    scale, softcap;
+};
+struct RepeatPenaltyPC   { uint32_t vocab_size, n_recent; float repeat_penalty; };
+struct FilterLogitsPC    { uint32_t vocab_size; float margin; uint32_t max_candidates; };
 struct RouteTopKPC       { uint32_t n_experts, k_used, norm_weights; float weight_scale; };
 struct MoeAccumPC        { uint32_t n, slot, zero_init; };
 struct MoeDecodeFusedPC  {
@@ -5638,13 +5899,21 @@ struct MetalTensorOps::Impl {
     id<MTLComputePipelineState> psoMoeDownIQ4XS2BlkSg2     = nil;
     id<MTLComputePipelineState> psoMoeDownIQ4XS1BlkSg2     = nil;
     id<MTLComputePipelineState> psoMoeDownReduceIQ4XSSg2   = nil;
+    // M2.5+ FlashDecoding GQA + GPU sample pre-filter PSOs
+    id<MTLComputePipelineState> psoAttnF16FlashS1          = nil;
+    id<MTLComputePipelineState> psoAttnF16FlashS2          = nil;
+    id<MTLComputePipelineState> psoApplyRepeatPenalty      = nil;
+    id<MTLComputePipelineState> psoArgmaxValStage2         = nil;
+    id<MTLComputePipelineState> psoFilterLogits            = nil;
 
-    bool useUnretainedCb   = true;
-    bool useSplitCb        = false;
-    uint32_t splitCbLayer  = 6;
-    bool useFuseMoeRms     = false;
-    bool useParArgmax      = false;
-    bool m25Router         = false;
+    bool useUnretainedCb    = true;
+    bool useSplitCb         = false;
+    uint32_t splitCbLayer   = 6;
+    bool useFuseMoeRms      = false;
+    bool useParArgmax       = false;
+    bool useFlashGqa        = true;
+    bool useGpuSampleFilter = true;
+    bool m25Router          = false;
     bool m25Q8             = false;
     bool m25Q5k            = false;
     bool m25Q6k            = false;
@@ -5728,6 +5997,15 @@ struct MetalTensorOps::Impl {
     id<MTLBuffer> stateArgmaxIdxs   = nil;
     id<MTLBuffer> stateKCache       = nil;
     id<MTLBuffer> stateVCache       = nil;
+    // M2.5+ FlashDecoding GQA + GPU sample pre-filter scratch buffers
+    id<MTLBuffer> stateFlashM       = nil;
+    id<MTLBuffer> stateFlashL       = nil;
+    id<MTLBuffer> stateFlashO       = nil;
+    id<MTLBuffer> stateBestVal      = nil;
+    id<MTLBuffer> stateCandCount    = nil;
+    id<MTLBuffer> stateCandVals     = nil;
+    id<MTLBuffer> stateCandIdxs     = nil;
+    id<MTLBuffer> stateRecentTokens = nil;
 
     // Batched prefill / parallel MoE workspace buffers
     id<MTLBuffer> stateBatchTokens        = nil;
@@ -5836,6 +6114,8 @@ struct MetalTensorOps::Impl {
         stateFfnGate = stateFfnUp = stateFfnDown = nil;
         stateRouterLogits = stateTopExperts = stateTopWeights = nil;
         stateLogits = stateBestToken = stateArgmaxVals = stateArgmaxIdxs = stateKCache = stateVCache = nil;
+        stateFlashM = stateFlashL = stateFlashO = nil;
+        stateBestVal = stateCandCount = stateCandVals = stateCandIdxs = stateRecentTokens = nil;
 
         stateBatchTokens = stateBatchHidden = stateBatchNormed = nil;
         stateBatchQ = stateBatchK = stateBatchV = nil;
@@ -6513,6 +6793,12 @@ bool MetalTensorOps::initialize(std::string& error_out) {
         // M2.5 PSOs
         impl_->psoArgmaxStage1           = impl_->makePso("hydroxl_argmax_f32_stage1", pso_err);
         impl_->psoArgmaxStage2           = impl_->makePso("hydroxl_argmax_f32_stage2", pso_err);
+        // M2.5+ FlashDecoding GQA + GPU sample pre-filter PSOs
+        impl_->psoAttnF16FlashS1         = impl_->makePso("hydroxl_gqa_attention_f16kv_flash_s1", pso_err);
+        impl_->psoAttnF16FlashS2         = impl_->makePso("hydroxl_gqa_attention_f16kv_flash_s2", pso_err);
+        impl_->psoApplyRepeatPenalty     = impl_->makePso("hydroxl_apply_repeat_penalty_f32", pso_err);
+        impl_->psoArgmaxValStage2        = impl_->makePso("hydroxl_argmax_val_stage2", pso_err);
+        impl_->psoFilterLogits           = impl_->makePso("hydroxl_filter_logits_f32", pso_err);
         impl_->psoRouterSplitKNr2        = impl_->makePso("hydroxl_matvec_f32_splitk_nr2", pso_err);
         impl_->psoQMatvecQ8_0SplitKNr2   = impl_->makePso("hydroxl_qmatvec_q8_0_splitk_nr2", pso_err);
         impl_->psoQMatvecQ5K4BlkNr1Sg2   = impl_->makePso("hydroxl_qmatvec_q5k_4blk_nr1_sg2", pso_err);
@@ -6961,6 +7247,8 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
         }
         impl_->useFuseMoeRms    = envFlag("HETEROACCEL_METAL_FUSE_MOE_RMS",    false);
         impl_->useParArgmax     = envFlag("HETEROACCEL_METAL_PAR_ARGMAX",      true);
+        impl_->useFlashGqa      = envFlag("HETEROACCEL_METAL_FLASH_GQA",       true);
+        impl_->useGpuSampleFilter = envFlag("HETEROACCEL_METAL_GPU_SAMPLE_FILTER", true);
         impl_->m25Router        = envFlag("HETEROACCEL_METAL_M25_ROUTER",      true);
         impl_->m25Q8            = envFlag("HETEROACCEL_METAL_M25_Q8",          true);
         impl_->m25Q5k           = envFlag("HETEROACCEL_METAL_M25_Q5K",         true);
@@ -7050,6 +7338,16 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
         impl_->stateBestToken    = impl_->allocStateBuf(16);
         impl_->stateArgmaxVals   = impl_->allocPrivateStateBuf(128u * sizeof(float));
         impl_->stateArgmaxIdxs   = impl_->allocPrivateStateBuf(128u * sizeof(uint32_t));
+        // M2.5+ FlashDecoding GQA + GPU sample pre-filter scratch
+        constexpr uint32_t kMaxFlashSplits = 32u;
+        impl_->stateFlashM       = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_heads) * kMaxFlashSplits * sizeof(float));
+        impl_->stateFlashL       = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_heads) * kMaxFlashSplits * sizeof(float));
+        impl_->stateFlashO       = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_heads) * kMaxFlashSplits * hd * sizeof(float));
+        impl_->stateBestVal      = impl_->allocStateBuf(16);
+        impl_->stateCandCount    = impl_->allocStateBuf(16);
+        impl_->stateCandVals     = impl_->allocStateBuf(static_cast<size_t>(GpuSampleFilter::kMaxCandidates) * sizeof(float));
+        impl_->stateCandIdxs     = impl_->allocStateBuf(static_cast<size_t>(GpuSampleFilter::kMaxCandidates) * sizeof(uint32_t));
+        impl_->stateRecentTokens = impl_->allocStateBuf(64u * sizeof(uint32_t));
 
         const size_t kv_half_bytes = static_cast<size_t>(hp.n_layers) * hp.n_kv_heads *
                                      max_seq_len * hd * sizeof(uint16_t);
@@ -7141,8 +7439,10 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                      uint32_t token_id, uint32_t pos,
                                      float* logits_out, bool compute_logits,
                                      bool batched,
-                                     uint32_t* greedy_token_out) {
+                                     uint32_t* greedy_token_out,
+                                     GpuSampleFilter* sample_filter) {
     @autoreleasepool {
+        if (sample_filter) sample_filter->clearOutputs();
         if (!impl_->ready || !impl_->statePrepared || pos >= impl_->stateMaxSeq) {
             impl_->lastErr = "forwardTokenGpu precondition failed (not prepared or pos out of bounds)";
             return false;
@@ -7161,7 +7461,8 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
 
         // When opTraceEnabled is active and single CB mode is NOT requested, each logical op commits separately for per-op hardware GPU timing
         const bool per_op_trace = impl_->opTraceEnabled || !batched;
-        const bool want_head = compute_logits && (logits_out != nullptr || greedy_token_out != nullptr);
+        const bool want_head = compute_logits && (logits_out != nullptr || greedy_token_out != nullptr ||
+                                                  (sample_filter != nullptr && sample_filter->enabled));
 
         // =====================================================================
         // M1.1 / M1.3 / M1.4: Zero-Alloc Concurrent Fast Decode Path
@@ -7191,6 +7492,13 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             };
             auto t_enc0 = std::chrono::steady_clock::now();
 
+            const uint32_t gqa_ratio = (hp.n_kv_heads > 0u) ? (hp.n_heads / hp.n_kv_heads) : 0u;
+            const bool use_flash_gqa = impl_->useFlashGqa &&
+                                       impl_->psoAttnF16FlashS1 != nil && impl_->psoAttnF16FlashS2 != nil &&
+                                       impl_->stateFlashM != nil && impl_->stateFlashL != nil && impl_->stateFlashO != nil &&
+                                       hp.n_kv_heads > 0u && (hp.n_heads % hp.n_kv_heads) == 0u &&
+                                       gqa_ratio >= 2u && gqa_ratio <= 8u &&
+                                       hd <= 128u && (hd % 4u) == 0u;
             const bool use_online_gqa = (impl_->psoAttnF16Online != nil && hd <= 256u && (hd % 4u) == 0u);
             const bool use_warp32     = (impl_->psoMoeRouteWarp32 != nil && hp.n_experts <= 512u && hp.n_experts_used <= 16u);
             const bool use_res_rms    = (impl_->psoResRmsSimd != nil);
@@ -7297,8 +7605,39 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                 }
                 barrier();
 
-                // GQA attention
-                {
+                // GQA attention (FlashDecoding GQA-grouped split-KV fast path)
+                if (use_flash_gqa) {
+                    const uint32_t active_len = (seq_len > start_t) ? (seq_len - start_t) : 0u;
+                    const uint32_t n_splits = (active_len <= 32u)
+                                                  ? 1u
+                                                  : std::min<uint32_t>(32u, (active_len + 31u) / 32u);
+                    AttnF16FlashPC fpc{seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
+                                       l, n_splits, attn_scale, hp.attn_logit_softcap};
+                    [e setComputePipelineState:impl_->psoAttnF16FlashS1];
+                    [e setBuffer:impl_->stateQ offset:0 atIndex:0];
+                    [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
+                    [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
+                    [e setBuffer:impl_->stateAttnOut offset:0 atIndex:3];
+                    [e setBuffer:impl_->stateFlashM offset:0 atIndex:4];
+                    [e setBuffer:impl_->stateFlashL offset:0 atIndex:5];
+                    [e setBuffer:impl_->stateFlashO offset:0 atIndex:6];
+                    [e setBytes:&fpc length:sizeof(fpc) atIndex:7];
+                    [e dispatchThreadgroups:MTLSizeMake(hp.n_kv_heads, n_splits, 1)
+                        threadsPerThreadgroup:MTLSizeMake(gqa_ratio * 32u, 1, 1)];
+                    impl_->telemetryDispatches += 1;
+                    if (n_splits > 1u) {
+                        barrier();
+                        [e setComputePipelineState:impl_->psoAttnF16FlashS2];
+                        [e setBuffer:impl_->stateFlashM offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateFlashL offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateFlashO offset:0 atIndex:2];
+                        [e setBuffer:impl_->stateAttnOut offset:0 atIndex:3];
+                        [e setBytes:&fpc length:sizeof(fpc) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake(hp.n_heads, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                    }
+                } else {
                     AttnF16PC apc{seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
                                   l, attn_scale, hp.attn_logit_softcap};
                     if (use_online_gqa) {
@@ -7516,7 +7855,10 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                 }
             }
 
-            // 3. Final output RMSNorm + optional LM head + optional greedy argmax
+            // 3. Final output RMSNorm + optional LM head + optional greedy argmax / GPU sample filter
+            bool sf_ran_penalty = false;
+            bool sf_ran_greedy  = false;
+            bool sf_ran_filter  = false;
             if (want_head) {
                 if (!output_norm_done) {
                     impl_->encodeRmsSingle(e, impl_->stateHidden, impl_->bindOutputNorm.buf, impl_->stateNormed,
@@ -7524,7 +7866,85 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     barrier();
                 }
                 impl_->encodeQMatvecFast(e, impl_->planLmHead, impl_->bindLmHead, impl_->stateNormed, impl_->stateLogits);
-                if (greedy_token_out != nullptr) {
+
+                const bool sf_active = impl_->useGpuSampleFilter && sample_filter != nullptr &&
+                                       sample_filter->enabled && use_par_argmax &&
+                                       impl_->psoApplyRepeatPenalty && impl_->psoArgmaxValStage2 &&
+                                       impl_->psoFilterLogits && impl_->stateBestVal &&
+                                       impl_->stateCandCount && impl_->stateCandVals &&
+                                       impl_->stateCandIdxs && impl_->stateRecentTokens;
+                if (sf_active) {
+                    barrier();
+                    if (sample_filter->repeat_penalty > 1.0f && sample_filter->n_recent > 0u &&
+                        sample_filter->recent_tokens != nullptr) {
+                        const uint32_t nr = std::min<uint32_t>(sample_filter->n_recent, 64u);
+                        std::memcpy([impl_->stateRecentTokens contents], sample_filter->recent_tokens,
+                                    static_cast<size_t>(nr) * sizeof(uint32_t));
+                        RepeatPenaltyPC rpc{hp.vocab_size, nr, sample_filter->repeat_penalty};
+                        [e setComputePipelineState:impl_->psoApplyRepeatPenalty];
+                        [e setBuffer:impl_->stateLogits offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateRecentTokens offset:0 atIndex:1];
+                        [e setBytes:&rpc length:sizeof(rpc) atIndex:2];
+                        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                        barrier();
+                        sf_ran_penalty = true;
+                    }
+                    constexpr uint32_t kArgmaxTg = 128u;
+                    if (sample_filter->temperature <= 0.0f) {
+                        ArgmaxPC apc1{hp.vocab_size};
+                        [e setComputePipelineState:impl_->psoArgmaxStage1];
+                        [e setBuffer:impl_->stateLogits offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateArgmaxVals offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateArgmaxIdxs offset:0 atIndex:2];
+                        [e setBytes:&apc1 length:sizeof(apc1) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(kArgmaxTg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                        barrier();
+                        ArgmaxPC apc2{kArgmaxTg};
+                        [e setComputePipelineState:impl_->psoArgmaxStage2];
+                        [e setBuffer:impl_->stateArgmaxVals offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateArgmaxIdxs offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateBestToken offset:0 atIndex:2];
+                        [e setBytes:&apc2 length:sizeof(apc2) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kArgmaxTg, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                        sf_ran_greedy = true;
+                    } else if (sample_filter->top_k > 0u && sample_filter->top_k <= 256u) {
+                        ArgmaxPC apc1{hp.vocab_size};
+                        [e setComputePipelineState:impl_->psoArgmaxStage1];
+                        [e setBuffer:impl_->stateLogits offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateArgmaxVals offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateArgmaxIdxs offset:0 atIndex:2];
+                        [e setBytes:&apc1 length:sizeof(apc1) atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(kArgmaxTg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                        barrier();
+                        ArgmaxPC apc2{kArgmaxTg};
+                        [e setComputePipelineState:impl_->psoArgmaxValStage2];
+                        [e setBuffer:impl_->stateArgmaxVals offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateArgmaxIdxs offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateBestToken offset:0 atIndex:2];
+                        [e setBuffer:impl_->stateBestVal offset:0 atIndex:3];
+                        [e setBuffer:impl_->stateCandCount offset:0 atIndex:4];
+                        [e setBytes:&apc2 length:sizeof(apc2) atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kArgmaxTg, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                        barrier();
+                        const float margin = std::max(18.0f * sample_filter->temperature, 12.0f);
+                        FilterLogitsPC fpc{hp.vocab_size, margin, GpuSampleFilter::kMaxCandidates};
+                        [e setComputePipelineState:impl_->psoFilterLogits];
+                        [e setBuffer:impl_->stateLogits offset:0 atIndex:0];
+                        [e setBuffer:impl_->stateBestVal offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateCandCount offset:0 atIndex:2];
+                        [e setBuffer:impl_->stateCandVals offset:0 atIndex:3];
+                        [e setBuffer:impl_->stateCandIdxs offset:0 atIndex:4];
+                        [e setBytes:&fpc length:sizeof(fpc) atIndex:5];
+                        [e dispatchThreadgroups:MTLSizeMake(128u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        impl_->telemetryDispatches += 1;
+                        sf_ran_filter = true;
+                    }
+                } else if (greedy_token_out != nullptr) {
                     barrier();
                     if (use_par_argmax) {
                         constexpr uint32_t kArgmaxTg = 128u;
@@ -7598,12 +8018,36 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             if (use_moe_d_nr2)  impl_->fastSawMoeDownNr2 = true;
 
             if (want_head) {
-                if (greedy_token_out != nullptr) {
-                    *greedy_token_out = *static_cast<const uint32_t*>([impl_->stateBestToken contents]);
-                }
-                if (logits_out != nullptr) {
-                    std::memcpy(logits_out, [impl_->stateLogits contents],
-                                static_cast<size_t>(hp.vocab_size) * sizeof(float));
+                if (sample_filter != nullptr && (sf_ran_greedy || sf_ran_filter || sf_ran_penalty)) {
+                    sample_filter->repeat_penalty_applied_on_gpu = sf_ran_penalty;
+                    if (sf_ran_greedy) {
+                        sample_filter->used_gpu_greedy = true;
+                        sample_filter->greedy_token = *static_cast<const uint32_t*>([impl_->stateBestToken contents]);
+                    } else if (sf_ran_filter) {
+                        const uint32_t cnt = *static_cast<const uint32_t*>([impl_->stateCandCount contents]);
+                        if (cnt >= sample_filter->top_k && cnt <= GpuSampleFilter::kMaxCandidates) {
+                            sample_filter->used_gpu_candidates = true;
+                            sample_filter->cand_count = cnt;
+                            std::memcpy(sample_filter->cand_vals, [impl_->stateCandVals contents],
+                                        static_cast<size_t>(cnt) * sizeof(float));
+                            std::memcpy(sample_filter->cand_idxs, [impl_->stateCandIdxs contents],
+                                        static_cast<size_t>(cnt) * sizeof(uint32_t));
+                        } else if (logits_out != nullptr) {
+                            std::memcpy(logits_out, [impl_->stateLogits contents],
+                                        static_cast<size_t>(hp.vocab_size) * sizeof(float));
+                        }
+                    } else if (logits_out != nullptr) {
+                        std::memcpy(logits_out, [impl_->stateLogits contents],
+                                    static_cast<size_t>(hp.vocab_size) * sizeof(float));
+                    }
+                } else {
+                    if (greedy_token_out != nullptr) {
+                        *greedy_token_out = *static_cast<const uint32_t*>([impl_->stateBestToken contents]);
+                    }
+                    if (logits_out != nullptr) {
+                        std::memcpy(logits_out, [impl_->stateLogits contents],
+                                    static_cast<size_t>(hp.vocab_size) * sizeof(float));
+                    }
                 }
             }
             return true;
@@ -8038,8 +8482,10 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
 bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                      const uint32_t* token_ids, uint32_t n_tokens, uint32_t start_pos,
                                      float* last_logits_out, bool compute_last_logits,
-                                     uint32_t* greedy_token_out) {
+                                     uint32_t* greedy_token_out,
+                                     GpuSampleFilter* sample_filter) {
     @autoreleasepool {
+        if (sample_filter) sample_filter->clearOutputs();
         if (!impl_->ready || !impl_->statePrepared || !token_ids || n_tokens == 0) {
             impl_->lastErr = "forwardBatchGpu precondition failed";
             return false;
@@ -8050,7 +8496,8 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
         }
         if (n_tokens == 1u) {
             return forwardTokenGpu(/*model=*/{}, token_ids[0], start_pos,
-                                   last_logits_out, compute_last_logits, true, greedy_token_out);
+                                   last_logits_out, compute_last_logits, true,
+                                   greedy_token_out, sample_filter);
         }
 
         const auto& hp = impl_->stateHp;
@@ -8076,7 +8523,8 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                 if (!forwardTokenGpu(/*model=*/{}, token_ids[offset], chunk_pos,
                                      is_last_chunk ? last_logits_out : nullptr,
                                      compute_last_logits && is_last_chunk, true,
-                                     is_last_chunk ? greedy_token_out : nullptr)) {
+                                     is_last_chunk ? greedy_token_out : nullptr,
+                                     is_last_chunk ? sample_filter : nullptr)) {
                     return false;
                 }
                 offset += 1u;
@@ -8090,7 +8538,8 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                     if (!forwardTokenGpu({}, token_ids[offset + i], chunk_pos + i,
                                          last_tok ? last_logits_out : nullptr,
                                          compute_last_logits && last_tok, true,
-                                         last_tok ? greedy_token_out : nullptr)) {
+                                         last_tok ? greedy_token_out : nullptr,
+                                         last_tok ? sample_filter : nullptr)) {
                         return false;
                     }
                 }
@@ -8153,7 +8602,8 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
 
             // 2. Layers
             const bool want_head = compute_last_logits && is_last_chunk &&
-                                   (last_logits_out != nullptr || greedy_token_out != nullptr);
+                                   (last_logits_out != nullptr || greedy_token_out != nullptr ||
+                                    (sample_filter != nullptr && sample_filter->enabled));
             bool next_attn_norm_done = false;
             bool output_norm_done = false;
             for (uint32_t l = 0; l < hp.n_layers; ++l) {
@@ -8559,6 +9009,8 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                 }
             }
 
+            bool b_sf_filter = false;
+            bool b_sf_greedy = false;
             if (want_head) {
                 const uint64_t last_tok_byte_off = static_cast<uint64_t>(B - 1u) * hp.n_embd * sizeof(float);
                 if (output_norm_done) {
@@ -8623,7 +9075,64 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                     })) return false;
                 }
 
-                if (greedy_token_out != nullptr) {
+                const bool b_sf_active = !per_op_trace && impl_->useGpuSampleFilter &&
+                                         sample_filter != nullptr && sample_filter->enabled &&
+                                         impl_->useParArgmax && impl_->psoArgmaxStage1 &&
+                                         impl_->psoArgmaxStage2 && impl_->psoArgmaxValStage2 &&
+                                         impl_->psoFilterLogits && impl_->stateArgmaxVals &&
+                                         impl_->stateArgmaxIdxs && impl_->stateBestVal &&
+                                         impl_->stateCandCount && impl_->stateCandVals &&
+                                         impl_->stateCandIdxs;
+                if (b_sf_active && sample_filter->temperature <= 0.0f) {
+                    constexpr uint32_t kArgmaxTg = 128u;
+                    ArgmaxPC apc1{hp.vocab_size};
+                    [enc setComputePipelineState:impl_->psoArgmaxStage1];
+                    [enc setBuffer:impl_->stateLogits offset:0 atIndex:0];
+                    [enc setBuffer:impl_->stateArgmaxVals offset:0 atIndex:1];
+                    [enc setBuffer:impl_->stateArgmaxIdxs offset:0 atIndex:2];
+                    [enc setBytes:&apc1 length:sizeof(apc1) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(kArgmaxTg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    ArgmaxPC apc2{kArgmaxTg};
+                    [enc setComputePipelineState:impl_->psoArgmaxStage2];
+                    [enc setBuffer:impl_->stateArgmaxVals offset:0 atIndex:0];
+                    [enc setBuffer:impl_->stateArgmaxIdxs offset:0 atIndex:1];
+                    [enc setBuffer:impl_->stateBestToken offset:0 atIndex:2];
+                    [enc setBytes:&apc2 length:sizeof(apc2) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kArgmaxTg, 1, 1)];
+                    impl_->telemetryDispatches += 2;
+                    b_sf_greedy = true;
+                } else if (b_sf_active && sample_filter->temperature > 0.0f &&
+                           sample_filter->top_k > 0u && sample_filter->top_k <= 256u) {
+                    constexpr uint32_t kArgmaxTg = 128u;
+                    ArgmaxPC apc1{hp.vocab_size};
+                    [enc setComputePipelineState:impl_->psoArgmaxStage1];
+                    [enc setBuffer:impl_->stateLogits offset:0 atIndex:0];
+                    [enc setBuffer:impl_->stateArgmaxVals offset:0 atIndex:1];
+                    [enc setBuffer:impl_->stateArgmaxIdxs offset:0 atIndex:2];
+                    [enc setBytes:&apc1 length:sizeof(apc1) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(kArgmaxTg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    ArgmaxPC apc2{kArgmaxTg};
+                    [enc setComputePipelineState:impl_->psoArgmaxValStage2];
+                    [enc setBuffer:impl_->stateArgmaxVals offset:0 atIndex:0];
+                    [enc setBuffer:impl_->stateArgmaxIdxs offset:0 atIndex:1];
+                    [enc setBuffer:impl_->stateBestToken offset:0 atIndex:2];
+                    [enc setBuffer:impl_->stateBestVal offset:0 atIndex:3];
+                    [enc setBuffer:impl_->stateCandCount offset:0 atIndex:4];
+                    [enc setBytes:&apc2 length:sizeof(apc2) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kArgmaxTg, 1, 1)];
+                    const float margin = std::max(18.0f * sample_filter->temperature, 12.0f);
+                    FilterLogitsPC fpc{hp.vocab_size, margin, GpuSampleFilter::kMaxCandidates};
+                    [enc setComputePipelineState:impl_->psoFilterLogits];
+                    [enc setBuffer:impl_->stateLogits offset:0 atIndex:0];
+                    [enc setBuffer:impl_->stateBestVal offset:0 atIndex:1];
+                    [enc setBuffer:impl_->stateCandCount offset:0 atIndex:2];
+                    [enc setBuffer:impl_->stateCandVals offset:0 atIndex:3];
+                    [enc setBuffer:impl_->stateCandIdxs offset:0 atIndex:4];
+                    [enc setBytes:&fpc length:sizeof(fpc) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(128u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    impl_->telemetryDispatches += 3;
+                    b_sf_filter = true;
+                } else if (greedy_token_out != nullptr) {
                     if (!runPrefillOp("argmax_f32", "F32", "[" + std::to_string(hp.vocab_size) + "]", "[1]",
                                       [&](id<MTLComputeCommandEncoder> e) {
                         ArgmaxPC apc{hp.vocab_size};
@@ -8645,12 +9154,32 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
             }
 
             if (want_head) {
-                if (greedy_token_out != nullptr) {
-                    *greedy_token_out = *static_cast<const uint32_t*>([impl_->stateBestToken contents]);
-                }
-                if (last_logits_out != nullptr) {
-                    std::memcpy(last_logits_out, [impl_->stateLogits contents],
-                                static_cast<size_t>(hp.vocab_size) * sizeof(float));
+                if (sample_filter != nullptr && (b_sf_greedy || b_sf_filter)) {
+                    if (b_sf_greedy) {
+                        sample_filter->used_gpu_greedy = true;
+                        sample_filter->greedy_token = *static_cast<const uint32_t*>([impl_->stateBestToken contents]);
+                    } else {
+                        const uint32_t cnt = *static_cast<const uint32_t*>([impl_->stateCandCount contents]);
+                        if (cnt >= sample_filter->top_k && cnt <= GpuSampleFilter::kMaxCandidates) {
+                            sample_filter->used_gpu_candidates = true;
+                            sample_filter->cand_count = cnt;
+                            std::memcpy(sample_filter->cand_vals, [impl_->stateCandVals contents],
+                                        static_cast<size_t>(cnt) * sizeof(float));
+                            std::memcpy(sample_filter->cand_idxs, [impl_->stateCandIdxs contents],
+                                        static_cast<size_t>(cnt) * sizeof(uint32_t));
+                        } else if (last_logits_out != nullptr) {
+                            std::memcpy(last_logits_out, [impl_->stateLogits contents],
+                                        static_cast<size_t>(hp.vocab_size) * sizeof(float));
+                        }
+                    }
+                } else {
+                    if (greedy_token_out != nullptr) {
+                        *greedy_token_out = *static_cast<const uint32_t*>([impl_->stateBestToken contents]);
+                    }
+                    if (last_logits_out != nullptr) {
+                        std::memcpy(last_logits_out, [impl_->stateLogits contents],
+                                    static_cast<size_t>(hp.vocab_size) * sizeof(float));
+                    }
                 }
             }
 
@@ -8845,6 +9374,8 @@ void MetalTensorOps::shutdown() {
         impl_->psoQMatvecIQ4XS2BlkNr2Sg2 = impl_->psoQMatvecIQ4XS2BlkNr4Sg2 = nil;
         impl_->psoMoeGateUpIQ4XS2BlkSg2 = impl_->psoMoeDownIQ4XS2BlkSg2 = nil;
         impl_->psoMoeDownIQ4XS1BlkSg2 = impl_->psoMoeDownReduceIQ4XSSg2 = nil;
+        impl_->psoAttnF16FlashS1 = impl_->psoAttnF16FlashS2 = nil;
+        impl_->psoApplyRepeatPenalty = impl_->psoArgmaxValStage2 = impl_->psoFilterLogits = nil;
 
         impl_->library = nil;
         impl_->queue   = nil;

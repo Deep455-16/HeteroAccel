@@ -7,6 +7,7 @@
 #include "gguf_fixture.h"
 #include "hydroxl/HydroXLDequant.h"
 #include "hydroxl/HydroXLModel.h"
+#include "hydroxl/HydroXLSampler.h"
 #include "hydroxl/KernelSelector.h"
 #include "hydroxl/MetalTensorOps.h"
 #include "orchestration/HydroXLEngineAdapter.h"
@@ -312,6 +313,110 @@ void testM2MetalParity() {
     CHECK(d_m1  < 1e-3f, "M1 concurrent+private max logit diff < 1e-3");
     CHECK(d_m2  < 1e-3f, "M2 all multi-block+fused QKV kernels max logit diff < 1e-3");
     CHECK(d_m25 < 1e-3f, "M2.5 split-K + NSG=2 + 2-CB + par-argmax max logit diff < 1e-3");
+
+    // Multi-step FlashDecoding GQA parity (pos=0..70, covers both n_splits==1 and n_splits>1)
+    // and GPU repeat-penalty + candidate pre-filter bit-identical parity against CPU HydroXLSampler.
+    auto runFlashAndFilter = [&](bool use_flash) -> std::pair<std::vector<float>, std::vector<float>> {
+        setEnvVar("HETEROACCEL_METAL_FLASH_GQA", use_flash ? "1" : "0");
+        setEnvVar("HETEROACCEL_METAL_GPU_SAMPLE_FILTER", "1");
+        HydroXLModel model;
+        std::string aerr;
+        if (!model.load(tmp.string())) { ++g_fail; return {}; }
+        MetalTensorOps ops;
+        if (!ops.initialize(aerr)) { ++g_fail; return {}; }
+        const auto& hp = model.hparams();
+        ops.registerMappedRegion(model.mappedData(), model.mappedSize());
+        auto upF32 = [&](const std::string& n, const std::vector<float>& v) {
+            if (!v.empty()) ops.uploadTensor(n, v.data(), static_cast<uint32_t>(v.size()));
+        };
+        auto upQ = [&](const std::string& n, const QuantTensorView& v) {
+            ops.uploadQuantTensor(n, v);
+        };
+        upF32("output_norm", model.outputNorm());
+        upQ("token_embd", model.tokenEmbeddingView());
+        upQ("output.weight", model.lmHeadView());
+        for (uint32_t l = 0; l < hp.n_layers; ++l) {
+            const auto& w = model.layer(l);
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            upF32(pfx + "attn_norm", w.attn_norm);
+            upF32(pfx + "ffn_norm", w.ffn_norm);
+            upF32(pfx + "attn_q_norm", w.attn_q_norm);
+            upF32(pfx + "attn_k_norm", w.attn_k_norm);
+            upQ(pfx + "attn_q", w.attn_q_view);
+            upQ(pfx + "attn_k", w.attn_k_view);
+            upQ(pfx + "attn_v", w.attn_v_view);
+            upQ(pfx + "attn_output", w.attn_out_view);
+            upF32(pfx + "ffn_gate_inp", w.ffn_gate_inp);
+            upQ(pfx + "ffn_gate_exps", w.ffn_gate_exps_view);
+            upQ(pfx + "ffn_up_exps", w.ffn_up_exps_view);
+            upQ(pfx + "ffn_down_exps", w.ffn_down_exps_view);
+        }
+        CHECK(ops.prepareTransformerState(hp, 128, 1, false), "prepareTransformerState(128) succeeded");
+        std::vector<float> l_short(hp.vocab_size, 0.0f);
+        std::vector<float> l_long(hp.vocab_size, 0.0f);
+        for (uint32_t p = 0; p < 71; ++p) {
+            const bool want_s = (p == 15);
+            const bool want_l = (p == 70);
+            float* out_p = want_s ? l_short.data() : (want_l ? l_long.data() : nullptr);
+            CHECK(ops.forwardTokenGpu(model, (p % 13) + 1, p, out_p, want_s || want_l, true, nullptr),
+                  "multi-step forwardTokenGpu succeeded");
+        }
+        if (use_flash) {
+            // Verify GPU repeat-penalty + candidate filter matches full-vocab CPU HydroXLSampler
+            const uint32_t recent[] = {0, 1, 2, 5, 10, 15, 20};
+            std::vector<TokenID> past_vec = {0, 1, 2, 5, 10, 15, 20};
+            std::vector<float> raw_logits(hp.vocab_size, 0.0f);
+            CHECK(ops.forwardTokenGpu(model, 7, 71, raw_logits.data(), true, true, nullptr, nullptr),
+                  "baseline raw logits for filter check");
+            GpuSampleFilter sf;
+            sf.enabled = true;
+            sf.temperature = 0.6f;
+            sf.repeat_penalty = 1.05f;
+            sf.top_k = 20;
+            sf.recent_tokens = recent;
+            sf.n_recent = 7;
+            std::vector<float> fb_logits(hp.vocab_size, 0.0f);
+            CHECK(ops.forwardTokenGpu(model, 7, 71, fb_logits.data(), true, true, nullptr, &sf),
+                  "GpuSampleFilter forwardTokenGpu succeeded");
+            SamplerParams sp;
+            sp.temperature = 0.6f; sp.top_k = 20; sp.top_p = 0.9f;
+            sp.repeat_penalty = 1.05f; sp.seed = 777;
+            HydroXLSampler s_cpu(sp), s_gpu(sp);
+            TokenID tok_cpu = s_cpu.sample(raw_logits.data(), hp.vocab_size, past_vec);
+            TokenID tok_gpu = sf.used_gpu_candidates
+                                  ? s_gpu.sampleCandidates(sf.cand_vals, sf.cand_idxs, sf.cand_count)
+                                  : s_gpu.sample(fb_logits.data(), hp.vocab_size,
+                                                 sf.repeat_penalty_applied_on_gpu ? std::vector<TokenID>{} : past_vec);
+            CHECK(tok_cpu == tok_gpu, "GpuSampleFilter matches CPU HydroXLSampler bit-identically (temp=0.6)");
+
+            // Penalized greedy (temp=0.0, repeat_penalty=1.05)
+            GpuSampleFilter sfg;
+            sfg.enabled = true; sfg.temperature = 0.0f; sfg.repeat_penalty = 1.05f;
+            sfg.top_k = 0; sfg.recent_tokens = recent; sfg.n_recent = 7;
+            CHECK(ops.forwardTokenGpu(model, 7, 71, nullptr, true, true, nullptr, &sfg),
+                  "GpuSampleFilter penalized greedy succeeded");
+            CHECK(sfg.used_gpu_greedy, "Penalized greedy stays on GPU (no 607KB copy)");
+            SamplerParams spg;
+            spg.temperature = 0.0f; spg.repeat_penalty = 1.05f; spg.seed = 42;
+            HydroXLSampler sg_cpu(spg);
+            TokenID g_cpu = sg_cpu.sample(raw_logits.data(), hp.vocab_size, past_vec);
+            CHECK(static_cast<uint32_t>(g_cpu) == sfg.greedy_token,
+                  "GpuSampleFilter penalized greedy matches CPU bit-identically");
+        }
+        ops.shutdown();
+        return {l_short, l_long};
+    };
+
+    auto online_res = runFlashAndFilter(false);
+    auto flash_res  = runFlashAndFilter(true);
+    setEnvVar("HETEROACCEL_METAL_FLASH_GQA", nullptr);
+    setEnvVar("HETEROACCEL_METAL_GPU_SAMPLE_FILTER", nullptr);
+    float d_flash_short = maxDiff(online_res.first, flash_res.first);
+    float d_flash_long  = maxDiff(online_res.second, flash_res.second);
+    std::cout << "  FlashGQA (pos=15, n_splits=1) max|d| = " << d_flash_short << "\n";
+    std::cout << "  FlashGQA (pos=70, n_splits>1) max|d| = " << d_flash_long << "\n";
+    CHECK(d_flash_short < 1e-3f, "FlashDecoding GQA n_splits=1 max logit diff < 1e-3");
+    CHECK(d_flash_long  < 1e-3f, "FlashDecoding GQA n_splits>1 max logit diff < 1e-3");
 
     std::error_code ec;
     fs::remove(tmp, ec);
