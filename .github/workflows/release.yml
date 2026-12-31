@@ -76,12 +76,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        # GGML_NATIVE=OFF: the package must not depend on the build machine's CPU.
+        # The package must not depend on the CPU or the BLAS library of the build machine.
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DHYDROXL_PACKAGED=ON
           -DHYDROXL_VERSION_SUFFIX=${{ needs.plan.outputs.suffix }}
           -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF
-          -DHETEROACCEL_ENABLE_VULKAN=OFF -DHETEROACCEL_ENABLE_CUDA=OFF
+          -DHETEROACCEL_ENABLE_VULKAN=OFF -DHETEROACCEL_ENABLE_CUDA=OFF -DHETEROACCEL_ENABLE_BLAS=OFF
           ${{ matrix.flags }}
       - name: Build
         run: >
