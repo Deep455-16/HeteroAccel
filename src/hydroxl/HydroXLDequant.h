@@ -121,6 +121,7 @@ float dot_quant_row(GGMLType type, const void* raw_row,
 // ---------------------------------------------------------------------------
 struct alignas(32) BlockQ8_0 {
     float   d = 0.0f;
+    int32_t sum = 0;   ///< sum of qs, for weight formats with an additive minimum
     int8_t  qs[32]{};
 };
 

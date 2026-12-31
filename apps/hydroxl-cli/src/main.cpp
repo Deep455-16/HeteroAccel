@@ -8,11 +8,23 @@
 #include "terminal.h"
 #include "update.h"
 
+#include "generation/Calculator.h"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <iostream>
 #include <string>
 #include <vector>
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    SetConsoleOutputCP(CP_UTF8);
+#endif
     using namespace hydroxl_cli;
 
     std::vector<std::string> args;
@@ -41,6 +53,24 @@ int main(int argc, char** argv) {
             std::cout << "hydroxl " << HYDROXL_CLI_VERSION << " (HeteroAccel commit " << HYDROXL_GIT_COMMIT << ")\n";
         }
         return 0;
+    }
+
+    if (cmd.command == "calc") {
+        using namespace agr::generation;
+        try {
+            const MathResult r = calculate(cmd.expression);
+            if (cmd.json) {
+                std::cout << "{\"expression\": \"" << term::jsonEscape(r.expression) << "\", \"result\": \"" << term::jsonEscape(r.value)
+                          << "\", \"exact\": " << (r.exact ? "true" : "false") << "}\n";
+            } else {
+                std::cout << r.line() << "\n";
+            }
+            return 0;
+        } catch (const MathError& e) {
+            if (cmd.json) std::cout << "{\"error\": \"" << term::jsonEscape(e.what()) << "\"}\n";
+            else std::cerr << "Cannot calculate this: " << e.what() << ".\n";
+            return 1;
+        }
     }
 
     HydroXLConfig cfg;

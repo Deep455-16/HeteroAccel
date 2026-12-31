@@ -27,6 +27,9 @@ enum class Output {
 /// timeout_seconds <= 0 waits forever.
 ProcessResult runProcess(const std::vector<std::string>& argv, Output mode, int timeout_seconds = 0);
 
+/// "curl" or "tar" as a program for runProcess; on Windows the copy shipped with the system.
+std::string systemTool(const char* name);
+
 /// Absolute path of the running executable with symlinks resolved, or "".
 std::string currentExecutablePath();
 

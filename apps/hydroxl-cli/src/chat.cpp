@@ -8,7 +8,11 @@
 #include "terminal.h"
 #include "update.h"
 
+#include "generation/Calculator.h"
 #include "generation/ConversationManager.h"
+#include "generation/LoopGuard.h"
+#include "generation/MathText.h"
+#include "generation/GenerationBudget.h"
 #include "generation/ModelChatAdapter.h"
 #include "generation/ReasoningParser.h"
 #include "hardware/MemoryTelemetry.h"
@@ -16,7 +20,9 @@
 #include "orchestration/HardwareDetector.h"
 #include "orchestration/OrchestratorInit.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <ctime>
@@ -180,6 +186,57 @@ std::string resolveBackendDeviceName(const std::string& bid) {
     return "CPU";
 }
 
+/// Last stage before the terminal: renders formulas and checks each finished line's arithmetic.
+class AnswerPrinter {
+public:
+    explicit AnswerPrinter(bool enabled)
+        : enabled_(enabled),
+          math_([this](const std::string& t) { print(t); }, term::isTty() ? term::bold() : "", term::isTty() ? term::reset() : "") {}
+
+    void feed(const std::string& text) {
+        if (enabled_) math_.feed(text);
+        else std::cout << text << std::flush;
+    }
+    void finish() {
+        if (!enabled_) return;
+        math_.finish();
+        checkLine();
+    }
+
+private:
+    void print(const std::string& t) {
+        size_t a = 0;
+        for (size_t nl; (nl = t.find('\n', a)) != std::string::npos; a = nl + 1) {
+            std::cout << t.substr(a, nl - a);
+            line_ += t.substr(a, nl - a);
+            checkLine();
+            std::cout << "\n";
+        }
+        std::cout << t.substr(a) << std::flush;
+        line_ += t.substr(a);
+    }
+    void checkLine() {
+        std::string plain;
+        for (size_t i = 0; i < line_.size(); ++i) {
+            if (line_[i] == '\x1b') {  // terminal style codes end with a letter
+                while (i < line_.size() && !std::isalpha(static_cast<unsigned char>(line_[i]))) ++i;
+            } else {
+                plain += line_[i];
+            }
+        }
+        line_.clear();
+        if (plain.rfind("```", 0) == 0) { code_ = !code_; return; }
+        if (code_) return;
+        for (const auto& fix : agr::generation::checkEquations(plain)) {
+            std::cout << "\n" << term::yellow() << "  ↳ corrected: " << fix << term::reset();
+        }
+    }
+
+    bool enabled_, code_ = false;
+    std::string line_;
+    agr::generation::MathTextStream math_;
+};
+
 struct ActiveRuntime {
     std::shared_ptr<agr::orchestration::IInferenceEngine> engine;
     std::string model_path;
@@ -266,6 +323,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
     std::string err;
     if (!rt.load(model_path, backend_req, n_ctx, err)) {
         std::cerr << term::red() << "Error: " << err << term::reset() << "\n";
+        if (err.find("ARCH_UNSUPPORTED") != std::string::npos) explainOutdatedBuild(cfg);
         std::cerr << "Tip: run './hydroxl models scan' or pass '--model <path>' / '--backend <name>'.\n";
         return 1;
     }
@@ -552,7 +610,24 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
         }
 
         // Normal prompt -> stream generation via universal ConversationManager + ReasoningStreamParser
-        conv.addUserMessage(input);
+        std::string message = input;
+        if (cfg.math_assist) {
+            const auto math = agr::generation::findCalculations(input);
+            std::string verified;
+            for (const auto& r : math.results) verified += (verified.empty() ? "" : "\n") + r.line();
+            if (math.complete) {
+                // Nothing here needs a language model, and it could only get the digits wrong.
+                std::cout << "\n" << term::cyan() << term::bold() << "HydroXL: " << term::reset() << verified << "\n"
+                          << term::dim() << "[exact calculator]\n\n" << term::reset();
+                conv.addUserMessage(input);
+                conv.commitAssistantReply(verified);
+                continue;
+            }
+            if (!verified.empty() && verified.size() < 1000) {
+                message += "\n\n(Verified calculator results, use these values as they are:\n" + verified + ")";
+            }
+        }
+        conv.addUserMessage(message);
         auto turn = conv.buildTurnPrompt(cfg.think);
 
         agr::orchestration::InferenceRequest req;
@@ -572,9 +647,13 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
         std::cout << "\n" << term::cyan() << term::bold() << "HydroXL: " << term::reset() << std::flush;
         bool printed_think_header = false;
         bool in_think_display = false;
+        const bool repeats = agr::generation::LoopGuard::asksForRepetition(input);
+        agr::generation::LoopGuard answer_guard(repeats), thought_guard(repeats);
+        AnswerPrinter printer(cfg.math_assist);
         agr::generation::ReasoningStreamParser parser(
             turn.starts_in_reasoning,
             [&](const std::string& thought) {
+                thought_guard.feed(thought);
                 if (!cfg.think) return;
                 if (!printed_think_header) {
                     std::cout << term::dim() << "(thinking) ";
@@ -588,7 +667,8 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                     std::cout << term::reset() << "\n\n" << std::flush;
                     in_think_display = false;
                 }
-                std::cout << answer << std::flush;
+                answer_guard.feed(answer);
+                printer.feed(answer);
             });
 
         g_generating.store(true, std::memory_order_release);
@@ -598,9 +678,11 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
         bool ok = rt.engine->run_stream(req, [&](const std::string& piece, int /*tok_id*/) -> bool {
             if (g_cancel_active.load(std::memory_order_acquire)) return false;
             parser.feed(piece);
-            return true;
+            return !answer_guard.looping() && !thought_guard.looping();
         }, res);
         parser.finish();
+        printer.finish();
+        const bool looped = answer_guard.looping() || thought_guard.looping();
         if (in_think_display) {
             std::cout << term::reset();
             in_think_display = false;
@@ -610,7 +692,14 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
         g_generating.store(false, std::memory_order_release);
         std::cout << "\n";
 
-        if (!ok && !g_cancel_active.load(std::memory_order_acquire)) {
+        if (looped) {
+            std::cout << term::yellow() << "[stopped: " << (answer_guard.looping() ? answer_guard : thought_guard).reason() << "]\n" << term::reset();
+        } else if (res.finish_reason == agr::generation::finish::kMaxTokens || res.finish_reason == agr::generation::finish::kContextLimit) {
+            std::cout << term::yellow() << "[incomplete: " << (res.finish_reason == agr::generation::finish::kMaxTokens ? "token" : "context")
+                      << " limit reached; say \"continue\" for more]\n" << term::reset();
+        }
+
+        if (!ok && !looped && !g_cancel_active.load(std::memory_order_acquire)) {
             std::cerr << term::red() << "Generation error: " << res.error << term::reset() << "\n\n";
             conv.rollbackLastUserMessage();
             continue;
@@ -618,7 +707,9 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
         if (g_cancel_active.load(std::memory_order_acquire)) {
             std::cout << term::yellow() << "[cancelled]\n" << term::reset();
         }
-        const std::string clean_reply = parser.answerText();
+        std::string clean_reply = parser.answerText();
+        // Keep the loop out of the history, or the model would pick it up again.
+        if (answer_guard.looping()) clean_reply.resize(std::min(clean_reply.size(), answer_guard.keep()));
         if (!clean_reply.empty()) {
             conv.commitAssistantReply(clean_reply);
         } else if (g_cancel_active.load(std::memory_order_acquire)) {

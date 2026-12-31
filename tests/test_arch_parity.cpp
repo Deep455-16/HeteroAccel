@@ -17,11 +17,14 @@
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLKVCache.h"
 #include "hydroxl/HydroXLModel.h"
+#include "hydroxl/HydroXLOps.h"
 #include "orchestration/HydroXLEngineAdapter.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <set>
@@ -522,10 +525,18 @@ void testMetal() {
     std::cout << "  " << ran << " fixtures ran on Metal\n";
 }
 
-/// Manual check on a real model: test_arch_parity <model.gguf>. Teacher-forces a short text and
+/// Manual check on a real model: test_arch_parity <model.gguf> [tokens to generate]. Teacher-forces a short text and
 /// compares every position's logits. Weights stay file-backed in both engines, so a model larger
-/// than RAM runs slowly instead of swapping.
-int compareRealModel(const std::string& path) {
+/// than RAM runs slowly instead of swapping. Then both engines continue the text greedily, twice,
+/// with the same thread count: the first pass includes disk reads, the second mostly does not.
+int compareRealModel(const std::string& path, int generate) {
+    using Clock = std::chrono::steady_clock;
+    const auto seconds = [](Clock::time_point a) { return std::chrono::duration<double>(Clock::now() - a).count(); };
+    const auto report = [](const char* engine, int pass, size_t prompt, double pre, int made, double dec) {
+        std::printf("  %-10s pass %d: prefill %.2f tok/s, decode %.2f tok/s\n", engine, pass, static_cast<double>(prompt) / pre, made / dec);
+        std::fflush(stdout);
+    };
+    std::vector<llama_token> want, got;
     const std::string text = "Write a Python function that returns the n-th Fibonacci number.\n\n"
                              "def fibonacci(n):\n    if n < 2:\n        return n\n    return";
     std::vector<llama_token> toks(256);
@@ -544,8 +555,25 @@ int compareRealModel(const std::string& path) {
         toks.resize(static_cast<size_t>(n));
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx = 512;
+        cp.n_threads = cp.n_threads_batch = static_cast<int32_t>(hydroxl_cpu_thread_count());
         llama_context* ctx = llama_init_from_model(m, cp);
         if (!ctx) return 1;
+        for (int pass = 1; pass <= 2 && generate > 0; ++pass) {
+            llama_memory_clear(llama_get_memory(ctx), true);
+            want.clear();
+            auto t0 = Clock::now();
+            if (llama_decode(ctx, llama_batch_get_one(toks.data(), static_cast<int32_t>(toks.size()))) != 0) return 1;
+            const double pre = seconds(t0);
+            t0 = Clock::now();
+            for (int i = 0; i < generate; ++i) {
+                const float* l = llama_get_logits_ith(ctx, -1);
+                llama_token t = static_cast<llama_token>(std::max_element(l, l + llama_vocab_n_tokens(v)) - l);
+                want.push_back(t);
+                if (llama_decode(ctx, llama_batch_get_one(&t, 1)) != 0) return 1;
+            }
+            report("llama.cpp", pass, toks.size(), pre, generate, seconds(t0));
+        }
+        llama_memory_clear(llama_get_memory(ctx), true);
         for (llama_token t : toks) {
             if (llama_decode(ctx, llama_batch_get_one(&t, 1)) != 0) return 1;
             const float* l = llama_get_logits_ith(ctx, -1);
@@ -561,8 +589,27 @@ int compareRealModel(const std::string& path) {
     const auto& hp = m.hparams();
     HydroXLKVCache kv;
     if (!kv.allocate(hp.kvLayers(), hp.n_kv_heads, 512, hp.n_head_dim)) return 1;
+    m.enableExpertPaging();
     HydroXLForwardPass fp;
     fp.attach(&m, &kv);
+    for (int pass = 1; pass <= 2 && generate > 0; ++pass) {
+        std::vector<float> l;
+        std::vector<uint32_t> prompt(toks.begin(), toks.end());
+        got.clear();
+        auto t0 = Clock::now();
+        if (!fp.forwardBatch(prompt.data(), static_cast<uint32_t>(prompt.size()), 0, l)) { std::cerr << fp.lastError() << "\n"; return 1; }
+        const double pre = seconds(t0);
+        t0 = Clock::now();
+        for (int i = 0; i < generate; ++i) {
+            got.push_back(static_cast<llama_token>(argmax(l)));
+            if (!fp.forward(static_cast<uint32_t>(got.back()), static_cast<uint32_t>(toks.size()) + static_cast<uint32_t>(i), l)) return 1;
+        }
+        report("hydroxl", pass, toks.size(), pre, generate, seconds(t0));
+    }
+    if (generate > 0) {
+        const size_t same = static_cast<size_t>(std::mismatch(got.begin(), got.end(), want.begin()).first - got.begin());
+        std::cout << "  greedy continuation: first " << same << " of " << generate << " tokens identical\n";
+    }
     size_t agree = 0;
     double worst = 1.0;
     std::vector<float> l;
@@ -584,7 +631,7 @@ int compareRealModel(const std::string& path) {
 
 int main(int argc, char** argv) {
     llama_backend_init();
-    if (argc > 1) return compareRealModel(argv[1]);
+    if (argc > 1) return compareRealModel(argv[1], argc > 2 ? std::atoi(argv[2]) : 0);
     llama_log_set([](ggml_log_level lvl, const char* t, void*) { if (lvl >= GGML_LOG_LEVEL_ERROR) std::fputs(t, stderr); }, nullptr);
     std::cout << "=== Architecture parity against llama.cpp ===\n";
     testParity();

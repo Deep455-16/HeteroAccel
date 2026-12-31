@@ -1,5 +1,6 @@
 // apps/hydroxl-cli/src/monitor.cpp
 #include "monitor.h"
+#include "hub.h"
 #include "terminal.h"
 
 #include "hardware/HardwareDetector.h"
@@ -264,6 +265,16 @@ int runModelsCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, const S
         return 0;
     }
 
+    if (sub == "search") return runModelSearch(cmd);
+    if (sub == "compatibility") return runModelCompatibility(cfg, cmd);
+    if (sub == "discover" || (sub == "inspect" && !cmd.positional.empty() && looksLikeRepository(cmd.positional[0]))) {
+        if (cmd.positional.empty() || !looksLikeRepository(cmd.positional[0])) {
+            std::cerr << "Usage: ./hydroxl models discover <owner/name> [--json]\n";
+            return 1;
+        }
+        return runRepositoryReport(cmd.positional[0], cmd.json);
+    }
+
     if (sub == "info" || sub == "inspect") {
         std::string target = !cmd.positional.empty() ? cmd.positional[0]
                            : (!cmd.model.empty() ? cmd.model : cfg.resolvePath(cfg.default_model));
@@ -321,7 +332,7 @@ int runModelsCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, const S
     }
 
     if (sub != "scan" && sub != "list") {
-        std::cerr << "Unknown models subcommand '" << sub << "'. Use scan|info|loaded|inspect|compare.\n";
+        std::cerr << "Unknown models subcommand '" << sub << "'. Use scan|info|loaded|inspect|compare|compatibility|search|discover.\n";
         return 1;
     }
 

@@ -279,5 +279,48 @@ int main() {
         std::remove(gguf_path);
     }
 
+    // ------------------------------------------------------------------
+    // 8. Integer dot products equal decoding first and multiplying after
+    // ------------------------------------------------------------------
+    {
+        const uint32_t n = 2048;
+        std::vector<std::vector<BlockQ8_0>> acts(4);
+        std::vector<std::vector<float>> plain(4, std::vector<float>(n));
+        const void* ptrs[4];
+        for (uint32_t t = 0; t < 4; ++t) {
+            const auto x = makeInput(n, 2800u + t, -3.0f, 1.0f);  // non-zero mean exercises the minimum term
+            acts[t].resize(n / 32);
+            quantize_row_q8_0(x.data(), acts[t].data(), n);
+            for (uint32_t i = 0; i < n; ++i) plain[t][i] = acts[t][i / 32].d * acts[t][i / 32].qs[i % 32];
+            ptrs[t] = acts[t].data();
+        }
+        const auto src = makeInput(n, 2810u, -1.75f, 2.25f);
+        std::vector<block_q4_1> w41(n / 32); quantize_row_q4_1_ref(src.data(), w41.data(), n);
+        std::vector<block_q5_0> w50(n / 32); quantize_row_q5_0_ref(src.data(), w50.data(), n);
+        std::vector<block_q5_1> w51(n / 32); quantize_row_q5_1_ref(src.data(), w51.data(), n);
+        std::vector<block_q4_0> w40(n / 32); quantize_row_q4_0_ref(src.data(), w40.data(), n);
+        std::vector<block_q8_0> w80(n / 32); quantize_row_q8_0_ref(src.data(), w80.data(), n);
+        const std::pair<GGMLType, const void*> formats[] = {
+            {GGMLType::Q4_0, w40.data()}, {GGMLType::Q8_0, w80.data()},
+            {GGMLType::Q4_1, w41.data()}, {GGMLType::Q5_0, w50.data()}, {GGMLType::Q5_1, w51.data()}};
+        for (const auto& [type, raw] : formats) {
+            AGR_CHECK(quant_supports_q8_dot(type) && !quant_uses_q8_k_dot(type));
+            std::vector<float> w(n);
+            AGR_CHECK(dequantize_tensor(type, raw, w.data(), n));
+            for (uint32_t batch = 1; batch <= 4; ++batch) {
+                float got[4];
+                dot_quant_row_q8_batch4(type, raw, ptrs, batch, n, got);
+                for (uint32_t t = 0; t < batch; ++t) {
+                    double want = 0.0, mag = 0.0;
+                    for (uint32_t i = 0; i < n; ++i) {
+                        want += static_cast<double>(w[i]) * plain[t][i];
+                        mag += std::fabs(static_cast<double>(w[i]) * plain[t][i]);
+                    }
+                    AGR_CHECK(std::fabs(got[t] - want) <= 1e-5 * mag);
+                }
+            }
+        }
+    }
+
     AGR_TEST_MAIN_END()
 }

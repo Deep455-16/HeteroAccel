@@ -336,6 +336,8 @@ set_tests_properties(
 )
 
 
+agr_add_test(test_parallel_pool test_parallel_pool.cpp)
+
 # Phase 27 - HydroXL Universal Model & Quantization Support
 agr_add_test(test_p27_quant_decoders test_p27_quant_decoders.cpp)
 target_link_libraries(test_p27_quant_decoders PRIVATE ggml)
@@ -460,18 +462,25 @@ agr_add_test(test_hydroxl_cli test_hydroxl_cli.cpp)
 target_sources(test_hydroxl_cli PRIVATE
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/commands.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/config.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/hub.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/monitor.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/subprocess.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/terminal.cpp
 )
 target_include_directories(test_hydroxl_cli PRIVATE
+    ${llama_cpp_SOURCE_DIR}/vendor
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src
     ${CMAKE_SOURCE_DIR}/src
 )
-target_link_libraries(test_hydroxl_cli PRIVATE agr_orchestration agr_hydroxl agr_core)
+target_link_libraries(test_hydroxl_cli PRIVATE agr_compat agr_orchestration agr_hydroxl agr_core)
 target_compile_definitions(test_hydroxl_cli PRIVATE
     HYDROXL_CLI_VERSION="${PROJECT_VERSION}"
     HYDROXL_GIT_COMMIT="test"
 )
+
+# M15 - Calculator, formula rendering and loop detection
+agr_add_test(test_math_assist test_math_assist.cpp)
+target_link_libraries(test_math_assist PRIVATE agr_generation)
 
 # M13 - Self-updater: pure logic, then complete updates of a small self-replacing
 # program built from the real update engine (loopback releases and local Git remotes).

@@ -31,6 +31,7 @@ struct HydroXLConfig {
     std::string chat_mode = "auto"; // "auto" | "chat" | "raw"
     bool think = false;
     bool runtime_identity = true;   // Inject concise HydroXL runtime identity in interactive chat
+    bool math_assist = true;        // Exact calculator, equation checks and readable formulas in chat
     bool reuse_kv_prefix = true;    // Reuse unchanged KV prefix across multi-turn chat
     std::string system_prompt;      // Empty => model-agnostic default assistant instruction
     bool verbose = false;

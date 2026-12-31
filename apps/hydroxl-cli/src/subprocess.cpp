@@ -221,4 +221,13 @@ std::string currentExecutablePath() {
 
 #endif
 
+std::string systemTool(const char* name) {
+#if defined(_WIN32)
+    // curl and tar ship with Windows 10+. Other copies on PATH (Git, MSYS) treat C:\ differently.
+    wchar_t dir[MAX_PATH];
+    if (GetSystemDirectoryW(dir, MAX_PATH) > 0) return (fs::path(dir) / (std::string(name) + ".exe")).u8string();
+#endif
+    return name;
+}
+
 } // namespace hydroxl_cli

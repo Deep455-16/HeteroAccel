@@ -1,6 +1,7 @@
 // apps/hydroxl-cli/src/benchmark.cpp
 #include "benchmark.h"
 #include "terminal.h"
+#include "update.h"
 
 #include "hardware/MemoryTelemetry.h"
 #include "orchestration/EngineOrchestrator.h"
@@ -136,6 +137,7 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         auto engine = orch.create_engine(sel, sreq, err);
         if (!engine) {
             std::cerr << term::red() << "Failed to initialize backend '" << bid << "': " << err << term::reset() << "\n";
+            if (err.find("ARCH_UNSUPPORTED") != std::string::npos) explainOutdatedBuild(cfg);
             if (!cmd.all) return 1;
             continue;
         }

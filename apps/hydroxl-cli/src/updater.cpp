@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -78,15 +79,6 @@ bool confirm(const UpdateRequest& req, std::istream& in, const std::string& ques
     }
     std::cout << "Update cancelled. No changes were made.\n";
     return false;
-}
-
-std::string systemTool(const char* name) {
-#if defined(_WIN32)
-    // curl and tar ship with Windows 10+. Other copies on PATH (Git, MSYS) treat C:\ differently.
-    wchar_t dir[MAX_PATH];
-    if (GetSystemDirectoryW(dir, MAX_PATH) > 0) return (fs::path(dir) / (std::string(name) + ".exe")).u8string();
-#endif
-    return name;
 }
 
 // ---------------------------------------------------------------------------
@@ -630,6 +622,10 @@ int updateSource(const UpdateContext& ctx, const UpdateRequest& req, std::istrea
     const fs::path previous = previousPath(exe);
     WorkDir work(exe, previous);
     requireSpace(build.u8string(), 1ull << 30);
+
+    // Some make versions compare whole seconds. Without this pause a build that ended in the
+    // same second would hide the changes made below, and nothing would be rebuilt.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
 
     if (behind > 0) {
         git.get({"merge", "--ff-only", target});

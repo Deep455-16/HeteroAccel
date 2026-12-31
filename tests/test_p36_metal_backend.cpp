@@ -266,6 +266,19 @@ static void testMetalInferenceParityAndOffload() {
         InferenceResult cres = mtl.run(creq);
         AGR_CHECK(!cres.success || cres.output_tokens <= 1);
 
+        // A model larger than GPU memory must be refused before loading: pinning it freezes macOS.
+        // The file is sparse, so it neither uses disk space nor loads much if the check fails.
+        {
+            const std::string big = tempGgufPath("oversized");
+            std::filesystem::copy_file(path, big, std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::resize_file(big, 4096ull << 30);
+            LlamaCppEngineAdapter over("llamacpp_metal", "metal", 0);
+            std::string why;
+            AGR_CHECK(!over.initialize(big, why));
+            AGR_CHECK(why.find("GPU memory") != std::string::npos);
+            std::filesystem::remove(big);
+        }
+
         // LlamaCpp Metal offload test
         LlamaCppEngineAdapter lm("llamacpp_metal", "metal", 0);
         AGR_CHECK(lm.initialize(path, err));

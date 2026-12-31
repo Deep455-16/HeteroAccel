@@ -300,6 +300,9 @@ Full command and slash-command reference: [docs/CLI.md](docs/CLI.md).
 ./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256
 ./hydroxl devices --detail --memory --backends --bandwidth   # Device & measured Metal bandwidth
 ./hydroxl models scan                                        # Discover local GGUF models
+./hydroxl models compatibility <file.gguf>                   # What each backend can do with a model, and why not
+./hydroxl models discover <owner/name>                       # The same for a Hugging Face repository (metadata only)
+./hydroxl calc "387218647 * 23324"                           # Exact calculator, also used by the chat
 ./hydroxl memory                                             # Process RSS, footprint, wired, OS pressure
 ./hydroxl diagnostics                                        # Full runtime diagnostics
 ./hydroxl update --check                                     # Show available updates (see docs/RELEASING.md)

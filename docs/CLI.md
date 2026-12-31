@@ -50,6 +50,34 @@ Every command below is verified against `apps/hydroxl-cli/src/commands.cpp`.
 
 `./hydroxl bench` forces the requested backend with `allow_cpu_fallback = false` and aborts if `res.backend_used != requested` — it never silently substitutes CPU for GPU. Raw logs are written to `.hydroxl/logs/bench_<backend>_<timestamp>.log` and JSON reports to `docs/benchmarks/hydroxl_bench_<timestamp>.json`.
 
+### Model discovery and compatibility
+
+```bash
+./hydroxl models compatibility <file.gguf>     # what each backend can do with this file, and what is missing
+./hydroxl models search qwen3 coder            # GGUF repositories on Hugging Face
+./hydroxl models discover <owner/name>         # architecture, formats, quantizations, shards, backend support
+```
+
+- Only metadata is read; weights are never downloaded. All commands accept `--json`.
+- Support levels come from the architecture registry ([ARCHITECTURE_REGISTRY.md](ARCHITECTURE_REGISTRY.md)). An architecture found on Hugging Face is not thereby supported.
+- HydroXL loads GGUF only. Safetensors and PyTorch files are listed with that remark.
+- If a model is refused as `ARCH_UNSUPPORTED` by an executable older than your checkout, the message says so and how to rebuild.
+
+Measured speeds and limits per model are in [MODEL_PERFORMANCE.md](MODEL_PERFORMANCE.md). `--backend llama.cpp` runs llama.cpp on Metal with the whole model in GPU memory; models that do not fit are refused.
+
+### Mathematics in chat
+
+```bash
+./hydroxl calc "387218647 * 23324"             # 387,218,647 × 23,324 = 9,031,487,722,628
+```
+
+- Pure calculations typed into the chat are answered by the exact calculator, marked `[exact calculator]`. In other questions the verified results are passed to the model.
+- Finished lines of an answer are checked: a wrong `expression = number` gets a `↳ corrected:` line. Statements that are not plain arithmetic are not checked, and neither is the reasoning itself.
+- LaTeX and Markdown emphasis are shown as Unicode text; code is left unchanged.
+- `math_assist = false` under `[runtime]` in `.hydroxl/config.toml` turns all three off.
+- Generation stops with a `[stopped: …]` note when the model loops, unless you asked for repetition. Answers cut by a limit end with `[incomplete: …]`.
+- The calculator keeps integers and fractions exact (up to about 10,000 digits); irrational results have about 14 digits and are marked `≈`. Angles are radians unless written with `°`. Not supported: more than one unknown, equations above degree 2, calculus, matrices.
+
 ### Updating
 
 ```bash

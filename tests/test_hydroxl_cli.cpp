@@ -4,6 +4,7 @@
 // unavailable-metric reporting, and dirty-tree update safety.
 
 #include "commands.h"
+#include "hub.h"
 #include "config.h"
 #include "monitor.h"
 #include "terminal.h"
@@ -64,6 +65,13 @@ void testCommandParsing() {
     CHECK(cd.command == "devices" && cd.detail && cd.memory && cd.backends && cd.bandwidth,
           "devices flags parsed");
 
+    CHECK(parseCliArgs({"calc", "-7", "*", "3"}).expression == "-7 * 3", "calc keeps negative numbers");
+    CHECK(quantizationFromFileName("Q/Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf") == "Q4_1", "quantization of a shard");
+    CHECK(quantizationFromFileName("Qwen3-30B-A3B-IQ4_XS.gguf") == "IQ4_XS", "IQ quantization");
+    CHECK(quantizationFromFileName("m-bf16.gguf") == "BF16" && quantizationFromFileName("model.gguf").empty(), "BF16 and unnamed files");
+    CHECK(looksLikeRepository("Qwen/Qwen3-Coder-Next"), "repository name");
+    CHECK(!looksLikeRepository("models/x/y.gguf") && !looksLikeRepository("a/b.gguf") && !looksLikeRepository("../x") &&
+          !looksLikeRepository("a/b?c=d") && !looksLikeRepository("model"), "paths are not repositories");
     auto cu = parseCliArgs({"update", "--check"});
     CHECK(cu.command == "update" && cu.check, "update --check parsed");
     auto cuv = parseCliArgs({"update", "--version", "1.2.3", "--yes"});

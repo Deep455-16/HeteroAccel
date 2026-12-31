@@ -20,7 +20,7 @@ std::string toLower(std::string s) {
 bool isKnownCommand(const std::string& c) {
     static const char* const kCmds[] = {
         "chat", "bench", "update", "help", "version",
-        "models", "speed", "perf", "latency", "telemetry",
+        "models", "calc", "speed", "perf", "latency", "telemetry",
         "devices", "memory", "cache", "diagnostics", "logs", "storage"
     };
     for (const char* k : kCmds) {
@@ -68,6 +68,17 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
         cmd.command = "chat";
     } else {
         cmd.error = "Unknown command '" + args[0] + "'. Run './hydroxl help' for usage.";
+        return cmd;
+    }
+
+    // Everything after "calc" is the expression, including negative numbers.
+    if (cmd.command == "calc") {
+        for (; i < args.size(); ++i) {
+            if (args[i] == "--help" || args[i] == "-h") cmd.help = true;
+            else if (args[i] == "--json") cmd.json = true;
+            else cmd.expression += (cmd.expression.empty() ? "" : " ") + args[i];
+        }
+        if (cmd.expression.empty() && !cmd.help) cmd.error = "calc needs an expression, for example: ./hydroxl calc \"387218647 * 23324\"";
         return cmd;
     }
 
@@ -202,8 +213,30 @@ void printCliHelp(const std::string& topic) {
                   << "  --help                                       Show this help\n";
         return;
     }
+    if (t == "calc") {
+        std::cout << "Usage: ./hydroxl calc \"<expression>\" [--json]\n\n"
+                  << "Exact arithmetic of any size, fractions, powers, roots, logarithms, trigonometry\n"
+                  << "(radians, or degrees with °), factorials, statistics, equations up to degree 2\n"
+                  << "in one unknown, and unit conversion. No model is used.\n\n"
+                  << "Examples:\n"
+                  << "  ./hydroxl calc \"387218647 * 23324\"\n"
+                  << "  ./hydroxl calc \"sqrt(144) + 5!\"\n"
+                  << "  ./hydroxl calc \"x^2 - 5x + 6 = 0\"\n"
+                  << "  ./hydroxl calc \"60 mph to km/h\"\n";
+        return;
+    }
     if (t == "models") {
-        std::cout << "Usage: ./hydroxl models [scan|info|loaded|inspect <path>|compare <m1> <m2>] [--json]\n";
+        std::cout << "Usage: ./hydroxl models <command> [--json]\n\n"
+                  << "Local files:\n"
+                  << "  scan                        List GGUF models in the configured folders\n"
+                  << "  info | inspect <path>       GGUF metadata\n"
+                  << "  compatibility <path>        What each backend can do with this file, and why not\n"
+                  << "  compare <m1> <m2>           Two models side by side\n"
+                  << "  loaded                      The model in use\n\n"
+                  << "Hugging Face (metadata only, no weights are downloaded):\n"
+                  << "  search <words>              Find GGUF repositories\n"
+                  << "  discover <owner/name>       Architecture, formats, quantizations and backend support\n"
+                  << "                              (inspect and compatibility accept a repository too)\n";
         return;
     }
     if (t == "devices") {
@@ -233,12 +266,15 @@ void printCliHelp(const std::string& topic) {
               << "  chat [--model P] [--backend B] [--verbose]   Start interactive chat session\n"
               << "  bench [--backend B|--all] [--json]           Run normalized benchmark suite\n"
               << "  update [--check|--rollback] [--yes]          Update HydroXL or undo the last update\n"
+              << "  calc \"<expression>\"                          Exact calculator (no model needed)\n"
               << "  help [command]                               Show help\n"
               << "  version | --version                          Show runtime & build version\n\n"
               << term::bold() << "Model Discovery:" << term::reset() << "\n"
               << "  models [scan|info|loaded] [--json]           Discover & inspect GGUF models\n"
               << "  models inspect <path> [--json]               Inspect GGUF metadata & tensors\n"
-              << "  models compare <m1> <m2> [--json]            Compare two GGUF models\n\n"
+              << "  models compare <m1> <m2> [--json]            Compare two GGUF models\n"
+              << "  models compatibility <path|owner/name>       Backend support, with the missing operations\n"
+              << "  models search <words> | discover <owner/name>  Look up Hugging Face models\n\n"
               << term::bold() << "Performance & Telemetry:" << term::reset() << "\n"
               << "  speed [--live|--history] [--json]            Decode/prefill throughput summary\n"
               << "  perf [--json]                                Latest benchmark & perf profile\n"
@@ -251,7 +287,7 @@ void printCliHelp(const std::string& topic) {
               << "  diagnostics [--json]                         Full runtime & backend diagnostics\n"
               << "  logs [--json]                                Show recent benchmark/runtime logs\n"
               << "  storage [scan|verify] [--json]               Verify model directories & GGUF integrity\n\n"
-              << "Backends: metal (HydroXL Metal), cpu (HydroXL CPU), llama.cpp (ggml Metal), vulkan, cuda\n"
+              << "Backends: metal (HydroXL Metal), cpu (HydroXL CPU), llama.cpp (ggml on Metal, whole model in GPU memory), vulkan, cuda\n"
               << "Configuration: .hydroxl/config.toml\n";
 }
 

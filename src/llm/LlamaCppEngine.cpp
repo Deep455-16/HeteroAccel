@@ -2,6 +2,7 @@
 #include "generation/GenerationBudget.h"
 
 // llama.cpp C API — only included here, not in any header.
+#include "gguf.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -138,6 +140,41 @@ void LlamaCppEngine::logCallback(int level, const char* text, void* /*user_data*
 // ---------------------------------------------------------------------------
 // initialize()
 // ---------------------------------------------------------------------------
+/// Bytes of the model's files, all shards included, that `gpu_layers` layers account for.
+static uint64_t offloadedWeightBytes(const std::string& path, int gpu_layers) {
+    gguf_init_params params{};
+    params.no_alloc = true;
+    gguf_context* g = gguf_init_from_file(path.c_str(), params);
+    if (!g) return 0;
+    uint64_t layers = 0, shards = 1;
+    const int64_t arch = gguf_find_key(g, "general.architecture");
+    if (arch >= 0 && gguf_get_kv_type(g, arch) == GGUF_TYPE_STRING) {
+        const int64_t n = gguf_find_key(g, (std::string(gguf_get_val_str(g, arch)) + ".block_count").c_str());
+        if (n >= 0 && gguf_get_kv_type(g, n) == GGUF_TYPE_UINT32) layers = gguf_get_val_u32(g, n);
+    }
+    const int64_t split = gguf_find_key(g, "split.count");
+    if (split >= 0 && gguf_get_kv_type(g, split) == GGUF_TYPE_UINT16) shards = gguf_get_val_u16(g, split);
+    gguf_free(g);
+
+    uint64_t total = 0;
+    std::error_code ec;
+    char prefix[4096], file[4096];
+    if (shards > 1 && llama_split_prefix(prefix, sizeof(prefix), path.c_str(), 0, static_cast<int>(shards)) > 0) {
+        for (uint64_t i = 0; i < shards; ++i) {
+            llama_split_path(file, sizeof(file), prefix, static_cast<int>(i), static_cast<int>(shards));
+            const auto n = std::filesystem::file_size(file, ec);
+            if (!ec) total += n;
+        }
+    } else {
+        const auto n = std::filesystem::file_size(path, ec);
+        if (!ec) total = n;
+    }
+    if (gpu_layers <= 0) return 0;
+    // The output layer counts as one more offloadable layer.
+    if (layers == 0 || static_cast<uint64_t>(gpu_layers) > layers) return total;
+    return total / (layers + 1) * static_cast<uint64_t>(gpu_layers);
+}
+
 bool LlamaCppEngine::initialize(const LlmConfig& config) {
     if (initialized_) {
         lastError_ = "Already initialized. Call shutdown() first.";
@@ -261,6 +298,31 @@ bool LlamaCppEngine::initialize(const LlmConfig& config) {
                 activeDevice_  = desc ? desc : "";
                 activeBackend_ = label;
                 if (config_.effective_gpu_layers() <= 0) activeBackend_ = "CPU";
+                // Metal pins offloaded weights. Pinning more than the machine has freezes macOS
+                // until its watchdog restarts it, so this must be refused before loading.
+                if (pref == "metal") {
+                    size_t free_bytes = 0, limit = 0;
+                    ggml_backend_dev_memory(dev, &free_bytes, &limit);
+                    const uint64_t pinned = offloadedWeightBytes(config_.model_path, config_.effective_gpu_layers());
+                    if (limit > 0 && pinned > limit) {
+                        const auto gib = [](uint64_t n) {
+                            char b[32];
+                            std::snprintf(b, sizeof(b), "%.1f GiB", static_cast<double>(n) / (1024.0 * 1024.0 * 1024.0));
+                            return std::string(b);
+                        };
+                        lastError_ = "the layers requested on Metal need " + gib(pinned) + " of GPU memory, but this Mac allows " +
+                                     gib(limit) + ". Loading them could freeze the system. Use the CPU backend, fewer GPU layers "
+                                     "or a smaller quantization.";
+                        s_currentEngine_ = nullptr;
+                        {
+                            std::lock_guard<std::mutex> lk(s_backendMutex);
+                            s_backendRefCount--;
+                            if (s_backendRefCount == 0) llama_backend_free();
+                        }
+                        backendInited_ = false;
+                        return false;
+                    }
+                }
             }
         } else {
             lastError_ = "Unknown backend preference '" + config_.backend_preference +

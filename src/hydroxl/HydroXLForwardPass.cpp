@@ -27,74 +27,6 @@ inline void scale_inplace(std::vector<float>& x, float s) noexcept {
     for (float& v : x) v *= s;
 }
 
-inline float silu_f32(float g) noexcept {
-    return g / (1.0f + std::exp(-g));
-}
-
-struct MoeGateUpCtx {
-    const Qwen2LayerWeights* w = nullptr;
-    const uint32_t* order = nullptr;
-    uint32_t k_used = 0;
-    uint32_t n_ff = 0;
-    uint32_t n_embd = 0;
-    const void* q8_normed = nullptr;
-    bool use_q8 = false;
-    const float* normed = nullptr;
-    float* ffn_all = nullptr; // [k_used * n_ff]
-};
-
-void moe_gate_up_worker(uint32_t begin, uint32_t end, void* vctx) noexcept {
-    auto* c = static_cast<MoeGateUpCtx*>(vctx);
-    const auto& gv = c->w->ffn_gate_exps_view;
-    const auto& uv = c->w->ffn_up_exps_view;
-    for (uint32_t idx = begin; idx < end; ++idx) {
-        const uint32_t ei = idx / c->n_ff;
-        const uint32_t r  = idx % c->n_ff;
-        const uint32_t eid = c->order[ei];
-        const uint8_t* grow = gv.sliceData(eid) + static_cast<size_t>(r) * gv.row_bytes;
-        const uint8_t* urow = uv.sliceData(eid) + static_cast<size_t>(r) * uv.row_bytes;
-        float g, u;
-        if (c->use_q8) {
-            g = dot_quant_row_q8(gv.type, grow, c->q8_normed, c->n_embd);
-            u = dot_quant_row_q8(uv.type, urow, c->q8_normed, c->n_embd);
-        } else {
-            g = dot_quant_row(gv.type, grow, c->normed, c->n_embd);
-            u = dot_quant_row(uv.type, urow, c->normed, c->n_embd);
-        }
-        c->ffn_all[idx] = silu_f32(g) * u;
-    }
-}
-
-struct MoeDownCtx {
-    const Qwen2LayerWeights* w = nullptr;
-    const uint32_t* order = nullptr;
-    uint32_t k_used = 0;
-    uint32_t n_ff = 0;
-    uint32_t n_embd = 0;
-    const float* ffn_all = nullptr;         // [k_used * n_ff]
-    const void* const* q8_ffn_ptrs = nullptr; // [k_used]
-    bool use_q8 = false;
-    float* exp_outs = nullptr;              // [k_used * n_embd]
-};
-
-void moe_down_worker(uint32_t begin, uint32_t end, void* vctx) noexcept {
-    auto* c = static_cast<MoeDownCtx*>(vctx);
-    const auto& dv = c->w->ffn_down_exps_view;
-    for (uint32_t idx = begin; idx < end; ++idx) {
-        const uint32_t ei = idx / c->n_embd;
-        const uint32_t r  = idx % c->n_embd;
-        const uint32_t eid = c->order[ei];
-        const uint8_t* drow = dv.sliceData(eid) + static_cast<size_t>(r) * dv.row_bytes;
-        if (c->use_q8) {
-            c->exp_outs[idx] = dot_quant_row_q8(dv.type, drow, c->q8_ffn_ptrs[ei], c->n_ff);
-        } else {
-            c->exp_outs[idx] = dot_quant_row(dv.type, drow,
-                                             c->ffn_all + static_cast<size_t>(ei) * c->n_ff,
-                                             c->n_ff);
-        }
-    }
-}
-
 } // namespace
 
 void HydroXLForwardPass::attach(const HydroXLModel* model,
@@ -152,11 +84,6 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
     up_buf_.resize(n_ff);
     ffn_buf_.resize(n_ff);
     ffn_out_.resize(n_embd);
-    if (hp.is_moe) {
-        const uint32_t k_used = std::min(hp.n_experts_used, hp.n_experts);
-        exp_out_.resize(static_cast<size_t>(k_used) * n_embd);
-        router_logits_.resize(hp.n_experts);
-    }
     attn_scores_.resize(kv_cache_->maxSeqLen());
     logits.resize(vocab);
 
@@ -176,12 +103,6 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
         debug_trace_->recordFloatStage("embedding_out", -1, pos, "token_embd",
                                        {n_embd}, hidden_.data(), n_embd);
     }
-
-    thread_local std::vector<float> tl_ffn_all;
-    thread_local std::vector<BlockQ8_K> tl_q8k_in, tl_q8k_ffn;
-    thread_local std::vector<BlockQ8_0> tl_q80_in, tl_q80_ffn;
-    thread_local std::vector<const void*> tl_ffn_ptrs;
-    thread_local std::vector<uint32_t> tl_order;
 
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
         const Qwen2LayerWeights& w = model_->layer(l);
@@ -293,120 +214,15 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
         }
 
         if (hp.is_moe) {
-            matvec(w.ffn_gate_inp.data(), normed_.data(), router_logits_.data(),
-                   hp.n_experts, n_embd);
-            softmax_inplace(router_logits_.data(), hp.n_experts);
-
-            const uint32_t k_used = std::min(hp.n_experts_used, hp.n_experts);
-            tl_order.resize(hp.n_experts);
-            std::iota(tl_order.begin(), tl_order.end(), 0u);
-            std::partial_sort(tl_order.begin(), tl_order.begin() + k_used, tl_order.end(),
-                              [&](uint32_t a, uint32_t b) {
-                                  if (router_logits_[a] != router_logits_[b]) {
-                                      return router_logits_[a] > router_logits_[b];
-                                  }
-                                  return a < b;
-                              });
-
-            float w_sum = 0.0f;
-            for (uint32_t i = 0; i < k_used; ++i) w_sum += router_logits_[tl_order[i]];
-            const float norm_div = hp.norm_expert_weights
-                                       ? std::max(w_sum, 6.103515625e-5f)
-                                       : 1.0f;
-
+            MoeRouting routing;
+            moe_ffn_batch(hp, w, normed_.data(), 1, ffn_out_.data(), trace_layer ? &routing : nullptr);
             if (trace_layer) {
                 debug_trace_->recordFloatStage("moe_router_probs", static_cast<int32_t>(l), pos,
                                                "blk." + std::to_string(l) + ".router_probs",
-                                               {hp.n_experts}, router_logits_.data(), hp.n_experts, true);
-                std::vector<float> top_w(k_used);
-                for (uint32_t i = 0; i < k_used; ++i) {
-                    top_w[i] = (router_logits_[tl_order[i]] / norm_div) * hp.expert_weights_scale;
-                }
-                debug_trace_->recordExpertSelection(static_cast<int32_t>(l), pos,
-                                                    tl_order.data(), top_w.data(), k_used);
+                                               {hp.n_experts}, routing.probs.data(), hp.n_experts, true);
+                debug_trace_->recordExpertSelection(static_cast<int32_t>(l), pos, routing.experts.data(),
+                                                    routing.weights.data(), static_cast<uint32_t>(routing.experts.size()));
             }
-
-            // Phase 39: 2-dispatch parallel MoE sharing 1 Q8 quantization of normed_.
-            tl_ffn_all.resize(static_cast<size_t>(k_used) * n_ff);
-            const auto gu_type = w.ffn_gate_exps_view.type;
-            const bool gu_same = (gu_type == w.ffn_up_exps_view.type);
-            const bool gu_use_q8k = quant_uses_q8_k_dot(gu_type);
-            const bool gu_use_q8 = gu_same && quant_supports_q8_dot(gu_type) &&
-                                   (gu_use_q8k ? ((n_embd % 256) == 0) : ((n_embd % 32) == 0));
-            const void* q8_in_ptr = nullptr;
-            if (gu_use_q8) {
-                if (gu_use_q8k) {
-                    tl_q8k_in.resize(n_embd / 256);
-                    quantize_row_q8_K(normed_.data(), tl_q8k_in.data(), n_embd);
-                    q8_in_ptr = tl_q8k_in.data();
-                } else {
-                    tl_q80_in.resize(n_embd / 32);
-                    quantize_row_q8_0(normed_.data(), tl_q80_in.data(), n_embd);
-                    q8_in_ptr = tl_q80_in.data();
-                }
-            }
-
-            MoeGateUpCtx gctx;
-            gctx.w = &w;
-            gctx.order = tl_order.data();
-            gctx.k_used = k_used;
-            gctx.n_ff = n_ff;
-            gctx.n_embd = n_embd;
-            gctx.q8_normed = q8_in_ptr;
-            gctx.use_q8 = (q8_in_ptr != nullptr);
-            gctx.normed = normed_.data();
-            gctx.ffn_all = tl_ffn_all.data();
-            const uint32_t gu_total = k_used * n_ff;
-            const uint32_t nt = std::max(1u, hydroxl_cpu_thread_count());
-            hydroxl_parallel_for(gu_total, std::max(1u, gu_total / (nt * 4u)),
-                                 moe_gate_up_worker, &gctx);
-
-            const auto dn_type = w.ffn_down_exps_view.type;
-            const bool dn_use_q8k = quant_uses_q8_k_dot(dn_type);
-            const bool dn_use_q8 = quant_supports_q8_dot(dn_type) &&
-                                   (dn_use_q8k ? ((n_ff % 256) == 0) : ((n_ff % 32) == 0));
-            tl_ffn_ptrs.resize(k_used);
-            if (dn_use_q8) {
-                if (dn_use_q8k) {
-                    const uint32_t nb = n_ff / 256;
-                    tl_q8k_ffn.resize(static_cast<size_t>(k_used) * nb);
-                    for (uint32_t i = 0; i < k_used; ++i) {
-                        quantize_row_q8_K(tl_ffn_all.data() + static_cast<size_t>(i) * n_ff,
-                                          tl_q8k_ffn.data() + static_cast<size_t>(i) * nb, n_ff);
-                        tl_ffn_ptrs[i] = tl_q8k_ffn.data() + static_cast<size_t>(i) * nb;
-                    }
-                } else {
-                    const uint32_t nb = n_ff / 32;
-                    tl_q80_ffn.resize(static_cast<size_t>(k_used) * nb);
-                    for (uint32_t i = 0; i < k_used; ++i) {
-                        quantize_row_q8_0(tl_ffn_all.data() + static_cast<size_t>(i) * n_ff,
-                                          tl_q80_ffn.data() + static_cast<size_t>(i) * nb, n_ff);
-                        tl_ffn_ptrs[i] = tl_q80_ffn.data() + static_cast<size_t>(i) * nb;
-                    }
-                }
-            }
-
-            MoeDownCtx dctx;
-            dctx.w = &w;
-            dctx.order = tl_order.data();
-            dctx.k_used = k_used;
-            dctx.n_ff = n_ff;
-            dctx.n_embd = n_embd;
-            dctx.ffn_all = tl_ffn_all.data();
-            dctx.q8_ffn_ptrs = tl_ffn_ptrs.data();
-            dctx.use_q8 = dn_use_q8;
-            dctx.exp_outs = exp_out_.data();
-            const uint32_t dn_total = k_used * n_embd;
-            hydroxl_parallel_for(dn_total, std::max(1u, dn_total / (nt * 4u)),
-                                 moe_down_worker, &dctx);
-
-            std::fill(ffn_out_.begin(), ffn_out_.end(), 0.0f);
-            for (uint32_t i = 0; i < k_used; ++i) {
-                const float ew = (router_logits_[tl_order[i]] / norm_div) * hp.expert_weights_scale;
-                const float* eo = exp_out_.data() + static_cast<size_t>(i) * n_embd;
-                for (uint32_t j = 0; j < n_embd; ++j) ffn_out_[j] += ew * eo[j];
-            }
-            moe_add_shared_expert(hp, w, normed_.data(), 1, ffn_out_.data());
             if (trace_layer) {
                 debug_trace_->recordFloatStage("moe_ffn_out", static_cast<int32_t>(l), pos,
                                                "blk." + std::to_string(l) + ".ffn_moe_out",

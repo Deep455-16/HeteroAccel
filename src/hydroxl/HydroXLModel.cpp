@@ -166,6 +166,40 @@ size_t HydroXLModel::mappedSize() const noexcept {
     return mmaps_.empty() ? 0 : mmaps_.front()->size();
 }
 
+void QuantTensorView::prefetchSlice(uint32_t slice) const noexcept {
+    const uint8_t* p = sliceData(slice);
+    if (!p) return;
+#if defined(_WIN32)
+#if _WIN32_WINNT >= 0x0602
+    WIN32_MEMORY_RANGE_ENTRY range{const_cast<uint8_t*>(p), static_cast<SIZE_T>(slice_bytes)};
+    (void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+#endif
+#else
+    static const uintptr_t page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(p) & ~(page - 1);
+    (void)::posix_madvise(reinterpret_cast<void*>(begin), reinterpret_cast<uintptr_t>(p) + slice_bytes - begin,
+                          POSIX_MADV_WILLNEED);
+#endif
+}
+
+uint64_t HydroXLModel::mappedBytes() const noexcept {
+    uint64_t n = 0;
+    for (const auto& m : mmaps_) n += m->size();
+    return n;
+}
+
+void HydroXLModel::enableExpertPaging() noexcept {
+    lmHeadView().prefetchSlice(0);
+    for (auto& w : layers_) {
+        for (const QuantTensorView* v : {&w.attn_q_view, &w.attn_k_view, &w.attn_v_view, &w.attn_out_view, &w.gdn_qkv_view,
+                                         &w.gdn_gate_view, &w.gdn_ba_view, &w.gdn_out_view, &w.shexp_gate_view,
+                                         &w.shexp_up_view, &w.shexp_down_view, &w.ffn_gate_view, &w.ffn_up_view, &w.ffn_down_view}) {
+            v->prefetchSlice(0);
+        }
+        w.experts_paged = true;
+    }
+}
+
 void HydroXLModel::adviseResidency(bool full_prefetch) const noexcept {
     for (const auto& m : mmaps_) m->adviseForResidency(full_prefetch);
 }

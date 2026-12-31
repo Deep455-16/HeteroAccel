@@ -28,6 +28,7 @@ struct ParsedCommand {
     bool rollback = false;
     std::string version;     // update --version
     std::string channel;     // update --channel
+    std::string expression;  // calc <expression>
     std::string backend;
     std::string model;
     std::string prompt;

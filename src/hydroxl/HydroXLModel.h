@@ -51,6 +51,10 @@ struct QuantTensorView {
     uint32_t       n_slices    = 1;   ///< 1 for 2D weights, n_experts for 3D *_exps weights
     GGMLType       type        = GGMLType::UNKNOWN;
 
+    /// Ask the system to read one slice in large blocks. Without this, first use costs one small
+    /// synchronous read per page. Correctness never depends on it.
+    void prefetchSlice(uint32_t slice) const noexcept;
+
     bool isValid() const noexcept {
         return data != nullptr && rows > 0 && cols > 0 && n_slices > 0 &&
                row_bytes > 0 && is_quant_type_supported(type);
@@ -115,6 +119,7 @@ struct Qwen2LayerWeights {
     std::vector<float> shexp_gate, shexp_up; ///< [n_ff_shexp, n_embd]
     std::vector<float> shexp_down;           ///< [n_embd, n_ff_shexp]
     std::vector<float> shexp_gate_inp;       ///< [n_embd] sigmoid gate, optional
+    bool experts_paged = false;  ///< The model exceeds memory: fetch experts explicitly before use
     QuantTensorView shexp_gate_view, shexp_up_view, shexp_down_view;
 
     // Gated DeltaNet layer (qwen3next recurrent layers; attn_* stay empty)
@@ -200,6 +205,11 @@ public:
     size_t         mappedSize() const noexcept;
     uint32_t       shardCount() const noexcept { return static_cast<uint32_t>(mmaps_.size()); }
     void           adviseResidency(bool full_prefetch) const noexcept;
+    /// Bytes of all mapped shards.
+    uint64_t       mappedBytes() const noexcept;
+    /// For mixture-of-experts models larger than memory: read everything that every token needs
+    /// now, and mark expert weights for prefetching when they are selected.
+    void           enableExpertPaging() noexcept;
 
     const std::string& path()      const { return path_; }
     std::string        lastError() const { return last_error_; }

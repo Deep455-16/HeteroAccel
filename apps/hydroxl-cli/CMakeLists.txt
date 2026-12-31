@@ -12,6 +12,7 @@ set(HYDROXL_CLI_SOURCES
     src/commands.cpp
     src/benchmark.cpp
     src/crypto.cpp
+    src/hub.cpp
     src/subprocess.cpp
     src/update.cpp
     src/updater.cpp
@@ -43,6 +44,7 @@ function(hydroxl_configure_cli target)
         agr_hydroxl
         agr_core
         agr_bench
+        agr_compat
     )
     target_compile_definitions(${target} PRIVATE
         HYDROXL_CLI_VERSION="${PROJECT_VERSION}${HYDROXL_VERSION_SUFFIX}"

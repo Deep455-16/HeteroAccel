@@ -9,7 +9,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(MSVC)
-    add_compile_options(/W4)
+    add_compile_options(/W4 "$<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>")
 else()
     add_compile_options(-Wall -Wextra)
 endif()
@@ -288,6 +288,9 @@ add_library(agr_generation STATIC
     src/generation/ModelChatAdapter.cpp
     src/generation/ReasoningParser.cpp
     src/generation/ConversationManager.cpp
+    src/generation/Calculator.cpp
+    src/generation/MathText.cpp
+    src/generation/LoopGuard.cpp
 )
 
 target_include_directories(agr_generation PUBLIC

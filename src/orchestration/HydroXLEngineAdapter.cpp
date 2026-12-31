@@ -6,6 +6,7 @@
 #include "hydroxl/ArchRegistry.h"
 #include "generation/GenerationBudget.h"
 #include "hardware/CPUDetector.h"
+#include "hardware/MemoryDetector.h"
 #include "hardware/MemoryTelemetry.h"
 #include "hydroxl/GGUFLoader.h"
 #include "hydroxl/HydroXLOps.h"
@@ -181,6 +182,10 @@ bool HydroXLCpuEngineAdapter::initialize(const std::string& model_path, std::str
         error = "Failed to allocate KV cache";
         return false;
     }
+
+    // The page cache cannot hold the whole model once it approaches the installed memory.
+    const uint64_t ram = static_cast<uint64_t>(MemoryDetector::detect().total_physical_mb) << 20;
+    if (hp.is_moe && ram > 0 && model_->mappedBytes() > ram / 10 * 7) model_->enableExpertPaging();
 
     forward_pass_->attach(model_.get(), kv_cache_.get());
     kv_prefix_tokens_.clear();
