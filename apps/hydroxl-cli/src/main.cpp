@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
 
     if (cmd.command == "chat")        return runChatSession(cfg, cmd, tel);
     if (cmd.command == "bench")       return runBenchCommand(cfg, cmd, tel);
-    if (cmd.command == "update")      return runUpdate(cfg, cmd.check, cmd.yes);
+    if (cmd.command == "update")      return runUpdate(cfg, cmd);
     if (cmd.command == "models")      return runModelsCommand(cfg, cmd, tel);
     if (cmd.command == "devices")     return runDevicesCommand(cfg, cmd);
     if (cmd.command == "memory")      return runMemoryCommand(cfg, cmd, tel);

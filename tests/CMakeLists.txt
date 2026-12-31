@@ -473,6 +473,46 @@ target_compile_definitions(test_hydroxl_cli PRIVATE
     HYDROXL_GIT_COMMIT="test"
 )
 
+# M13 - Self-updater: pure logic, then complete updates of a small self-replacing
+# program built from the real update engine (loopback releases and local Git remotes).
+set(HYDROXL_UPDATER_SOURCES
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/crypto.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/process.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/terminal.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/updater.cpp
+)
+agr_add_test(test_hydroxl_updater test_hydroxl_updater.cpp)
+target_sources(test_hydroxl_updater PRIVATE ${HYDROXL_UPDATER_SOURCES})
+target_include_directories(test_hydroxl_updater PRIVATE
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src ${llama_cpp_SOURCE_DIR}/vendor)
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    set(_fixtures)
+    # fails_when_installed starts in the unpacked archive but not from its final location.
+    foreach(_v old new fails fails_when_installed)
+        add_executable(update_fixture_${_v} update/fixture_main.cpp ${HYDROXL_UPDATER_SOURCES})
+        target_include_directories(update_fixture_${_v} PRIVATE
+            ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src ${llama_cpp_SOURCE_DIR}/vendor)
+        target_link_libraries(update_fixture_${_v} PRIVATE Threads::Threads)
+        list(APPEND _fixtures "--${_v}=$<TARGET_FILE:update_fixture_${_v}>")
+    endforeach()
+    target_compile_definitions(update_fixture_old PRIVATE FIXTURE_VERSION="1.0.0")
+    target_compile_definitions(update_fixture_new PRIVATE FIXTURE_VERSION="1.1.0")
+    target_compile_definitions(update_fixture_fails PRIVATE FIXTURE_VERSION="1.1.0" FIXTURE_FAILS=1)
+    target_compile_definitions(update_fixture_fails_when_installed PRIVATE FIXTURE_VERSION="1.1.0" FIXTURE_FAILS=2)
+    foreach(_suite Package Source)
+        string(TOLOWER ${_suite} _name)
+        add_test(NAME test_hydroxl_update_${_name}
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/update/test_update.py ${_suite}
+                ${_fixtures} --repo=${CMAKE_SOURCE_DIR} --json-include=${llama_cpp_SOURCE_DIR}/vendor
+                --cmake=${CMAKE_COMMAND} "--generator=${CMAKE_GENERATOR}" "--cxx=${CMAKE_CXX_COMPILER}")
+        set_tests_properties(test_hydroxl_update_${_name} PROPERTIES TIMEOUT 600)
+    endforeach()
+else()
+    message(WARNING "Python 3 not found: the update integration tests are not registered.")
+endif()
+
 agr_add_test(test_m1_m2_metal_kernels test_m1_m2_metal_kernels.cpp)
 target_link_libraries(test_m1_m2_metal_kernels PRIVATE agr_sdk agr_compat llama ggml)
 target_include_directories(test_m1_m2_metal_kernels PRIVATE

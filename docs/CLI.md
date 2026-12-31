@@ -50,15 +50,21 @@ Every command below is verified against `apps/hydroxl-cli/src/commands.cpp`.
 
 `./hydroxl bench` forces the requested backend with `allow_cpu_fallback = false` and aborts if `res.backend_used != requested` — it never silently substitutes CPU for GPU. Raw logs are written to `.hydroxl/logs/bench_<backend>_<timestamp>.log` and JSON reports to `docs/benchmarks/hydroxl_bench_<timestamp>.json`.
 
-### Safe Update Workflow
+### Updating
 
 ```bash
-./hydroxl update [--check] [--yes]
+./hydroxl update --check              # show what is available, change nothing
+./hydroxl update [--yes]              # update
+./hydroxl update --rollback           # return to the previous version
+./hydroxl update --version X.Y.Z      # packaged installations: a specific release
+./hydroxl update --channel nightly    # packaged installations: nightly instead of stable
 ```
 
-- Inspects Git branch, commit, and working-tree cleanliness.
-- Refuses to proceed if uncommitted changes are present (never runs `git reset --hard`, `git clean -fd`, or forced checkout).
-- `--check` previews status without modifying the repository or rebuilding.
+- A packaged installation downloads the official release, verifies it and replaces the executable.
+- A Git checkout fast-forwards, rebuilds under a separate name, runs the smoke test and only then replaces `build/hydroxl-cli`. It refuses modified or diverged checkouts and never runs `git reset`, `git clean` or a forced checkout.
+- The previous executable is kept; models, configuration, logs and benchmark reports are not touched.
+
+Details, installation and release procedure: [RELEASING.md](RELEASING.md).
 
 ### Model Discovery & Inspection
 
@@ -127,7 +133,7 @@ Separates prefill throughput, decode throughput, TTFT, and per-token latency. Un
 | `/diagnostics` | Run runtime and backend diagnostics |
 | `/logs` | Show recent benchmark/runtime logs |
 | `/storage [scan\|verify]` | Scan and verify model storage integrity |
-| `/update [--check]` | Invoke safe Git update workflow |
+| `/update [--check\|--rollback]` | Update HydroXL (takes effect on restart) |
 | `/version` | Display runtime version |
 
 ---

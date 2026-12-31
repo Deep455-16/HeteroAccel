@@ -302,7 +302,8 @@ Full command and slash-command reference: [docs/CLI.md](docs/CLI.md).
 ./hydroxl models scan                                        # Discover local GGUF models
 ./hydroxl memory                                             # Process RSS, footprint, wired, OS pressure
 ./hydroxl diagnostics                                        # Full runtime diagnostics
-./hydroxl update --check                                     # Safe Git update preview (never destructive)
+./hydroxl update --check                                     # Show available updates (see docs/RELEASING.md)
+./hydroxl update                                             # Update; undo with: ./hydroxl update --rollback
 ```
 
 ### Legacy `adaptive-gpu` CLI & Model Setup

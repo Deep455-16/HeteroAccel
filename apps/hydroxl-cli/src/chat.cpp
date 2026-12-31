@@ -537,8 +537,12 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                 if (!sc.args.empty()) p.subcommand = sc.args[0];
                 runStorageCommand(cfg, p);
             } else if (sc.name == "/update") {
-                bool check_only = (!sc.args.empty() && sc.args[0] == "--check");
-                runUpdate(cfg, check_only, false);
+                std::vector<std::string> up = {"update"};
+                up.insert(up.end(), sc.args.begin(), sc.args.end());
+                const ParsedCommand p = parseCliArgs(up);
+                if (!p.error.empty()) std::cerr << term::yellow() << p.error << term::reset() << "\n";
+                else if (p.help) printCliHelp("update");
+                else runUpdate(cfg, p);
             } else {
                 std::cerr << term::yellow() << "Unknown command '" << sc.name
                           << "'. Type /help for available commands.\n" << term::reset();

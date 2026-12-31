@@ -1,0 +1,182 @@
+# Builds, tests and publishes HydroXL packages. Procedure: docs/RELEASING.md.
+#   push of tag vX.Y.Z      -> stable release
+#   manual run, "nightly"   -> refreshes the "nightly" pre-release
+#   manual run, "dry-run"   -> builds and tests everything, publishes nothing
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [dry-run, nightly]
+        default: dry-run
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      suffix: ${{ steps.plan.outputs.suffix }}
+      channel: ${{ steps.plan.outputs.channel }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          base=$(sed -n 's/^project(.*VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          [ -n "$base" ] || { echo "::error::No project version found"; exit 1; }
+          suffix=""; channel=stable; publish=false
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            [ "$GITHUB_REF_NAME" = "v$base" ] || { echo "::error::Tag $GITHUB_REF_NAME does not match project version $base"; exit 1; }
+            publish=true
+          elif [ "$MODE" = nightly ]; then
+            suffix="-nightly.$(date -u +%Y%m%d%H%M)"; channel=nightly; publish=true
+          fi
+          { echo "version=$base$suffix"; echo "suffix=$suffix"; echo "channel=$channel"; echo "publish=$publish"; } | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    name: Package (${{ matrix.name }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-14
+            flags: -DHETEROACCEL_ENABLE_METAL=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+          - name: macos-x86_64
+            os: macos-15-intel
+            flags: -DHETEROACCEL_ENABLE_METAL=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+          # The oldest supported Ubuntu gives the lowest glibc requirement.
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            flags: -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
+            flags: -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          - name: windows-x86_64
+            os: windows-2022
+            flags: -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        # GGML_NATIVE=OFF: the package must not depend on the build machine's CPU.
+        run: >
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DHYDROXL_PACKAGED=ON
+          -DHYDROXL_VERSION_SUFFIX=${{ needs.plan.outputs.suffix }}
+          -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF
+          -DHETEROACCEL_ENABLE_VULKAN=OFF -DHETEROACCEL_ENABLE_CUDA=OFF
+          ${{ matrix.flags }}
+      - name: Build
+        run: >
+          cmake --build build --config Release --parallel 4 --target
+          hydroxl-cli test_hydroxl_cli test_hydroxl_updater
+          update_fixture_old update_fixture_new update_fixture_fails update_fixture_fails_when_installed
+      - name: Update tests
+        run: ctest --test-dir build -C Release -R "^test_hydroxl_(cli|updat)" --output-on-failure --no-tests=error
+      - name: Package
+        run: |
+          exe=build/hydroxl-cli
+          if [ -f build/Release/hydroxl-cli.exe ]; then exe=build/Release/hydroxl-cli.exe; fi
+          python scripts/release_tool.py package --executable "$exe" --version "${{ needs.plan.outputs.version }}" \
+            --llama build/_deps/llama_cpp-src --out dist
+      - name: Runtime dependencies
+        run: |
+          case "$RUNNER_OS" in
+            Linux)
+              ldd build/hydroxl-cli
+              if ldd build/hydroxl-cli | grep -vE 'linux-vdso|ld-linux|lib(c|m|dl|pthread|rt)\.so'; then
+                echo "::error::Unexpected shared library"; exit 1; fi ;;
+            macOS)
+              otool -L build/hydroxl-cli
+              if otool -L build/hydroxl-cli | tail -n +2 | grep -vE '^\s*(/usr/lib/|/System/)'; then
+                echo "::error::Unexpected shared library"; exit 1; fi ;;
+          esac
+      - name: End-to-end update of the real CLI
+        run: python scripts/test_update_e2e.py --build build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Manifest and publication
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: package-*
+          merge-multiple: true
+      - name: Release notes
+        run: |
+          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)
+          { echo "Changes since ${prev:-the beginning}:"; echo
+            git log --no-merges --format='- %s' -n 40 ${prev:+"$prev"..}HEAD; } | tee notes.md
+      - name: Manifest, checksums and signature
+        env:
+          SIGNING_KEY: ${{ secrets.HYDROXL_SIGNING_KEY }}
+        run: |
+          key=()
+          if [ -n "$SIGNING_KEY" ]; then
+            umask 077; printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/key.pem"; key=(--key "$RUNNER_TEMP/key.pem")
+          fi
+          rc=0
+          python3 scripts/release_tool.py manifest --dir dist --version "$VERSION" --channel "$CHANNEL" \
+            --commit "${GITHUB_SHA::9}" --notes notes.md "${key[@]}" || rc=$?
+          rm -f "$RUNNER_TEMP/key.pem"
+          exit $rc
+      - run: cat dist/manifest.json; ls -l dist
+      - name: Build provenance
+        if: needs.plan.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - name: Publish stable release
+        if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Assets are uploaded to a draft, so users never see an incomplete release.
+          gh release create "v$VERSION" --verify-tag --draft --title "HydroXL $VERSION" --notes-file notes.md dist/*
+          gh release edit "v$VERSION" --draft=false --latest
+      - name: Publish nightly
+        if: needs.plan.outputs.publish == 'true' && needs.plan.outputs.channel == 'nightly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view nightly >/dev/null 2>&1 || gh release create nightly --prerelease --latest=false \
+            --target "$GITHUB_SHA" --title "HydroXL nightly" --notes "Untested development builds. manifest.json names the current one."
+          old=$(gh release view nightly --json assets --jq '.assets[].name' | grep '^hydroxl-' || true)
+          # Packages first, manifest last: the manifest never names a missing file.
+          gh release upload nightly dist/hydroxl-*
+          gh release upload nightly --clobber dist/SHA256SUMS dist/manifest.json*
+          for f in $old; do gh release delete-asset nightly "$f" --yes; done

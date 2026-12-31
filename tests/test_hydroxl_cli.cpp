@@ -66,6 +66,15 @@ void testCommandParsing() {
 
     auto cu = parseCliArgs({"update", "--check"});
     CHECK(cu.command == "update" && cu.check, "update --check parsed");
+    auto cuv = parseCliArgs({"update", "--version", "1.2.3", "--yes"});
+    CHECK(cuv.error.empty() && cuv.version == "1.2.3" && cuv.yes, "update --version parsed");
+    auto cur = parseCliArgs({"update", "--rollback"});
+    CHECK(cur.error.empty() && cur.rollback && !cur.check, "update --rollback parsed");
+    auto cuc = parseCliArgs({"update", "--channel", "nightly"});
+    CHECK(cuc.error.empty() && cuc.channel == "nightly", "update --channel parsed");
+    CHECK(!parseCliArgs({"update", "--version"}).error.empty(), "update --version needs a value");
+    CHECK(!parseCliArgs({"chat", "--rollback"}).error.empty(), "--rollback belongs to update only");
+    CHECK(parseCliArgs({"--version"}).command == "version", "top-level --version still prints the version");
 }
 
 void testSlashCommands() {

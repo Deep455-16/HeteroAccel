@@ -1,0 +1,33 @@
+// apps/hydroxl-cli/src/process.h
+// Child processes started from an argument list. No shell is ever involved, so
+// paths and remote strings cannot be interpreted as commands.
+#pragma once
+
+#include <string>
+#include <vector>
+
+namespace hydroxl_cli {
+
+struct ProcessResult {
+    bool started = false;
+    bool timed_out = false;
+    int exit_code = -1;       ///< -1 when killed, timed out or not started
+    std::string out;          ///< captured stdout (and stderr when merged)
+
+    bool ok() const { return started && !timed_out && exit_code == 0; }
+};
+
+enum class Output {
+    CAPTURE,         ///< stdout captured, stderr shown
+    CAPTURE_MERGED,  ///< stdout and stderr captured together
+    INHERIT,         ///< both shown
+};
+
+/// Run argv[0] (searched on PATH if it has no separator) and wait.
+/// timeout_seconds <= 0 waits forever.
+ProcessResult runProcess(const std::vector<std::string>& argv, Output mode, int timeout_seconds = 0);
+
+/// Absolute path of the running executable with symlinks resolved, or "".
+std::string currentExecutablePath();
+
+} // namespace hydroxl_cli

@@ -25,6 +25,9 @@ struct ParsedCommand {
     bool history = false;
     bool pressure = false;
     bool yes = false;
+    bool rollback = false;
+    std::string version;     // update --version
+    std::string channel;     // update --channel
     std::string backend;
     std::string model;
     std::string prompt;

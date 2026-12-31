@@ -104,7 +104,14 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
         else if (a == "--history") cmd.history = true;
         else if (a == "--pressure") cmd.pressure = true;
         else if (a == "--yes" || a == "-y") cmd.yes = true;
-        else if (a == "--backend") {
+        else if (cmd.command == "update" && a == "--rollback") cmd.rollback = true;
+        else if (cmd.command == "update" && a == "--version") {
+            if (auto* v = needVal("--version")) cmd.version = *v;
+            else return cmd;
+        } else if (cmd.command == "update" && a == "--channel") {
+            if (auto* v = needVal("--channel")) cmd.channel = *v;
+            else return cmd;
+        } else if (a == "--backend") {
             if (auto* v = needVal("--backend")) cmd.backend = *v;
             else return cmd;
         } else if (a == "--model") {
@@ -204,9 +211,16 @@ void printCliHelp(const std::string& topic) {
         return;
     }
     if (t == "update") {
-        std::cout << "Usage: ./hydroxl update [--check] [--yes]\n\n"
-                  << "Safely inspect and apply upstream Git updates.\n"
-                  << "Never overwrites uncommitted changes or runs destructive Git commands.\n";
+        std::cout << "Usage: ./hydroxl update [options]\n\n"
+                  << "Update HydroXL. Packaged installations download the official release; source\n"
+                  << "checkouts fast-forward, rebuild and test. The previous version is kept.\n\n"
+                  << "Options:\n"
+                  << "  --check                     Show what is available without changing anything\n"
+                  << "  --yes                       Do not ask for confirmation\n"
+                  << "  --rollback                  Return to the previous version\n"
+                  << "  --version <X.Y.Z>           Install this release (packaged installations)\n"
+                  << "  --channel <stable|nightly>  Release channel (packaged installations; default: stable)\n\n"
+                  << "Models, configuration, logs and uncommitted changes are never modified.\n";
         return;
     }
 
@@ -218,7 +232,7 @@ void printCliHelp(const std::string& topic) {
               << term::bold() << "Core Commands:" << term::reset() << "\n"
               << "  chat [--model P] [--backend B] [--verbose]   Start interactive chat session\n"
               << "  bench [--backend B|--all] [--json]           Run normalized benchmark suite\n"
-              << "  update [--check] [--yes]                     Safe git update & rebuild workflow\n"
+              << "  update [--check|--rollback] [--yes]          Update HydroXL or undo the last update\n"
               << "  help [command]                               Show help\n"
               << "  version | --version                          Show runtime & build version\n\n"
               << term::bold() << "Model Discovery:" << term::reset() << "\n"
@@ -272,7 +286,7 @@ void printChatHelp() {
               << "  /diagnostics                           Run runtime diagnostics\n"
               << "  /logs                                  Show recent runtime logs\n"
               << "  /storage [scan|verify]                 Scan & verify model storage integrity\n"
-              << "  /update [--check]                      Check or run safe update workflow\n"
+              << "  /update [--check|--rollback]           Update HydroXL (takes effect on restart)\n"
               << "  /version                               Show runtime version\n\n"
               << "Multiline input: end a line with '\\' or wrap with \"\"\" delimiters.\n"
               << "Ctrl+C cancels active generation; Ctrl+C/Ctrl+D at empty prompt exits.\n";

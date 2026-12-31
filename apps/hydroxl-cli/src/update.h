@@ -1,13 +1,13 @@
 // apps/hydroxl-cli/src/update.h
-// Safe Git update workflow for HydroXL / HeteroAccel.
+// `hydroxl update`: connects the command line to the update engine in updater.h.
 #pragma once
 
+#include "commands.h"
 #include "config.h"
 
 namespace hydroxl_cli {
 
-/// Run safe update check/apply workflow.
-/// Never discards uncommitted changes and never runs destructive git commands.
-int runUpdate(const HydroXLConfig& cfg, bool check_only, bool auto_yes);
+/// Check for, install or roll back an update. Returns a process exit code.
+int runUpdate(const HydroXLConfig& cfg, const ParsedCommand& cmd);
 
 } // namespace hydroxl_cli
