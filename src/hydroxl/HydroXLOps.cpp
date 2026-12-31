@@ -47,8 +47,10 @@ namespace hydroxl {
 namespace {
 
 inline void cpu_pause() noexcept {
-#if defined(__aarch64__) || defined(__arm64__)
+#if (defined(__aarch64__) || defined(__arm64__)) && defined(__clang__)
     __builtin_arm_yield();
+#elif defined(__aarch64__) && defined(__GNUC__)
+    __asm__ __volatile__("yield");  // GCC has no yield builtin
 #elif defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
 #else

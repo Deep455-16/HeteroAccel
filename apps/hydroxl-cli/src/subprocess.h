@@ -1,4 +1,4 @@
-// apps/hydroxl-cli/src/process.h
+// apps/hydroxl-cli/src/subprocess.h
 // Child processes started from an argument list. No shell is ever involved, so
 // paths and remote strings cannot be interpreted as commands.
 #pragma once

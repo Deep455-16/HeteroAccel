@@ -121,7 +121,8 @@ private:
 std::array<uint8_t, 64> sha512(std::string m) {
     const uint64_t bits = static_cast<uint64_t>(m.size()) * 8;
     m += static_cast<char>(0x80);
-    while (m.size() % 128 != 120) m += '\0';
+    while (m.size() % 128 != 112) m += '\0';
+    m.append(8, '\0');  // high half of the 128-bit length
     for (int i = 0; i < 8; ++i) m += static_cast<char>(bits >> (56 - 8 * i));
     uint64_t h[8];
     std::memcpy(h, H512, sizeof(h));
@@ -319,6 +320,16 @@ std::string sha256Hex(const std::string& data) {
     Sha256 h;
     h.update(reinterpret_cast<const uint8_t*>(data.data()), data.size());
     return h.hex();
+}
+
+std::string sha512Hex(const std::string& data) {
+    static const char* d = "0123456789abcdef";
+    std::string out;
+    for (uint8_t b : sha512(data)) {
+        out += d[b >> 4];
+        out += d[b & 15];
+    }
+    return out;
 }
 
 std::string sha256FileHex(const std::string& path) {

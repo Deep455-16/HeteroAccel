@@ -10,6 +10,7 @@
 namespace hydroxl_cli {
 
 std::string sha256Hex(const std::string& data);
+std::string sha512Hex(const std::string& data);
 
 /// SHA-256 of a file as lowercase hex, or "" if it cannot be read.
 std::string sha256FileHex(const std::string& path);

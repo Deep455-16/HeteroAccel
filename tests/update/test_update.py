@@ -329,7 +329,7 @@ execute_process(COMMAND git rev-parse --short HEAD WORKING_DIRECTORY ${CMAKE_SOU
     OUTPUT_VARIABLE C OUTPUT_STRIP_TRAILING_WHITESPACE)
 set(A "@CLI@")
 include(CTest)
-add_library(engine STATIC ${A}/crypto.cpp ${A}/process.cpp ${A}/terminal.cpp ${A}/updater.cpp)
+add_library(engine STATIC ${A}/crypto.cpp ${A}/subprocess.cpp ${A}/terminal.cpp ${A}/updater.cpp)
 target_include_directories(engine PUBLIC ${A} "@JSON@")
 target_link_libraries(engine PUBLIC Threads::Threads)
 foreach(t hydroxl-cli hydroxl-cli-staged)

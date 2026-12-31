@@ -1,6 +1,6 @@
 // A minimal self-updating program: the real update engine with its context taken from
 // the environment instead of the build. Used by test_update.py.
-#include "process.h"
+#include "subprocess.h"
 #include "updater.h"
 
 #include <cstdlib>

@@ -1,7 +1,7 @@
 // apps/hydroxl-cli/src/update.cpp
 #include "update.h"
 
-#include "process.h"
+#include "subprocess.h"
 #include "updater.h"
 
 #include <iostream>

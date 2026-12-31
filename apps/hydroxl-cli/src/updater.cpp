@@ -2,7 +2,7 @@
 #include "updater.h"
 
 #include "crypto.h"
-#include "process.h"
+#include "subprocess.h"
 #include "terminal.h"
 
 #include <nlohmann/json.hpp>

@@ -477,7 +477,7 @@ target_compile_definitions(test_hydroxl_cli PRIVATE
 # program built from the real update engine (loopback releases and local Git remotes).
 set(HYDROXL_UPDATER_SOURCES
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/crypto.cpp
-    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/process.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/subprocess.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/terminal.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/updater.cpp
 )

@@ -1,6 +1,6 @@
 // Pure logic of the self-updater: hashing, signatures, versions, executable formats.
 #include "crypto.h"
-#include "process.h"
+#include "subprocess.h"
 #include "updater.h"
 
 #include <cstdio>
@@ -36,6 +36,15 @@ int main(int, char** argv) {
     CHECK(sha256Hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "SHA-256 of empty input");
     CHECK(sha256Hex(std::string(1000000, 'a')) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "SHA-256 of a million a");
     CHECK(sha256FileHex("no-such-file").empty(), "unreadable file has no hash");
+
+    // Every message length around the block boundaries; reference values from Python's hashlib.
+    std::string all256, all512;
+    for (size_t n = 0; n < 300; ++n) {
+        all256 += sha256Hex(std::string(n, 'a'));
+        all512 += sha512Hex(std::string(n, 'a'));
+    }
+    CHECK(sha256Hex(all256) == "dd21bb91165542678c760dec417a174580c2006e5105a25e373c77dd466cdf00", "SHA-256 of 0-299 bytes");
+    CHECK(sha256Hex(all512) == "cf7a80f6b440f9b74250f2083b956a54132aec467071822872b0c593c77c1608", "SHA-512 of 0-299 bytes");
 
     // RFC 8032 section 7.1, tests 1 and 2.
     const std::string k1 = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";

@@ -12,7 +12,7 @@ set(HYDROXL_CLI_SOURCES
     src/commands.cpp
     src/benchmark.cpp
     src/crypto.cpp
-    src/process.cpp
+    src/subprocess.cpp
     src/update.cpp
     src/updater.cpp
     src/monitor.cpp
