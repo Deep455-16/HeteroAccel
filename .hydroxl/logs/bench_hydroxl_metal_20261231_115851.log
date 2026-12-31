@@ -1,0 +1,2 @@
+WARMUP run=0 backend=hydroxl_metal gpu_used=true device="Apple M5 Pro" pp_tps=29.1574 tg_tps=94.3022 ttft_ms=342.971 out_tok=1024 rss=167854080 pressure=WARNING swap_delta=169017344
+MEASURED run=1 backend=hydroxl_metal gpu_used=true device="Apple M5 Pro" pp_tps=125.801 tg_tps=94.521 ttft_ms=79.4914 out_tok=1024 rss=167854080 pressure=WARNING swap_delta=169017344

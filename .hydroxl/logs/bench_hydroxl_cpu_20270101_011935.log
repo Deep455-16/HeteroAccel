@@ -1,0 +1,4 @@
+WARMUP run=0 backend=hydroxl_cpu gpu_used=false device="CPU" pp_tps=11.6635 tg_tps=25.7225 ttft_ms=857.585 out_tok=256 rss=18629017600 pressure=NORMAL swap_delta=0
+MEASURED run=1 backend=hydroxl_cpu gpu_used=false device="CPU" pp_tps=13.296 tg_tps=26.05 ttft_ms=752.421 out_tok=256 rss=18765545472 pressure=NORMAL swap_delta=0
+MEASURED run=2 backend=hydroxl_cpu gpu_used=false device="CPU" pp_tps=12.5759 tg_tps=24.9632 ttft_ms=795.634 out_tok=256 rss=18765545472 pressure=NORMAL swap_delta=0
+MEASURED run=3 backend=hydroxl_cpu gpu_used=false device="CPU" pp_tps=11.3683 tg_tps=25.3268 ttft_ms=880.042 out_tok=256 rss=18765545472 pressure=NORMAL swap_delta=0
