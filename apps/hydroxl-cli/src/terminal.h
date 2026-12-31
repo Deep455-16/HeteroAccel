@@ -2,6 +2,7 @@
 // Portable terminal formatting, ANSI TTY detection, banners, and JSON escaping.
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace hydroxl_cli {

@@ -66,6 +66,7 @@ secrets.*
 *.zip
 VulkanSDK.exe
 *.txt
+!CMakeLists.txt
 
 # Stale backup files (*.bak at any level)
 *.bak
