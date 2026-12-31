@@ -31,6 +31,9 @@ struct InferenceRequest {
     std::vector<std::string> stop_sequences;   ///< Generation stops before these
     bool parse_special = false;                ///< Treat <|...|> control markers in prompt as tokens
     float repeat_penalty = 1.0f;               ///< 1.0 = disabled (preserves pure greedy equivalence)
+    int  top_k = 0;                            ///< 0 = engine default (40)
+    uint32_t seed = 42;                        ///< RNG seed for stochastic sampling
+    bool reuse_kv_prefix = false;              ///< Opt-in multi-turn KV prefix reuse (default OFF)
 
     // Phase 38 telemetry & tracing controls
     bool collect_op_trace = false;             ///< Record per-op hardware GPU timestamps (diagnostic mode)
@@ -75,6 +78,7 @@ public:
     }
     virtual bool supports_streaming() const { return false; }
     virtual void set_context_size(int /*n_ctx*/) {}
+    virtual void reset_kv_cache() {}
     virtual void shutdown() = 0;
     virtual std::string backend_id() const = 0;
     virtual bool is_ready() const = 0;

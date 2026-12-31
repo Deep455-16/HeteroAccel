@@ -21,15 +21,18 @@ struct HydroXLConfig {
     // [runtime]
     std::string default_backend = "metal";
     int context_length = 2048;
-    int max_tokens = 256;
-    float temperature = 0.0f;
-    float top_p = 1.0f;
-    int top_k = 1;
-    float repeat_penalty = 1.0f;
+    int max_tokens = 1024;
+    float temperature = 0.6f;
+    float top_p = 0.9f;
+    int top_k = 20;
+    float repeat_penalty = 1.05f;
     uint32_t seed = 42;
     int threads = 0; // 0 = auto
-    std::string chat_mode = "raw"; // "raw" | "chat"
+    std::string chat_mode = "auto"; // "auto" | "chat" | "raw"
     bool think = false;
+    bool runtime_identity = true;   // Inject concise HydroXL runtime identity in interactive chat
+    bool reuse_kv_prefix = true;    // Reuse unchanged KV prefix across multi-turn chat
+    std::string system_prompt;      // Empty => model-agnostic default assistant instruction
     bool verbose = false;
 
     // [benchmark]

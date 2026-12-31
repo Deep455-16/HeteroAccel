@@ -28,6 +28,7 @@ public:
 
     bool initialize(const std::string& model_path, std::string& error) override;
     void set_context_size(int n_ctx) override { n_ctx_ = n_ctx; }
+    void reset_kv_cache() override;
     InferenceResult run(const InferenceRequest& req) override;
     bool run_stream(const InferenceRequest& req,
                     StreamCallback cb,
@@ -47,6 +48,7 @@ private:
     bool is_ready_ = false;
     int n_ctx_ = 2048;
     std::string model_path_;
+    std::vector<hydroxl::TokenID> kv_prefix_tokens_;
 };
 
 class HydroXLVulkanEngineAdapter : public IInferenceEngine {
@@ -130,6 +132,7 @@ public:
 
     bool initialize(const std::string& model_path, std::string& error) override;
     void set_context_size(int n_ctx) override { n_ctx_ = n_ctx; }
+    void reset_kv_cache() override;
     InferenceResult run(const InferenceRequest& req) override;
     bool run_stream(const InferenceRequest& req,
                     StreamCallback cb,
@@ -167,6 +170,7 @@ private:
     bool use_quant_gpu_ = false;
     bool unbatched_ = false;
     std::string model_path_;
+    std::vector<hydroxl::TokenID> kv_prefix_tokens_;
 
     HydroXLScratch scratch_;
 };

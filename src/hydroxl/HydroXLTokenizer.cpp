@@ -253,16 +253,23 @@ void HydroXLTokenizer::buildSpecialTables() {
     eog_ids_.clear();
     static const char* const kEogTexts[] = {
         "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>", "</s>",
-        "<|end|>", "<|eom_id|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"
+        "<|end|>", "<|eom_id|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
+        "<|end_of_text|>", "<｜end▁of▁sentence｜>"
     };
     static const char* const kEogOverrideTexts[] = {
-        "</s>", "<|endoftext|>", "<|im_end|>", "<|eot_id|>", "<end_of_turn>"
+        "</s>", "<|endoftext|>", "<|im_end|>", "<|eot_id|>", "<end_of_turn>",
+        "<|end_of_text|>", "<｜end▁of▁sentence｜>"
     };
     for (size_t i = 0; i < vocab_.size(); ++i) {
         const std::string& t = vocab_[i];
         const int type = (i < token_type_.size()) ? token_type_[i] : 1;
-        const bool is_marker = (t.size() >= 3 && t.front() == '<' && t.back() == '>');
+        const bool is_angle_marker = (t.size() >= 3 && t.front() == '<' && t.back() == '>');
+        const bool is_bracket_marker = (t == "[INST]" || t == "[/INST]" ||
+                                        t == "[THINK]" || t == "[/THINK]");
+        const bool is_marker = is_angle_marker || is_bracket_marker;
         if ((type == 3 || type == 4) && is_marker) {
+            special_pieces_.emplace_back(t, static_cast<TokenID>(i));
+        } else if (is_bracket_marker) {
             special_pieces_.emplace_back(t, static_cast<TokenID>(i));
         }
         bool added_eog = false;
@@ -601,7 +608,8 @@ std::vector<TokenID> HydroXLTokenizer::bpe(const std::string& piece) const {
 // ---------------------------------------------------------------------------
 // SentencePiece BPE ("llama" model)
 // ---------------------------------------------------------------------------
-std::vector<TokenID> HydroXLTokenizer::encodeSentencePiece(const std::string& text) const {
+std::vector<TokenID> HydroXLTokenizer::encodeSentencePiece(const std::string& text,
+                                                           bool prepend_space) const {
     std::vector<TokenID> ids;
     if (text.empty()) return ids;
 
@@ -609,7 +617,7 @@ std::vector<TokenID> HydroXLTokenizer::encodeSentencePiece(const std::string& te
     static const char* kSpSpace = "\xE2\x96\x81";
     std::string norm;
     norm.reserve(text.size() * 2 + 3);
-    if (add_space_prefix_ && text[0] != ' ') {
+    if (prepend_space && add_space_prefix_ && text[0] != ' ') {
         norm.append(kSpSpace, 3);
     }
     for (char c : text) {
@@ -731,8 +739,42 @@ std::vector<TokenID> HydroXLTokenizer::encode(const std::string& text,
     if (add_bos && bos_id_ != TOKEN_INVALID) result.push_back(bos_id_);
 
     if (tok_type_ == TokenizerType::LLAMA) {
-        auto toks = encodeSentencePiece(text);
-        result.insert(result.end(), toks.begin(), toks.end());
+        if (!parse_special || special_pieces_.empty()) {
+            auto toks = encodeSentencePiece(text, true);
+            result.insert(result.end(), toks.begin(), toks.end());
+            return result;
+        }
+        // Split SentencePiece input at literal special tokens (earliest match, longest wins ties).
+        size_t i = 0;
+        bool first_seg = true;
+        while (i < text.size()) {
+            size_t best_pos = std::string::npos;
+            size_t best_len = 0;
+            TokenID best_id = TOKEN_INVALID;
+            for (const auto& sp : special_pieces_) {
+                const size_t p = text.find(sp.first, i);
+                if (p == std::string::npos) continue;
+                if (p < best_pos || (p == best_pos && sp.first.size() > best_len)) {
+                    best_pos = p;
+                    best_len = sp.first.size();
+                    best_id = sp.second;
+                }
+            }
+            if (best_pos == std::string::npos) {
+                const bool prepend = first_seg && !text.substr(i).empty() && text[i] != '\n';
+                auto toks = encodeSentencePiece(text.substr(i), prepend);
+                result.insert(result.end(), toks.begin(), toks.end());
+                break;
+            }
+            if (best_pos > i) {
+                const bool prepend = first_seg && text[i] != '\n';
+                auto toks = encodeSentencePiece(text.substr(i, best_pos - i), prepend);
+                result.insert(result.end(), toks.begin(), toks.end());
+            }
+            result.push_back(best_id);
+            i = best_pos + best_len;
+            first_seg = false;
+        }
         return result;
     }
 

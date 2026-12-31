@@ -107,8 +107,9 @@ private:
     // GPT-2 byte-level BPE on one pre-token piece.
     std::vector<TokenID> bpe(const std::string& piece) const;
 
-    // SentencePiece BPE ("llama" model) on full text.
-    std::vector<TokenID> encodeSentencePiece(const std::string& text) const;
+    // SentencePiece BPE ("llama" model) on a plain text segment.
+    std::vector<TokenID> encodeSentencePiece(const std::string& text,
+                                             bool prepend_space = true) const;
 
     // Decode a single SentencePiece token string (<0xXX> or ▁ replacement).
     std::string decodeSentencePieceToken(const std::string& raw_tok) const;

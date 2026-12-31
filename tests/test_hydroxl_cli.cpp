@@ -86,6 +86,18 @@ void testSlashCommands() {
     auto s4 = parseSlashCommand("/save my chat.txt");
     CHECK(s4.is_slash && s4.name == "/save" && s4.raw_arg == "my chat.txt",
           "/save preserves raw_arg spaces");
+
+    auto s5 = parseSlashCommand("/think off");
+    CHECK(s5.is_slash && s5.name == "/think" && s5.args.size() == 1 && s5.args[0] == "off",
+          "/think off parsed");
+
+    auto s6 = parseSlashCommand("/mode auto");
+    CHECK(s6.is_slash && s6.name == "/mode" && s6.args.size() == 1 && s6.args[0] == "auto",
+          "/mode auto parsed");
+
+    auto s7 = parseSlashCommand("/system Be concise.");
+    CHECK(s7.is_slash && s7.name == "/system" && s7.raw_arg == "Be concise.",
+          "/system preserves raw_arg");
 }
 
 void testBackendNormalization() {
@@ -132,6 +144,8 @@ void testConfigAndModelDiscovery() {
     CHECK(loaded.load(tmp.string()), "Config load succeeds");
     CHECK(loaded.default_backend == "cpu" && loaded.context_length == 4096 && loaded.max_tokens == 128,
           "Config round-trip values match");
+    CHECK(loaded.chat_mode == "auto" && loaded.runtime_identity && loaded.reuse_kv_prefix,
+          "Conversational defaults preserved in config round-trip");
 
     auto found = scanModels(loaded);
     CHECK(found.size() == 1 && found[0].filename == "bad.gguf", "scanModels finds GGUF files");

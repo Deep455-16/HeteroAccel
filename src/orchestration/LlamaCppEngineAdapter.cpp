@@ -76,7 +76,7 @@ bool LlamaCppEngineAdapter::run_stream(const InferenceRequest& req,
     int max_new = req.max_new_tokens > 0 ? req.max_new_tokens : 16;
     max_new = std::min(max_new, generation::BudgetLimits::kMaxOutputTokens);
 
-    engine_->setGeneration(max_new, req.temperature, 42u);
+    engine_->setGeneration(max_new, req.temperature, req.seed);
     engine_->setBudget(req.time_budget_ms, req.stop_sequences);
     engine_->setParseSpecial(req.parse_special);
     engine_->setRepeatPenalty(req.repeat_penalty);

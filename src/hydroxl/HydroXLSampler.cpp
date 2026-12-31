@@ -73,8 +73,90 @@ TokenID HydroXLSampler::sample(const float* logits, uint32_t vocab_size,
                           std::max_element(scores.begin(), scores.end())));
     }
 
-    // ---- Temperature scaling ----
-    float inv_temp = 1.0f / params_.temperature;
+    // ---- Fast path: temperature > 0 with top_k < vocab_size ----
+    // Select top-k raw logits in a single linear pass BEFORE expf/softmax.
+    // Mathematically identical to full-vocab softmax followed by top-k filtering
+    // because the softmax partition function cancels on renormalization.
+    const float inv_temp = 1.0f / params_.temperature;
+    if (params_.top_k > 0 && params_.top_k < static_cast<int>(vocab_size)) {
+        const size_t k = static_cast<size_t>(params_.top_k);
+        indices_.resize(k);
+
+        // Maintain a min-heap of the top-k candidates (worst of top-k at index 0).
+        // Tie-break deterministically by lower token ID.
+        auto better = [&](uint32_t a, uint32_t b) {
+            const float sa = scores[a], sb = scores[b];
+            return (sa > sb) || (sa == sb && a < b);
+        };
+
+        for (size_t i = 0; i < k; ++i) {
+            indices_[i] = static_cast<uint32_t>(i);
+        }
+        std::make_heap(indices_.begin(), indices_.end(), better); // top = worst (smallest score)
+
+        uint32_t min_idx = indices_[0];
+        float min_val = scores[min_idx];
+        for (uint32_t i = static_cast<uint32_t>(k); i < vocab_size; ++i) {
+            const float v = scores[i];
+            if (v > min_val || (v == min_val && i < min_idx)) {
+                std::pop_heap(indices_.begin(), indices_.end(), better);
+                indices_.back() = i;
+                std::push_heap(indices_.begin(), indices_.end(), better);
+                min_idx = indices_[0];
+                min_val = scores[min_idx];
+            }
+        }
+        // Sort the k candidates descending by score (then ascending token ID).
+        std::sort(indices_.begin(), indices_.end(), better);
+
+        // Compute temperature-scaled softmax only over the k surviving candidates.
+        float max_s = -std::numeric_limits<float>::infinity();
+        for (uint32_t idx : indices_) {
+            const float scaled = scores[idx] * inv_temp;
+            if (scaled > max_s) max_s = scaled;
+        }
+        if (!std::isfinite(max_s)) {
+            return static_cast<TokenID>(indices_[0]);
+        }
+
+        double sum = 0.0;
+        std::vector<float> probs(k, 0.0f);
+        for (size_t i = 0; i < k; ++i) {
+            const float scaled = scores[indices_[i]] * inv_temp;
+            const float p = std::isfinite(scaled) ? std::exp(scaled - max_s) : 0.0f;
+            probs[i] = p;
+            sum += static_cast<double>(p);
+        }
+        if (sum <= 0.0 || !std::isfinite(sum)) {
+            return static_cast<TokenID>(indices_[0]);
+        }
+        const float inv_sum = static_cast<float>(1.0 / sum);
+        for (float& p : probs) p *= inv_sum;
+
+        // Top-P (nucleus) filtering within top-k
+        size_t keep = k;
+        if (params_.top_p < 1.0f) {
+            float cumsum = 0.0f;
+            keep = 0;
+            for (size_t i = 0; i < k; ++i) {
+                cumsum += probs[i];
+                ++keep;
+                if (cumsum >= params_.top_p) break;
+            }
+        }
+
+        float sub_sum = 0.0f;
+        for (size_t i = 0; i < keep; ++i) sub_sum += probs[i];
+        const float r = nextRandom() * sub_sum;
+        float running = 0.0f;
+        for (size_t i = 0; i < keep; ++i) {
+            running += probs[i];
+            if (running >= r) return static_cast<TokenID>(indices_[i]);
+        }
+        return static_cast<TokenID>(indices_[0]);
+    }
+
+    // ---- Full-vocab path (top_k == 0 or top_k >= vocab_size) ----
     for (auto& s : scores) s *= inv_temp;
 
     // ---- Softmax ----
@@ -91,21 +173,14 @@ TokenID HydroXLSampler::sample(const float* logits, uint32_t vocab_size,
     }
     for (auto& s : scores) s /= sum;
 
-    // ---- Top-K filtering ----
-    // Build index vector sorted by descending probability (reusing scratch buffer)
     if (indices_.size() != vocab_size) {
         indices_.resize(vocab_size);
     }
     std::iota(indices_.begin(), indices_.end(), 0u);
     std::vector<uint32_t>& indices = indices_;
 
-    int k = (params_.top_k > 0 && params_.top_k < static_cast<int>(vocab_size))
-                ? params_.top_k
-                : static_cast<int>(vocab_size);
-
-    std::partial_sort(indices.begin(), indices.begin() + k, indices.end(),
-                      [&](uint32_t a, uint32_t b){ return scores[a] > scores[b]; });
-    indices.resize(static_cast<size_t>(k));
+    std::sort(indices.begin(), indices.end(),
+              [&](uint32_t a, uint32_t b){ return scores[a] > scores[b]; });
 
     // ---- Top-P (nucleus) filtering ----
     if (params_.top_p < 1.0f) {
@@ -120,7 +195,6 @@ TokenID HydroXLSampler::sample(const float* logits, uint32_t vocab_size,
     }
 
     // ---- Sample from the remaining candidates ----
-    // Re-normalise their probabilities
     float sub_sum = 0.0f;
     for (uint32_t idx : indices) sub_sum += scores[idx];
 
@@ -131,7 +205,6 @@ TokenID HydroXLSampler::sample(const float* logits, uint32_t vocab_size,
         if (running >= r) return static_cast<TokenID>(idx);
     }
 
-    // Fallback: return top-1
     return static_cast<TokenID>(indices[0]);
 }
 

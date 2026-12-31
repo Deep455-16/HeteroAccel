@@ -167,6 +167,9 @@ bool HydroXLConfig::load(const std::string& root_dir, std::string* err_out) {
                 else if (key == "threads") threads = std::stoi(val);
                 else if (key == "chat_mode") chat_mode = stripQuotes(val);
                 else if (key == "think") think = parseBool(val, false);
+                else if (key == "runtime_identity") runtime_identity = parseBool(val, true);
+                else if (key == "reuse_kv_prefix") reuse_kv_prefix = parseBool(val, true);
+                else if (key == "system_prompt") system_prompt = stripQuotes(val);
                 else if (key == "verbose") verbose = parseBool(val, false);
             } else if (section == "benchmark") {
                 if (key == "prompt") bench_prompt = stripQuotes(val);
@@ -214,6 +217,9 @@ bool HydroXLConfig::save(std::string* err_out) const {
         << "threads = " << threads << "\n"
         << "chat_mode = \"" << chat_mode << "\"\n"
         << "think = " << (think ? "true" : "false") << "\n"
+        << "runtime_identity = " << (runtime_identity ? "true" : "false") << "\n"
+        << "reuse_kv_prefix = " << (reuse_kv_prefix ? "true" : "false") << "\n"
+        << "system_prompt = \"" << system_prompt << "\"\n"
         << "verbose = " << (verbose ? "true" : "false") << "\n\n"
         << "[benchmark]\n"
         << "prompt = \"" << bench_prompt << "\"\n"

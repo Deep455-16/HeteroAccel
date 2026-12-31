@@ -13,8 +13,11 @@ namespace {
 const char* const kControlMarkers[] = {
     "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|eot_id|>",
     "<|start_header_id|>", "<|end_header_id|>", "<|begin_of_text|>",
+    "<|end_of_text|>", "<|eom_id|>",
     "<start_of_turn>", "<end_of_turn>", "<|system|>", "<|user|>", "<|assistant|>",
-    "<|end|>"
+    "<|end|>",
+    "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>",
+    "<｜User｜>", "<｜Assistant｜>"
 };
 
 std::string lowerCopy(const std::string& s) {

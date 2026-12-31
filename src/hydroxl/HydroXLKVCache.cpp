@@ -68,6 +68,12 @@ void HydroXLKVCache::reset() {
     for (auto& v : v_data_) std::fill(v.begin(), v.end(), 0.0f);
 }
 
+void HydroXLKVCache::truncate(uint32_t new_len) {
+    if (new_len < seq_len_) {
+        seq_len_ = new_len;
+    }
+}
+
 bool HydroXLKVCache::writeKV(uint32_t layer, uint32_t pos,
                               const float* k_vec, const float* v_vec) {
     if (!allocated_)                    return false;

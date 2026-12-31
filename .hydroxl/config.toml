@@ -9,15 +9,18 @@ external_directories = []
 [runtime]
 default_backend = "metal"
 context_length = 2048
-max_tokens = 256
-temperature = 0.0
-top_p = 1.0
-top_k = 1
-repeat_penalty = 1.0
+max_tokens = 1024
+temperature = 0.6
+top_p = 0.9
+top_k = 20
+repeat_penalty = 1.05
 seed = 42
 threads = 0
-chat_mode = "raw"
+chat_mode = "auto"
 think = false
+runtime_identity = true
+reuse_kv_prefix = true
+system_prompt = ""
 
 [benchmark]
 prompt = "Explain heterogeneous Mixture-of-Experts inference."

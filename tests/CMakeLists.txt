@@ -478,3 +478,11 @@ target_include_directories(test_m1_m2_metal_kernels PRIVATE
 )
 set_tests_properties(test_m1_m2_metal_kernels PROPERTIES TIMEOUT 180)
 
+# M2.5 - Universal Conversational Intelligence & Chat Correctness regression suite
+agr_add_test(test_conversational_intelligence test_conversational_intelligence.cpp)
+target_link_libraries(test_conversational_intelligence PRIVATE agr_generation agr_hydroxl agr_orchestration agr_core)
+target_include_directories(test_conversational_intelligence PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+)
+set_tests_properties(test_conversational_intelligence PROPERTIES TIMEOUT 60)
+

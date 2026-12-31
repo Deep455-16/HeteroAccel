@@ -204,6 +204,7 @@ DiscoveredModel inspectGgufModel(const std::string& path) {
     }
     m.valid_gguf = true;
     m.architecture = loader.kvString("general.architecture", "N/A");
+    m.chat_template = loader.kvString("tokenizer.chat_template", "");
     uint32_t ft = loader.kvUInt32("general.file_type", 9999);
     if (ft != 9999) m.quantization = fileTypeName(ft);
     const std::string pfx = (m.architecture != "N/A") ? (m.architecture + ".") : "";

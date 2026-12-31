@@ -285,6 +285,9 @@ add_library(agr_generation STATIC
     src/generation/GenerationBudget.cpp
     src/generation/PromptTemplates.cpp
     src/generation/SemanticEvaluator.cpp
+    src/generation/ModelChatAdapter.cpp
+    src/generation/ReasoningParser.cpp
+    src/generation/ConversationManager.cpp
 )
 
 target_include_directories(agr_generation PUBLIC

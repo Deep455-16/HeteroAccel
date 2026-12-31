@@ -57,6 +57,10 @@ public:
     /// Reset sequence position to 0 (keeps allocated memory).
     void reset();
 
+    /// Truncate sequence position to `new_len` (no-op if new_len > seq_len_).
+    /// Used for KV prefix reuse across multi-turn conversations.
+    void truncate(uint32_t new_len);
+
     /// Write K and V vectors for a token at position `pos` in layer `layer`.
     /// k_vec and v_vec: [n_kv_heads * head_dim] floats each.
     bool writeKV(uint32_t layer, uint32_t pos,

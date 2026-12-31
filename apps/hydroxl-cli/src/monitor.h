@@ -74,6 +74,7 @@ struct DiscoveredModel {
     uint32_t n_experts = 0;
     uint32_t n_experts_used = 0;
     uint32_t context_length = 0;
+    std::string chat_template;
 };
 
 /// Inspect a single GGUF file safely without loading tensor weights.

@@ -8,6 +8,9 @@
 #include "terminal.h"
 #include "update.h"
 
+#include "generation/ConversationManager.h"
+#include "generation/ModelChatAdapter.h"
+#include "generation/ReasoningParser.h"
 #include "hardware/MemoryTelemetry.h"
 #include "orchestration/EngineOrchestrator.h"
 #include "orchestration/HardwareDetector.h"
@@ -44,10 +47,7 @@ void handleSigint(int) {
     }
 }
 
-struct ChatMessage {
-    std::string role; // "user" | "assistant"
-    std::string content;
-};
+using agr::generation::ChatMessage;
 
 std::string nowTag() {
     auto now = std::chrono::system_clock::now();
@@ -63,39 +63,21 @@ std::string nowTag() {
     return buf;
 }
 
-std::string buildPrompt(const std::vector<ChatMessage>& history,
-                        const std::string& mode,
-                        int n_ctx) {
-    // Keep conversation within approximate context budget (4 chars/token heuristic)
-    const size_t char_budget = static_cast<size_t>(std::max(256, n_ctx - 256)) * 3;
-    std::vector<size_t> keep;
-    size_t used = 0;
-    for (size_t i = history.size(); i-- > 0;) {
-        size_t cost = history[i].content.size() + 32;
-        if (!keep.empty() && used + cost > char_budget) break;
-        keep.push_back(i);
-        used += cost;
-    }
-    std::ostringstream oss;
-    if (mode == "chat") {
-        for (size_t k = keep.size(); k-- > 0;) {
-            const auto& m = history[keep[k]];
-            oss << "<|im_start|>" << m.role << "\n" << m.content << "<|im_end|>\n";
-        }
-        oss << "<|im_start|>assistant\n<think>\n\n</think>\n\n";
-    } else {
-        // Raw mode: single turn prompt directly when only 1 user message, otherwise transcript
-        if (keep.size() == 1 && history[keep[0]].role == "user") {
-            return history[keep[0]].content;
-        }
-        for (size_t k = keep.size(); k-- > 0;) {
-            const auto& m = history[keep[k]];
-            if (m.role == "user") oss << "User: " << m.content << "\n";
-            else oss << "Assistant: " << m.content << "\n";
-        }
-        oss << "Assistant:";
-    }
-    return oss.str();
+agr::generation::ConversationConfig makeConvConfig(const HydroXLConfig& cfg,
+                                                   int n_ctx,
+                                                   int max_tokens) {
+    agr::generation::ConversationConfig cc;
+    cc.context_tokens = n_ctx;
+    cc.max_output_tokens = max_tokens;
+    cc.safety_margin_tokens = 64;
+    cc.custom_system_prompt = cfg.system_prompt;
+    cc.include_runtime_identity = cfg.runtime_identity;
+    return cc;
+}
+
+agr::generation::ModelChatProfile detectProfileForRuntime(const DiscoveredModel& meta,
+                                                          const std::string& mode) {
+    return agr::generation::detectModelChatProfile(meta.architecture, meta.chat_template, mode);
 }
 
 bool readPromptInput(std::string& out) {
@@ -296,8 +278,10 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
     std::cout << term::dim() << "Type /help for commands, /exit to quit.\n\n" << term::reset();
 
     auto prev_sigint = std::signal(SIGINT, handleSigint);
-    std::vector<ChatMessage> history;
+    agr::generation::ModelChatProfile profile = detectProfileForRuntime(rt.meta, cfg.chat_mode);
+    agr::generation::ConversationManager conv(profile, makeConvConfig(cfg, rt.n_ctx, max_tokens));
     int total_ctx_used = 0;
+    uint32_t turn_counter = 0;
 
     while (true) {
         g_sigint_requested.store(false, std::memory_order_release);
@@ -331,7 +315,8 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
             } else if (sc.name == "/clear") {
                 term::clearScreen();
             } else if (sc.name == "/reset") {
-                history.clear();
+                conv.reset();
+                rt.engine->reset_kv_cache();
                 total_ctx_used = 0;
                 tel.active_ctx_used = 0;
                 std::cout << term::green() << "Conversation history and context reset.\n" << term::reset();
@@ -342,10 +327,18 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                 std::cout << term::bold() << "Runtime Info" << term::reset() << "\n"
                           << "  Model       : " << rt.model_path << "\n"
                           << "  Arch / Quant: " << rt.meta.architecture << " / " << rt.meta.quantization << "\n"
+                          << "  Chat Format : " << profile.format_name
+                          << " (mode=" << cfg.chat_mode
+                          << ", think=" << (cfg.think ? "on" : "off")
+                          << ", kv_reuse=" << (cfg.reuse_kv_prefix ? "on" : "off") << ")\n"
                           << "  Backend     : " << rt.backend_id << "\n"
                           << "  Device      : " << rt.device_name << "\n"
                           << "  Context     : " << total_ctx_used << " / " << rt.n_ctx << "\n"
-                          << "  Max Tokens  : " << max_tokens << " | Temp: " << temperature << "\n";
+                          << "  Sampling    : max_tokens=" << max_tokens
+                          << " | temp=" << temperature
+                          << " | top_p=" << cfg.top_p
+                          << " | top_k=" << cfg.top_k
+                          << " | repeat_penalty=" << cfg.repeat_penalty << "\n";
             } else if (sc.name == "/status") {
                 ParsedCommand p; p.command = "memory";
                 std::cout << "Status: " << (tel.busy ? "BUSY" : "READY")
@@ -390,10 +383,14 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                     std::string lerr;
                     if (rt.load(resolved, rt.backend_id, rt.n_ctx, lerr)) {
                         model_path = resolved;
-                        history.clear();
+                        profile = detectProfileForRuntime(rt.meta, cfg.chat_mode);
+                        conv.setProfile(profile);
+                        conv.setConfig(makeConvConfig(cfg, rt.n_ctx, max_tokens));
+                        conv.reset();
                         total_ctx_used = 0;
                         tel.setActive(rt.model_path, rt.backend_id, rt.device_name, rt.n_ctx, cfg.threads, 0, 0);
-                        std::cout << term::green() << "Switched model to " << rt.meta.filename << term::reset() << "\n";
+                        std::cout << term::green() << "Switched model to " << rt.meta.filename
+                                  << " (format=" << profile.format_name << ")" << term::reset() << "\n";
                     } else {
                         std::cerr << term::red() << lerr << term::reset() << "\n";
                     }
@@ -406,6 +403,8 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                     std::string prev_b = rt.backend_id;
                     std::string lerr;
                     if (rt.load(rt.model_path, next_b, rt.n_ctx, lerr)) {
+                        profile = detectProfileForRuntime(rt.meta, cfg.chat_mode);
+                        conv.setProfile(profile);
                         tel.setActive(rt.model_path, rt.backend_id, rt.device_name, rt.n_ctx, cfg.threads, total_ctx_used, 0);
                         std::cout << term::green() << "Switched backend: " << prev_b << " -> " << rt.backend_id << term::reset() << "\n";
                     } else {
@@ -416,12 +415,13 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                     }
                 }
             } else if (sc.name == "/history") {
-                if (history.empty()) {
+                const auto& hist = conv.history();
+                if (hist.empty()) {
                     std::cout << "Conversation history is empty.\n";
                 } else {
-                    for (size_t i = 0; i < history.size(); ++i) {
-                        std::cout << term::bold() << "[" << (i + 1) << " " << history[i].role << "] "
-                                  << term::reset() << history[i].content << "\n";
+                    for (size_t i = 0; i < hist.size(); ++i) {
+                        std::cout << term::bold() << "[" << (i + 1) << " " << hist[i].role << "] "
+                                  << term::reset() << hist[i].content << "\n";
                     }
                 }
             } else if (sc.name == "/save") {
@@ -429,8 +429,8 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                     std::cerr << "Usage: /save <filename>\n";
                 } else {
                     std::string serr;
-                    if (saveHistory(cfg.resolvePath(sc.raw_arg), history, serr)) {
-                        std::cout << term::green() << "Saved " << history.size() << " messages to " << sc.raw_arg << term::reset() << "\n";
+                    if (saveHistory(cfg.resolvePath(sc.raw_arg), conv.history(), serr)) {
+                        std::cout << term::green() << "Saved " << conv.history().size() << " messages to " << sc.raw_arg << term::reset() << "\n";
                     } else {
                         std::cerr << term::red() << serr << term::reset() << "\n";
                     }
@@ -440,11 +440,57 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                     std::cerr << "Usage: /load <filename>\n";
                 } else {
                     std::string lerr;
-                    if (loadHistory(cfg.resolvePath(sc.raw_arg), history, lerr)) {
-                        std::cout << term::green() << "Loaded " << history.size() << " messages from " << sc.raw_arg << term::reset() << "\n";
+                    std::vector<ChatMessage> loaded;
+                    if (loadHistory(cfg.resolvePath(sc.raw_arg), loaded, lerr)) {
+                        conv.setHistory(loaded);
+                        rt.engine->reset_kv_cache();
+                        total_ctx_used = 0;
+                        std::cout << term::green() << "Loaded " << loaded.size() << " messages from " << sc.raw_arg << term::reset() << "\n";
                     } else {
                         std::cerr << term::red() << lerr << term::reset() << "\n";
                     }
+                }
+            } else if (sc.name == "/think") {
+                if (sc.args.empty()) {
+                    std::cout << "Thinking output: " << (cfg.think ? "on" : "off")
+                              << " (model supports thinking: " << (profile.supports_thinking ? "yes" : "no") << ")\n";
+                } else if (sc.args[0] == "on" || sc.args[0] == "true" || sc.args[0] == "1") {
+                    cfg.think = true;
+                    rt.engine->reset_kv_cache();
+                    std::cout << term::green() << "Thinking output enabled.\n" << term::reset();
+                } else if (sc.args[0] == "off" || sc.args[0] == "false" || sc.args[0] == "0") {
+                    cfg.think = false;
+                    rt.engine->reset_kv_cache();
+                    std::cout << term::green() << "Thinking output hidden.\n" << term::reset();
+                } else {
+                    std::cerr << "Usage: /think [on|off]\n";
+                }
+            } else if (sc.name == "/mode") {
+                if (sc.args.empty()) {
+                    std::cout << "Chat mode: " << cfg.chat_mode << " (active format: " << profile.format_name << ")\n";
+                } else if (sc.args[0] == "auto" || sc.args[0] == "chat" || sc.args[0] == "raw") {
+                    cfg.chat_mode = sc.args[0];
+                    profile = detectProfileForRuntime(rt.meta, cfg.chat_mode);
+                    conv.setProfile(profile);
+                    rt.engine->reset_kv_cache();
+                    std::cout << term::green() << "Chat mode set to '" << cfg.chat_mode
+                              << "' (active format: " << profile.format_name << ").\n" << term::reset();
+                } else {
+                    std::cerr << "Usage: /mode [auto|chat|raw]\n";
+                }
+            } else if (sc.name == "/system") {
+                if (sc.raw_arg.empty() || sc.raw_arg == "show") {
+                    std::cout << "Effective system prompt:\n" << conv.effectiveSystemPrompt() << "\n";
+                } else if (sc.raw_arg == "reset") {
+                    cfg.system_prompt.clear();
+                    conv.setCustomSystemPrompt("");
+                    rt.engine->reset_kv_cache();
+                    std::cout << term::green() << "System prompt reset to default.\n" << term::reset();
+                } else {
+                    cfg.system_prompt = sc.raw_arg;
+                    conv.setCustomSystemPrompt(cfg.system_prompt);
+                    rt.engine->reset_kv_cache();
+                    std::cout << term::green() << "System prompt updated.\n" << term::reset();
                 }
             } else if (sc.name == "/speed") {
                 ParsedCommand p; p.command = "speed";
@@ -501,32 +547,60 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
             continue;
         }
 
-        // Normal prompt -> stream generation
-        history.push_back({"user", input});
-        std::string full_prompt = buildPrompt(history, cfg.chat_mode, rt.n_ctx);
+        // Normal prompt -> stream generation via universal ConversationManager + ReasoningStreamParser
+        conv.addUserMessage(input);
+        auto turn = conv.buildTurnPrompt(cfg.think);
 
         agr::orchestration::InferenceRequest req;
-        req.prompt = full_prompt;
+        req.prompt = turn.prompt;
         req.max_new_tokens = max_tokens;
         req.temperature = temperature;
         req.top_p = cfg.top_p;
+        req.top_k = cfg.top_k;
         req.repeat_penalty = cfg.repeat_penalty;
-        req.parse_special = (cfg.chat_mode == "chat");
+        req.seed = cfg.seed + turn_counter++;
+        req.parse_special = turn.parse_special;
+        req.stop_sequences = turn.stop_sequences;
+        req.reuse_kv_prefix = cfg.reuse_kv_prefix;
         g_cancel_active.store(false, std::memory_order_release);
         req.cancel_flag = &g_cancel_active;
 
         std::cout << "\n" << term::cyan() << term::bold() << "HydroXL: " << term::reset() << std::flush;
-        std::string reply;
+        bool printed_think_header = false;
+        bool in_think_display = false;
+        agr::generation::ReasoningStreamParser parser(
+            turn.starts_in_reasoning,
+            [&](const std::string& thought) {
+                if (!cfg.think) return;
+                if (!printed_think_header) {
+                    std::cout << term::dim() << "(thinking) ";
+                    printed_think_header = true;
+                }
+                std::cout << thought << std::flush;
+                in_think_display = true;
+            },
+            [&](const std::string& answer) {
+                if (in_think_display) {
+                    std::cout << term::reset() << "\n\n" << std::flush;
+                    in_think_display = false;
+                }
+                std::cout << answer << std::flush;
+            });
+
         g_generating.store(true, std::memory_order_release);
         tel.busy = true;
 
         agr::orchestration::InferenceResult res;
         bool ok = rt.engine->run_stream(req, [&](const std::string& piece, int /*tok_id*/) -> bool {
             if (g_cancel_active.load(std::memory_order_acquire)) return false;
-            std::cout << piece << std::flush;
-            reply += piece;
+            parser.feed(piece);
             return true;
         }, res);
+        parser.finish();
+        if (in_think_display) {
+            std::cout << term::reset();
+            in_think_display = false;
+        }
 
         tel.busy = false;
         g_generating.store(false, std::memory_order_release);
@@ -534,13 +608,22 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
 
         if (!ok && !g_cancel_active.load(std::memory_order_acquire)) {
             std::cerr << term::red() << "Generation error: " << res.error << term::reset() << "\n\n";
-            history.pop_back();
+            conv.rollbackLastUserMessage();
             continue;
         }
         if (g_cancel_active.load(std::memory_order_acquire)) {
             std::cout << term::yellow() << "[cancelled]\n" << term::reset();
         }
-        history.push_back({"assistant", reply});
+        const std::string clean_reply = parser.answerText();
+        if (!clean_reply.empty()) {
+            conv.commitAssistantReply(clean_reply);
+        } else if (g_cancel_active.load(std::memory_order_acquire)) {
+            conv.rollbackLastUserMessage();
+        } else {
+            // Model ended without a visible answer (e.g., exhausted tokens inside thinking).
+            std::cout << term::dim() << "(no visible answer emitted; try /think on or higher max_tokens)\n" << term::reset();
+            conv.rollbackLastUserMessage();
+        }
         total_ctx_used = res.prompt_tokens + res.output_tokens;
         auto proc = agr::MemoryTelemetry::captureProcess();
         tel.setActive(rt.model_path, res.backend_used, rt.device_name, rt.n_ctx, cfg.threads,

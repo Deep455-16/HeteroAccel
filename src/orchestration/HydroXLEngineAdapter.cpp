@@ -182,9 +182,16 @@ bool HydroXLCpuEngineAdapter::initialize(const std::string& model_path, std::str
     }
 
     forward_pass_->attach(model_.get(), kv_cache_.get());
+    kv_prefix_tokens_.clear();
     model_path_ = model_path;
     is_ready_ = true;
     return true;
+}
+
+void HydroXLCpuEngineAdapter::reset_kv_cache() {
+    std::lock_guard<std::mutex> lk(mu_);
+    kv_prefix_tokens_.clear();
+    if (kv_cache_) kv_cache_->reset();
 }
 
 InferenceResult HydroXLCpuEngineAdapter::run(const InferenceRequest& req) {
@@ -234,24 +241,39 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     }
 
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
-    kv_cache_->reset();
+    size_t cpu_prefix_common = 0;
+    if (req.reuse_kv_prefix && !kv_prefix_tokens_.empty() && prompt_tokens.size() > 1) {
+        const size_t limit = std::min(kv_prefix_tokens_.size(), prompt_tokens.size() - 1);
+        while (cpu_prefix_common < limit &&
+               kv_prefix_tokens_[cpu_prefix_common] == prompt_tokens[cpu_prefix_common]) {
+            ++cpu_prefix_common;
+        }
+    }
+    if (cpu_prefix_common > 0) {
+        kv_cache_->truncate(static_cast<uint32_t>(cpu_prefix_common));
+    } else {
+        kv_cache_->reset();
+        kv_prefix_tokens_.clear();
+    }
 
     generation::Deadline deadline(req.time_budget_ms);
 
     std::vector<float> logits;
-    uint32_t pos = 0;
+    uint32_t pos = static_cast<uint32_t>(cpu_prefix_common);
 
     auto t_prefill_start = std::chrono::steady_clock::now();
     constexpr size_t kCpuPrefillChunk = 32;
     std::vector<uint32_t> chunk_ids;
-    for (size_t pi = 0; pi < prompt_tokens.size(); ) {
+    for (size_t pi = cpu_prefix_common; pi < prompt_tokens.size(); ) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
+            kv_prefix_tokens_.clear();
             res.success = false;
             res.error = "Cancelled";
             res.finish_reason = generation::finish::kCancelled;
             return false;
         }
         if (deadline.expired()) {
+            kv_prefix_tokens_.clear();
             res.success = true;
             res.finish_reason = generation::finish::kTimeBudget;
             return true;
@@ -261,12 +283,16 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
         chunk_ids.resize(cnt);
         for (size_t k = 0; k < cnt; ++k) chunk_ids[k] = static_cast<uint32_t>(prompt_tokens[pi + k]);
         if (!forward_pass_->forwardBatch(chunk_ids.data(), static_cast<uint32_t>(cnt), pos, logits, compute_logits)) {
+            kv_prefix_tokens_.clear();
             res.success = false;
             res.error = "Prefill failed: " + forward_pass_->lastError();
             return false;
         }
         pos += static_cast<uint32_t>(cnt);
         pi += cnt;
+    }
+    if (req.reuse_kv_prefix) {
+        kv_prefix_tokens_ = prompt_tokens;
     }
     auto t_prefill_end = std::chrono::steady_clock::now();
     res.prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
@@ -327,14 +353,10 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
 
     hydroxl::SamplerParams sp;
     sp.temperature = req.temperature;
-    sp.top_k = 40;
+    sp.top_k = (req.top_k > 0) ? req.top_k : 40;
     sp.top_p = req.top_p;
-    sp.seed = 42;
-    // Greedy decoding (temperature 0) uses repeat_penalty=1.0 unless caller explicitly
-    // requests repetition control (preserving pure greedy reference equivalence).
-    sp.repeat_penalty = (req.repeat_penalty > 1.0f)
-                            ? req.repeat_penalty
-                            : ((req.temperature <= 0.0f) ? 1.0f : 1.1f);
+    sp.seed = req.seed;
+    sp.repeat_penalty = (req.repeat_penalty > 1.0f) ? req.repeat_penalty : 1.0f;
     hydroxl::HydroXLSampler sampler(sp);
 
     std::vector<int> out_ids;
@@ -404,12 +426,16 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
 
         if (i + 1 < max_new) {
             if (!forward_pass_->forward(static_cast<uint32_t>(next_tok), pos, logits, true)) {
+                kv_prefix_tokens_.clear();
                 res.success = false;
                 res.error = "Forward pass failed during generation: " + forward_pass_->lastError();
                 res.output_token_ids = out_ids;
                 res.output_text = out_text;
                 res.output_tokens = static_cast<int>(out_ids.size());
                 return false;
+            }
+            if (req.reuse_kv_prefix) {
+                kv_prefix_tokens_.push_back(next_tok);
             }
             ++pos;
         }
@@ -451,6 +477,7 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
 
 void HydroXLCpuEngineAdapter::shutdown() {
     std::lock_guard<std::mutex> lk(mu_);
+    kv_prefix_tokens_.clear();
     model_.reset();
     tokenizer_.reset();
     kv_cache_.reset();
@@ -952,14 +979,10 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
 
     hydroxl::SamplerParams sp;
     sp.temperature = req.temperature;
-    sp.top_k = 40;
+    sp.top_k = (req.top_k > 0) ? req.top_k : 40;
     sp.top_p = req.top_p;
-    sp.seed = 42;
-    // Greedy decoding (temperature 0) uses repeat_penalty=1.0 unless caller explicitly
-    // requests repetition control (preserving pure greedy reference equivalence).
-    sp.repeat_penalty = (req.repeat_penalty > 1.0f)
-                            ? req.repeat_penalty
-                            : ((req.temperature <= 0.0f) ? 1.0f : 1.1f);
+    sp.seed = req.seed;
+    sp.repeat_penalty = (req.repeat_penalty > 1.0f) ? req.repeat_penalty : 1.0f;
     hydroxl::HydroXLSampler sampler(sp);
 
     std::vector<int> out_ids;
@@ -1355,7 +1378,8 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
                             StreamCallback cb,
                             InferenceResult& res,
                             ForwardTokFn&& fwd_tok,
-                            ForwardBatchFn&& fwd_batch) {
+                            ForwardBatchFn&& fwd_batch,
+                            std::vector<hydroxl::TokenID>* kv_prefix_tokens = nullptr) {
     res = InferenceResult();
     res.backend_used = backend_id;
     res.gpu_used = gpu_used;
@@ -1390,16 +1414,28 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
     }
 
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
-    kv_cache.reset();
+    size_t prefix_common = 0;
+    if (req.reuse_kv_prefix && kv_prefix_tokens && !kv_prefix_tokens->empty() &&
+        prompt_tokens.size() > 1) {
+        const size_t limit = std::min(kv_prefix_tokens->size(), prompt_tokens.size() - 1);
+        while (prefix_common < limit &&
+               (*kv_prefix_tokens)[prefix_common] == prompt_tokens[prefix_common]) {
+            ++prefix_common;
+        }
+    }
+    if (prefix_common > 0) {
+        kv_cache.truncate(static_cast<uint32_t>(prefix_common));
+    } else {
+        kv_cache.reset();
+        if (kv_prefix_tokens) kv_prefix_tokens->clear();
+    }
 
     hydroxl::SamplerParams sp;
     sp.temperature = req.temperature;
-    sp.top_k = 40;
+    sp.top_k = (req.top_k > 0) ? req.top_k : 40;
     sp.top_p = req.top_p;
-    sp.seed = 42;
-    sp.repeat_penalty = (req.repeat_penalty > 1.0f)
-                            ? req.repeat_penalty
-                            : ((req.temperature <= 0.0f) ? 1.0f : 1.1f);
+    sp.seed = req.seed;
+    sp.repeat_penalty = (req.repeat_penalty > 1.0f) ? req.repeat_penalty : 1.0f;
     hydroxl::HydroXLSampler sampler(sp);
 
     const bool use_gpu_greedy = can_gpu_greedy_argmax &&
@@ -1409,25 +1445,29 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
     generation::Deadline deadline(req.time_budget_ms);
     std::vector<float> logits;
     std::string err;
-    uint32_t pos = 0;
+    uint32_t pos = static_cast<uint32_t>(prefix_common);
     uint32_t gpu_next_tok = 0;
     bool have_gpu_tok = false;
+    const size_t new_prompt_len = prompt_tokens.size() - prefix_common;
 
     auto t_prefill_start = std::chrono::steady_clock::now();
-    if (use_batch_prefill && prompt_tokens.size() > 1) {
+    if (use_batch_prefill && new_prompt_len > 1) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
+            if (kv_prefix_tokens) kv_prefix_tokens->clear();
             res.success = false;
             res.error = "Cancelled";
             res.finish_reason = generation::finish::kCancelled;
             return false;
         }
-        std::vector<uint32_t> u_toks(prompt_tokens.size());
-        for (size_t i = 0; i < prompt_tokens.size(); ++i) {
-            u_toks[i] = static_cast<uint32_t>(prompt_tokens[i]);
+        std::vector<uint32_t> u_toks(new_prompt_len);
+        for (size_t i = 0; i < new_prompt_len; ++i) {
+            u_toks[i] = static_cast<uint32_t>(prompt_tokens[prefix_common + i]);
         }
         uint32_t* gptr = use_gpu_greedy ? &gpu_next_tok : nullptr;
-        if (!fwd_batch(u_toks.data(), static_cast<uint32_t>(u_toks.size()), 0u,
+        if (!fwd_batch(u_toks.data(), static_cast<uint32_t>(u_toks.size()),
+                       static_cast<uint32_t>(prefix_common),
                        logits, err, true, gptr)) {
+            if (kv_prefix_tokens) kv_prefix_tokens->clear();
             res.success = false;
             res.error = "Batched prefill failed: " + err;
             return false;
@@ -1435,14 +1475,16 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
         pos = static_cast<uint32_t>(prompt_tokens.size());
         have_gpu_tok = use_gpu_greedy;
     } else {
-        for (size_t pi = 0; pi < prompt_tokens.size(); ++pi) {
+        for (size_t pi = prefix_common; pi < prompt_tokens.size(); ++pi) {
             if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
+                if (kv_prefix_tokens) kv_prefix_tokens->clear();
                 res.success = false;
                 res.error = "Cancelled";
                 res.finish_reason = generation::finish::kCancelled;
                 return false;
             }
             if (deadline.expired()) {
+                if (kv_prefix_tokens) kv_prefix_tokens->clear();
                 res.success = true;
                 res.finish_reason = generation::finish::kTimeBudget;
                 return true;
@@ -1451,6 +1493,7 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
             uint32_t* gptr = (compute_logits && use_gpu_greedy) ? &gpu_next_tok : nullptr;
             if (!fwd_tok(static_cast<uint32_t>(prompt_tokens[pi]), pos, logits, err,
                          compute_logits, gptr, "prefill")) {
+                if (kv_prefix_tokens) kv_prefix_tokens->clear();
                 res.success = false;
                 res.error = "Prefill failed: " + err;
                 return false;
@@ -1458,6 +1501,9 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
             if (compute_logits && use_gpu_greedy) have_gpu_tok = true;
             ++pos;
         }
+    }
+    if (req.reuse_kv_prefix && kv_prefix_tokens) {
+        *kv_prefix_tokens = prompt_tokens;
     }
     auto t_prefill_end = std::chrono::steady_clock::now();
     res.prompt_eval_ms = std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
@@ -1545,6 +1591,7 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
         if (i + 1 < max_new) {
             uint32_t* gptr = use_gpu_greedy ? &gpu_next_tok : nullptr;
             if (!fwd_tok(static_cast<uint32_t>(next_tok), pos, logits, err, true, gptr, "decode")) {
+                if (kv_prefix_tokens) kv_prefix_tokens->clear();
                 res.success = false;
                 res.error = "Forward pass failed during generation: " + err;
                 res.output_token_ids = out_ids;
@@ -1553,6 +1600,9 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
                 return false;
             }
             if (use_gpu_greedy) have_gpu_tok = true;
+            if (req.reuse_kv_prefix && kv_prefix_tokens) {
+                kv_prefix_tokens->push_back(next_tok);
+            }
             ++pos;
         }
     }
@@ -1876,8 +1926,15 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
     }
 
     model_path_ = model_path;
+    kv_prefix_tokens_.clear();
     is_ready_ = true;
     return true;
+}
+
+void HydroXLMetalEngineAdapter::reset_kv_cache() {
+    std::lock_guard<std::mutex> lk(mu_);
+    kv_prefix_tokens_.clear();
+    if (kv_cache_) kv_cache_->reset();
 }
 
 bool HydroXLMetalEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
@@ -1964,7 +2021,8 @@ bool HydroXLMetalEngineAdapter::run_stream(const InferenceRequest& req,
         [this](const uint32_t* toks, uint32_t n, uint32_t sp, std::vector<float>& lg,
                std::string& e, bool cl, uint32_t* greedy_out) {
             return forward_batch(toks, n, sp, lg, e, cl, greedy_out);
-        });
+        },
+        &kv_prefix_tokens_);
 
     metal_ops_.consumeTelemetry(res.transparency);
     res.transparency.sys_mem_before = sys_before;
@@ -1982,6 +2040,7 @@ bool HydroXLMetalEngineAdapter::run_stream(const InferenceRequest& req,
 
 void HydroXLMetalEngineAdapter::shutdown() {
     std::lock_guard<std::mutex> lk(mu_);
+    kv_prefix_tokens_.clear();
     metal_ops_.shutdown();
     model_.reset();
     tokenizer_.reset();
