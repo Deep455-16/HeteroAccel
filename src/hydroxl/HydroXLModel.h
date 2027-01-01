@@ -187,6 +187,8 @@ public:
     bool load(const std::string& path, bool prefer_quantized_mmap = false);
 
     bool isLoaded() const { return loaded_; }
+    /// The files that were opened, in order: one per part of a split model.
+    const std::vector<std::string>& files() const { return shard_paths_; }
     bool isQuantizedMmap() const { return quantized_mmap_; }
 
     const Qwen2HParams&          hparams() const { return hparams_; }

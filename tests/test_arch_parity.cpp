@@ -1015,7 +1015,26 @@ int compareRealModel(const std::string& path, int generate) {
 
 } // namespace
 
+/// Writes a small model for other tests: --write qwen3moe|qwen3next <file>, or <prefix> <parts> for a split one.
+int writeModel(const std::string& arch, const std::string& target, int parts) {
+    Case c = findCase("qwen3next");
+    if (arch == "qwen3moe") {
+        c = {};
+        c.label = c.arch = arch;
+        c.qk_norm = true;
+        c.experts = 6;
+        c.experts_used = 2;
+        c.ff_exp = 64;
+    } else if (arch != c.arch) {
+        std::cerr << "unknown model " << arch << "\n";
+        return 1;
+    }
+    if (parts > 1) return build(c).writeSplit(target, static_cast<uint16_t>(parts)).size() == static_cast<size_t>(parts) ? 0 : 1;
+    return build(c).write(target) ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
+    if (argc > 3 && std::string(argv[1]) == "--write") return writeModel(argv[2], argv[3], argc > 4 ? std::atoi(argv[4]) : 1);
     llama_backend_init();
     if (argc > 1) return compareRealModel(argv[1], argc > 2 ? std::atoi(argv[2]) : 0);
     llama_log_set([](ggml_log_level lvl, const char* t, void*) { if (lvl >= GGML_LOG_LEVEL_ERROR) std::fputs(t, stderr); }, nullptr);

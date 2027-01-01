@@ -87,6 +87,9 @@ public:
     virtual void shutdown() = 0;
     virtual std::string backend_id() const = 0;
     virtual bool is_ready() const = 0;
+    /// The model file this engine has loaded, as its loader opened it: the first part of a split model.
+    /// "" if nothing is loaded or the engine cannot tell.
+    virtual std::string loaded_model_path() const { return {}; }
 };
 
 } // namespace orchestration

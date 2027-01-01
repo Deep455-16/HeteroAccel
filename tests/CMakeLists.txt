@@ -464,9 +464,12 @@ target_sources(test_hydroxl_cli PRIVATE
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/config.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/hub.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/monitor.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/model_library.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/performance.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/selector.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/subprocess.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/terminal.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/tui.cpp
 )
 target_include_directories(test_hydroxl_cli PRIVATE
     ${llama_cpp_SOURCE_DIR}/vendor
@@ -582,3 +585,11 @@ target_include_directories(test_arch_parity PRIVATE
     ${llama_cpp_SOURCE_DIR}/ggml/include
 )
 set_tests_properties(test_arch_parity PROPERTIES TIMEOUT 300)
+
+# Choosing a model in `hydroxl bench` and `hydroxl chat`: the real program in a pseudo-terminal, with small real models
+if(Python3_Interpreter_FOUND)
+    add_test(NAME test_hydroxl_select
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cli/test_select.py
+            --cli=$<TARGET_FILE:hydroxl-cli> --fixtures=$<TARGET_FILE:test_arch_parity>)
+    set_tests_properties(test_hydroxl_select PROPERTIES TIMEOUT 300)
+endif()

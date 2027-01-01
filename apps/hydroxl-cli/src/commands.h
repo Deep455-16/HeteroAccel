@@ -13,7 +13,8 @@ struct ParsedCommand {
     std::vector<std::string> positional;
     bool json = false;
     bool help = false;
-    bool all = false;
+    bool all = false;          ///< bench: every installed model, one after the other
+    bool all_backends = false; ///< bench: one model on every backend
     bool check = false;
     bool standard = false;     ///< bench: prompt and decode speed as llama-bench measures them
     bool report = false;       ///< bench: models against their performance objectives
@@ -41,6 +42,8 @@ struct ParsedCommand {
     int runs = -1;
     bool speculate = false;       ///< Check guessed tokens several at a time where that is faster
     bool new_prompts = false;  // bench: a different prompt in every run
+    bool same_prompt = false;  // bench: the same prompt even if the model is larger than memory
+    std::string json_file;     // bench: also write the JSON report here
     std::string error;
 };
 
@@ -54,6 +57,10 @@ struct SlashCommand {
 /// Normalize user-facing backend aliases to canonical HeteroAccel backend IDs.
 /// Returns "" for unrecognized names so callers fail explicitly rather than guessing.
 std::string normalizeBackendName(const std::string& name);
+
+/// The name that stands for a backend ID on the command line: normalizeBackendName(backendArgument(id)) == id.
+/// An ID itself does not: "metal" is llama.cpp on Metal as an ID, and HydroXL's own Metal backend as an argument.
+std::string backendArgument(const std::string& backend_id);
 
 /// Parse top-level CLI arguments (argv[1..argc-1]).
 ParsedCommand parseCliArgs(const std::vector<std::string>& args);

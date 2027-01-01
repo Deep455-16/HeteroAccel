@@ -6,7 +6,7 @@
 >
 > Reproduce on macOS Metal:
 > ```bash
-> ./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256
+> ./hydroxl bench Qwen3-30B-A3B --backend metal --runs 5 --warmup 1 --max-tokens 256
 > ```
 > Out-of-process cross-engine comparison (`m0..m25_m5pro.json`):
 > ```bash

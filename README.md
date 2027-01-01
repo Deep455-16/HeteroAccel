@@ -304,10 +304,14 @@ Installs `include/heteroaccel/heteroaccel.h`, `include/heteroaccel/HeteroAccel.h
 Full command and slash-command reference: [docs/CLI.md](docs/CLI.md).
 
 ```bash
-./hydroxl                                                    # Launch interactive chat (default)
+./hydroxl                                                    # Choose an installed model and chat (default)
+./hydroxl chat coder-next                                    # Chat with a model, by name or path
 ./hydroxl chat --backend metal                               # Chat on native HydroXL Metal
 ./hydroxl chat --backend auto                                # Let measured speeds choose the backend
-./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256
+./hydroxl bench                                              # Choose an installed model and the settings, then measure it
+./hydroxl bench Qwen3-30B-A3B                                # Measure this model, by name or path, without asking
+./hydroxl bench --all                                        # Every installed model, one after the other, and a comparison
+./hydroxl bench coder-next --backend metal --runs 5 --warmup 1 --max-tokens 256
 ./hydroxl bench --new-prompts                                # A different prompt per run: fair for models larger than memory
 ./hydroxl bench --standard                                   # Like llama-bench: pp32 to pp1024 and tg128
 ./hydroxl bench --report                                     # Every local model with target, status and distance to llama.cpp
@@ -600,10 +604,10 @@ Observed interactive decode throughput:
 #### Reproducibility
 
 ```bash
-./hydroxl bench
-./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256
-./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 1024
-./hydroxl chat
+./hydroxl bench Qwen3-30B-A3B
+./hydroxl bench Qwen3-30B-A3B --backend metal --runs 5 --warmup 1 --max-tokens 256
+./hydroxl bench Qwen3-30B-A3B --backend metal --runs 5 --warmup 1 --max-tokens 1024
+./hydroxl chat Qwen3-30B-A3B
 ```
 
 > Close competing inference workloads and memory-heavy applications and monitor macOS memory pressure (e.g., `./hydroxl mem` or `memory_pressure`) when reproducing benchmarks on a 24 GiB unified-memory machine.

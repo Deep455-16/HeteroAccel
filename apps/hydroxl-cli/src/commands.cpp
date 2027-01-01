@@ -42,6 +42,14 @@ std::string normalizeBackendName(const std::string& name) {
     return "";
 }
 
+std::string backendArgument(const std::string& id) {
+    if (id == "hydroxl_metal") return "metal";
+    if (id == "hydroxl_cpu") return "cpu";
+    if (id == "hydroxl_vulkan") return "vulkan";
+    if (id == "metal") return "llama.cpp";
+    return id;
+}
+
 ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
     ParsedCommand cmd;
     if (args.empty()) {
@@ -68,7 +76,7 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
         // Flags passed directly default to chat
         cmd.command = "chat";
     } else {
-        cmd.error = "Unknown command '" + args[0] + "'. Run './hydroxl help' for usage.";
+        cmd.error = "Unknown command '" + args[0] + "'. Run './hydroxl help' for usage. To use a model: ./hydroxl chat \"" + args[0] + "\"";
         return cmd;
     }
 
@@ -105,6 +113,7 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
         if (a == "--help" || a == "-h") cmd.help = true;
         else if (a == "--json") cmd.json = true;
         else if (a == "--all") cmd.all = true;
+        else if (a == "--all-backends") cmd.all_backends = true;
         else if (a == "--check") cmd.check = true;
         else if (a == "--report") cmd.report = true;
         else if (a == "--standard") cmd.standard = true;
@@ -133,6 +142,13 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
         } else if (a == "--model") {
             if (auto* v = needVal("--model")) cmd.model = *v;
             else return cmd;
+            if (cmd.model.empty()) {
+                cmd.error = "The value of --model is empty.";
+                return cmd;
+            }
+        } else if (a == "--json-file") {
+            if (auto* v = needVal("--json-file")) cmd.json_file = *v;
+            else return cmd;
         } else if (a == "--prompt") {
             if (auto* v = needVal("--prompt")) cmd.prompt = *v;
             else return cmd;
@@ -153,6 +169,8 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
             } else return cmd;
         } else if (a == "--new-prompts") {
             cmd.new_prompts = true;
+        } else if (a == "--same-prompt") {
+            cmd.same_prompt = true;
         } else if (a == "--warmup") {
             if (auto* v = needVal("--warmup")) {
                 try { cmd.warmup = std::stoi(*v); }
@@ -167,10 +185,22 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
             cmd.error = "Unknown option '" + a + "' for command '" + cmd.command + "'.";
             return cmd;
         } else {
+            if (a.empty()) {
+                cmd.error = "An argument of '" + cmd.command + "' is empty.";
+                return cmd;
+            }
             cmd.positional.push_back(a);
         }
     }
 
+    const bool names_model = !cmd.model.empty() || !cmd.positional.empty();
+    if (cmd.command == "bench" && cmd.all && names_model) {
+        cmd.error = "--all benchmarks every installed model. For one model on every backend: bench <model> --all-backends";
+    } else if (cmd.command == "bench" && cmd.all && (cmd.all_backends || cmd.check || cmd.report)) {
+        cmd.error = "--all cannot be combined with --all-backends, --check or --report.";
+    } else if (cmd.new_prompts && cmd.same_prompt) {
+        cmd.error = "--new-prompts and --same-prompt exclude each other.";
+    }
     return cmd;
 }
 
@@ -205,24 +235,50 @@ SlashCommand parseSlashCommand(const std::string& line) {
 void printCliHelp(const std::string& topic) {
     std::string t = toLower(topic);
     if (t == "bench") {
-        std::cout << "Usage: ./hydroxl bench [options]\n\n"
-                  << "Run normalized inference benchmarks using the configured model.\n\n"
+        std::cout << "Usage: ./hydroxl bench [model] [options]\n\n"
+                  << "Measures how fast a model runs. Without a model, lists the installed ones to choose from and\n"
+                  << "then shows the settings. A model can be given by name or path:\n"
+                  << "  ./hydroxl bench Qwen3-30B-A3B\n"
+                  << "  ./hydroxl bench coder-next --runs 3\n"
+                  << "  ./hydroxl bench \"/path/to/model.gguf\"\n\n"
                   << "Options:\n"
+                  << "  --all                                        Every installed model in turn, then a comparison\n"
                   << "  --backend <auto|metal|cpu|llama.cpp|vulkan|cuda>  Run one verified backend\n"
-                  << "  --all                                        Run all available backends\n"
-                  << "  --model <path.gguf>                          Override model path\n"
+                  << "  --all-backends                               One model on every backend that can run it\n"
+                  << "  --model <name|path.gguf>                     The model, as an option\n"
                   << "  --prompt <text>                              Override prompt\n"
                   << "  --n-ctx <N>                                  Context length (default: 2048)\n"
                   << "  --max-tokens <N>                             Output token limit (default: 256)\n"
                   << "  --warmup <N>                                 Warmup runs (default: 1)\n"
                   << "  --speculate                                  Guess repeated text and check several tokens at once\n"
-                  << "  --new-prompts                                A different built-in prompt in every run, as in real use\n"
+                  << "  --new-prompts                                A different built-in prompt in every run, as in real use;\n"
+                  << "                                               the default for models larger than memory\n"
+                  << "  --same-prompt                                The same prompt in every run\n"
                   << "  --runs <N>                                   Measured runs (default: 5)\n"
                   << "  --standard                                   Prompt (pp) and decode (tg) speed as llama-bench measures them\n"
                   << "  --report                                     Every local model against its speed objective, from stored results\n"
                   << "  --check                                      Repeat the stored baselines; exit code 3 if 10% slower\n"
                   << "  --json                                       Emit machine-readable JSON\n"
-                  << "  --help                                       Show this help\n";
+                  << "  --json-file <path>                           Also write the JSON report to this file\n"
+                  << "  --help                                       Show this help\n\n"
+                  << "Without a terminal (scripts, pipes) nobody can be asked: with several models installed, name one.\n";
+        return;
+    }
+    if (t == "chat") {
+        std::cout << "Usage: ./hydroxl chat [model] [options]\n\n"
+                  << "Starts a chat. Without a model, lists the installed ones to choose from. A model can be given\n"
+                  << "by name or path:\n"
+                  << "  ./hydroxl chat Qwen3-30B-A3B\n"
+                  << "  ./hydroxl chat coder-next\n"
+                  << "  ./hydroxl chat \"/path/to/model.gguf\"\n\n"
+                  << "Options:\n"
+                  << "  --backend <auto|metal|cpu|llama.cpp|vulkan|cuda>  Backend (default: from the configuration)\n"
+                  << "  --model <name|path.gguf>   The model, as an option\n"
+                  << "  --n-ctx <N>                Context length\n"
+                  << "  --max-tokens <N>           Longest answer\n"
+                  << "  --temp <T>                 Temperature\n"
+                  << "  --speculate                Guess repeated text and check several tokens at once\n\n";
+        printChatHelp();
         return;
     }
     if (t == "calc") {
@@ -273,10 +329,11 @@ void printCliHelp(const std::string& topic) {
               << " - Native HydroXL CLI for HeteroAccel\n\n"
               << term::bold() << "Usage:" << term::reset() << "\n"
               << "  ./hydroxl [command] [options]\n"
-              << "  ./hydroxl                          Launch interactive chat (default)\n\n"
+              << "  ./hydroxl                          Choose a model and chat (default)\n\n"
               << term::bold() << "Core Commands:" << term::reset() << "\n"
-              << "  chat [--model P] [--backend B] [--speculate]  Start interactive chat session\n"
-              << "  bench [--backend B|--all] [--json]           Run normalized benchmark suite\n"
+              << "  chat [model] [--backend B] [--speculate]     Chat with a model; asks which if none is named\n"
+              << "  bench [model] [--backend B] [--json]         Measure a model; asks which if none is named\n"
+              << "  bench --all                                  Measure every installed model and compare\n"
               << "  update [--check|--rollback] [--yes]          Update HydroXL or undo the last update\n"
               << "  calc \"<expression>\"                          Exact calculator (no model needed)\n"
               << "  help [command]                               Show help\n"
@@ -313,7 +370,7 @@ void printChatHelp() {
               << "  /status                                Show runtime status & memory usage\n"
               << "  /bench [--runs N]                      Benchmark current model & backend\n"
               << "  /models [scan|loaded|info]             List / inspect configured models\n"
-              << "  /model [inspect [path]|switch <path>]  Show or switch active model\n"
+              << "  /model [inspect [path]|switch [model]] Show the active model, or switch by name, path or list\n"
               << "  /backend [<auto|metal|cpu|...>]         Show or switch active backend\n"
               << "  /history                               Show conversation history\n"
               << "  /save <file>                           Save conversation history to file\n"

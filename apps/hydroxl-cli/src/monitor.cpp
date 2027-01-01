@@ -1,6 +1,7 @@
 // apps/hydroxl-cli/src/monitor.cpp
 #include "monitor.h"
 #include "hub.h"
+#include "model_library.h"
 #include "terminal.h"
 
 #include "hardware/HardwareDetector.h"
@@ -18,6 +19,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
+#include <set>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -135,6 +138,7 @@ std::string modelToJson(const DiscoveredModel& m) {
       << "  \"path\": \"" << term::jsonEscape(m.path) << "\",\n"
       << "  \"filename\": \"" << term::jsonEscape(m.filename) << "\",\n"
       << "  \"size_bytes\": " << m.size_bytes << ",\n"
+      << "  \"parts\": " << m.parts << ",\n"
       << "  \"accessible\": " << (m.accessible ? "true" : "false") << ",\n"
       << "  \"valid_gguf\": " << (m.valid_gguf ? "true" : "false") << ",\n"
       << "  \"architecture\": \"" << term::jsonEscape(m.architecture) << "\",\n"
@@ -204,10 +208,17 @@ DiscoveredModel inspectGgufModel(const std::string& path) {
         return m;
     }
     m.valid_gguf = true;
+    m.parts = loader.shardCount();
+    m.size_bytes = loader.fileSize();
+    m.n_tensors = static_cast<uint32_t>(loader.tensors().size());
+    m.type = loader.kvString("general.type", "");
     m.architecture = loader.kvString("general.architecture", "N/A");
     m.chat_template = loader.kvString("tokenizer.chat_template", "");
     uint32_t ft = loader.kvUInt32("general.file_type", 9999);
     if (ft != 9999) m.quantization = fileTypeName(ft);
+    if (ft == 9999 || m.quantization == "UNKNOWN") {
+        if (const std::string named = quantizationFromFileName(m.filename); !named.empty()) m.quantization = named;
+    }
     const std::string pfx = (m.architecture != "N/A") ? (m.architecture + ".") : "";
     if (!pfx.empty()) {
         m.n_layers = loader.kvUInt32(pfx + "block_count", 0);
@@ -221,22 +232,47 @@ DiscoveredModel inspectGgufModel(const std::string& path) {
     return m;
 }
 
-std::vector<DiscoveredModel> scanModels(const HydroXLConfig& cfg) {
-    std::vector<DiscoveredModel> out;
+std::vector<std::string> modelFilesIn(const std::string& dir) {
+    // Parts of a split model: prefix and number of parts -> the first part that is there.
+    std::map<std::string, std::pair<uint32_t, std::string>> split;
+    std::vector<std::string> out;
     std::error_code ec;
+    fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+    for (; !ec && it != end; it.increment(ec)) {
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec) || toLowerCopy(it->path().extension().string()) != ".gguf") continue;
+        const std::string path = it->path().string();
+        std::string prefix;
+        uint32_t no = 0, count = 0;
+        if (!agr::hydroxl::parseShardName(path, prefix, no, count)) {
+            out.push_back(path);
+            continue;
+        }
+        auto& first = split[prefix + "/" + std::to_string(count)];
+        if (first.first == 0 || no < first.first) first = {no, path};
+    }
+    for (const auto& s : split) out.push_back(s.second.second);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<std::string> modelFiles(const HydroXLConfig& cfg) {
+    std::vector<std::string> out;
+    std::set<std::string> seen;  // folders may overlap or be linked
     for (const auto& dir : collectModelDirs(cfg)) {
-        if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) continue;
-        for (const auto& entry : fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            std::string ext = toLowerCopy(entry.path().extension().string());
-            if (ext == ".gguf") {
-                out.push_back(inspectGgufModel(entry.path().string()));
-            }
+        for (const auto& p : modelFilesIn(dir.string())) {
+            std::error_code ec;
+            const fs::path real = fs::canonical(p, ec);
+            if (seen.insert(ec ? p : real.string()).second) out.push_back(p);
         }
     }
-    std::sort(out.begin(), out.end(), [](const DiscoveredModel& a, const DiscoveredModel& b) {
-        return a.path < b.path;
-    });
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<DiscoveredModel> scanModels(const HydroXLConfig& cfg) {
+    std::vector<DiscoveredModel> out;
+    for (const auto& p : modelFiles(cfg)) out.push_back(inspectGgufModel(p));
     return out;
 }
 
@@ -278,6 +314,7 @@ int runModelsCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, const S
     if (sub == "info" || sub == "inspect") {
         std::string target = !cmd.positional.empty() ? cmd.positional[0]
                            : (!cmd.model.empty() ? cmd.model : cfg.resolvePath(cfg.default_model));
+        if (const ModelLookup found = findModel(cfg, target); found.paths.size() == 1) target = found.paths[0];
         DiscoveredModel m = inspectGgufModel(target);
         if (cmd.json) {
             std::cout << modelToJson(m) << "\n";
@@ -359,6 +396,8 @@ int runModelsCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, const S
         if (m.n_experts > 0) {
             std::cout << " | MoE=" << m.n_experts << " (top-" << m.n_experts_used << ")";
         }
+        if (m.parts > 1) std::cout << " | " << m.parts << " files";
+        if (!m.valid_gguf) std::cout << " | " << term::red() << m.error << term::reset();
         std::cout << "\n    " << term::dim() << m.path << term::reset() << "\n";
     }
     return 0;
@@ -643,7 +682,7 @@ int runStorageCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
         }
         return bad == 0 ? 0 : 1;
     }
-    std::cout << "  Total GGUF files found: " << models.size() << "\n";
+    std::cout << "  Models found: " << models.size() << "\n";
     return 0;
 }
 

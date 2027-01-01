@@ -27,6 +27,10 @@ bool isTty() {
     return isatty(fileno(stdout)) != 0;
 }
 
+bool isInteractive() {
+    return isatty(fileno(stdin)) != 0 && (isTty() || isatty(fileno(stderr)) != 0);
+}
+
 void setColorEnabled(bool enabled) {
     g_color_override_set = true;
     g_color_enabled = enabled;
@@ -90,6 +94,13 @@ std::string jsonEscape(const std::string& s) {
         }
     }
     return out;
+}
+
+std::string printable(std::string s) {
+    for (char& c : s) {
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = '?';
+    }
+    return s;
 }
 
 std::string formatBytes(uint64_t bytes) {

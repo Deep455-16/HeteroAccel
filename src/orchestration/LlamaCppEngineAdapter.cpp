@@ -52,6 +52,7 @@ bool LlamaCppEngineAdapter::initialize(const std::string& model_path, std::strin
     dev_free_    = eng->deviceFreeBytes();
     gpu_layers_  = eng->gpuLayersActual();
     engine_      = std::move(eng);
+    model_path_  = model_path;
     ready_       = true;
     return true;
 }
@@ -170,6 +171,11 @@ void LlamaCppEngineAdapter::shutdown() {
 bool LlamaCppEngineAdapter::is_ready() const {
     std::lock_guard<std::mutex> lk(mu_);
     return ready_;
+}
+
+std::string LlamaCppEngineAdapter::loaded_model_path() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ready_ ? model_path_ : std::string();
 }
 
 std::string LlamaCppEngineAdapter::device_name() const { std::lock_guard<std::mutex> lk(mu_); return device_name_; }

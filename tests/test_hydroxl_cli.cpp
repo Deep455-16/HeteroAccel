@@ -7,11 +7,15 @@
 #include "hub.h"
 #include "config.h"
 #include "monitor.h"
+#include "model_library.h"
 #include "performance.h"
+#include "selector.h"
 #include "terminal.h"
+#include "tui.h"
 
 #include "hardware/MemoryBandwidthBench.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -284,10 +288,247 @@ void testPerformanceObjectives() {
     }
 }
 
+void testModelNames() {
+    CHECK(modelDisplayName("m/Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf") == "Qwen3-Coder-Next", "Split model, publisher and quantization removed");
+    CHECK(modelDisplayName("m/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf") == "Qwen3-30B-A3B", "Single file");
+    CHECK(modelDisplayName("m/Meta-Llama-3.1-8B-Instruct.Q4_K_M.gguf") == "Meta-Llama-3.1-8B-Instruct", "Dot before the quantization");
+    CHECK(modelDisplayName("m/gemma_2b.gguf") == "gemma_2b", "An underscore alone is no publisher");
+    CHECK(modelDisplayName("Mistral-Small/ggml-model-Q4_K_M.gguf") == "Mistral-Small", "A file called just model is named after its folder");
+    CHECK(modelDisplayName("m/evil\x1b[2J.gguf").find('\x1b') == std::string::npos, "No control characters from file names");
+
+    const std::vector<std::string> files = {"/m/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf", "/m/Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf", "/m/Qwen3-30B-A3B-Q3_K_M.gguf",
+                                            "/m/Llama-3.2-3B-Instruct-Q4_K_M.gguf"};
+    const auto only = [&](const char* wanted, size_t i) { const auto r = matchModelName(files, wanted); return r.size() == 1 && r[0] == files[i]; };
+    CHECK(only("coder-next", 1) && only("Coder Next", 1) && only("CODERNEXT", 1) && only("qwen3-coder-next", 1), "Part of a name, in any spelling");
+    CHECK(only("qwen3-30b-a3b-iq4_xs", 0) && only("Qwen3-30B-A3B-Q3_K_M", 2), "The quantization tells two files apart");
+    CHECK(only("Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf", 1) && only("Qwen3-30B-A3B-Q3_K_M.gguf", 2), "File names");
+    CHECK(matchModelName(files, "Qwen3-30B-A3B").size() == 2, "Two quantizations of a model are ambiguous");
+    CHECK(matchModelName(files, "qwen3").size() == 3, "So is a family");
+    CHECK(matchModelName(files, "qwen3-3").empty() && matchModelName(files, "3b-a3b").empty() && matchModelName(files, "qwen3-4b").empty() && matchModelName(files, "-").empty(),
+          "Parts of words never match: another model must not be taken for the wanted one");
+    CHECK(only("3b", 3), "3B is not 30B-A3B");
+
+    for (const char* id : {"hydroxl_metal", "hydroxl_cpu", "hydroxl_vulkan", "metal", "cuda", "auto"}) {
+        CHECK(normalizeBackendName(backendArgument(id)) == id, "A backend survives the command line: " << id);
+    }
+    const uint64_t GiB = 1ull << 30;
+    CHECK(gpuMemoryGap(15 * GiB, 18 * GiB).empty() && !gpuMemoryGap(47 * GiB, 18 * GiB).empty() && !gpuMemoryGap(GiB, 0).empty(),
+          "llama.cpp may not pin more than the GPU allows");
+}
+
+void testModelArguments() {
+    CHECK(parseCliArgs({"bench", "coder-next"}).positional == std::vector<std::string>{"coder-next"}, "bench NAME");
+    CHECK(parseCliArgs({"chat", "/a b/m.gguf", "--backend", "cpu"}).positional == std::vector<std::string>{"/a b/m.gguf"}, "chat PATH with options");
+    CHECK(parseCliArgs({"bench"}).positional.empty() && parseCliArgs({"bench"}).model.empty(), "bench alone names no model");
+    CHECK(parseCliArgs({"bench", "--all"}).all && !parseCliArgs({"bench", "--all"}).all_backends, "--all means every model");
+    CHECK(parseCliArgs({"bench", "x", "--all-backends"}).all_backends, "--all-backends");
+    for (const std::vector<std::string>& bad : std::vector<std::vector<std::string>>{{"bench", "x", "--all"}, {"bench", "--all", "--model", "x"}, {"bench", "--all", "--check"},
+                                                                                    {"bench", ""}, {"chat", "--model", ""}, {"bench", "--new-prompts", "--same-prompt"}}) {
+        CHECK(!parseCliArgs(bad).error.empty(), "Contradicting or empty arguments are refused");
+    }
+}
+
+/// Files are only named like models here; modelFiles() does not open them.
+void testSplitModels() {
+    const fs::path tmp = fs::temp_directory_path() / "hydroxl_cli_split_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    for (const char* f : {"models/a/Big-Q4_1-00001-of-00003.gguf", "models/a/Big-Q4_1-00002-of-00003.gguf", "models/a/Big-Q4_1-00003-of-00003.gguf",
+                          "models/b/Torn-00002-of-00002.gguf", "models/One.GGUF", "models/readme.txt", "models/a/Big-Q8_0-00001-of-00001.gguf"}) {
+        fs::create_directories((tmp / f).parent_path(), ec);
+        std::ofstream(tmp / f) << "x";
+    }
+    HydroXLConfig cfg;
+    cfg.repo_root = tmp.string();
+    cfg.model_dirs = {"models"};
+    cfg.external_dirs = {"models/a"};
+    const auto files = modelFiles(cfg);
+    const auto has = [&](const char* name) { return std::count_if(files.begin(), files.end(), [&](const std::string& f) { return fs::path(f).filename() == name; }); };
+    CHECK(files.size() == 4, "Four models, whatever the number of files, and no folder counted twice");
+    CHECK(has("Big-Q4_1-00001-of-00003.gguf") == 1 && has("Big-Q4_1-00002-of-00003.gguf") == 0, "A split model is its first part");
+    CHECK(has("Torn-00002-of-00002.gguf") == 1, "One without its first part is listed, to say what is missing");
+
+    const std::string first = (tmp / "models/a/Big-Q4_1-00001-of-00003.gguf").lexically_normal().string();
+    const auto one = [&](const std::string& wanted) { const auto r = findModel(cfg, wanted); return r.paths.size() == 1 && fs::equivalent(r.paths[0], first, ec); };
+    CHECK(one(first) && one((tmp / "models/a/Big-Q4_1-00003-of-00003.gguf").string()), "The path of any part means the whole model");
+    CHECK(one("models/a/Big-Q4_1-00001-of-00003.gguf") && one("big-q4_1"), "Relative path and name");
+    CHECK(findModel(cfg, (tmp / "models/a").string()).paths.size() == 2, "A folder means the models in it");
+    const auto gone = findModel(cfg, (tmp / "elsewhere/Big-Q4_1-00001-of-00003.gguf").string());
+    CHECK(gone.paths.empty() && !gone.error.empty(), "A path that does not exist is never replaced by a model of the same name");
+    const InstalledModel torn = describeModel((tmp / "models/b/Torn-00002-of-00002.gguf").string(), 2048);
+    CHECK(!torn.usable() && !torn.problem().empty(), "An incomplete model cannot be used");
+    fs::remove_all(tmp, ec);
+}
+
+using tui::Event;
+using tui::Key;
+
+std::vector<Event> decode(const std::string& bytes) {
+    tui::InputDecoder d;
+    std::vector<Event> out;
+    Event e;
+    for (char c : bytes) {  // one at a time, as a slow connection delivers them
+        d.feed(&c, 1);
+        while (d.next(e)) out.push_back(e);
+    }
+    if (d.timeout(e)) out.push_back(e);
+    return out;
+}
+
+void testInputDecoder() {
+    const auto key = [](const std::string& bytes, Key k) { const auto e = decode(bytes); return e.size() == 1 && e[0].key == k; };
+    CHECK(key("\x1b[A", Key::UP) && key("\x1b[B", Key::DOWN) && key("\x1b[C", Key::RIGHT) && key("\x1b[D", Key::LEFT), "Arrow keys");
+    CHECK(key("\x1bOA", Key::UP) && key("\x1bOB", Key::DOWN), "Arrow keys in application mode");
+    CHECK(key("\x1b[5~", Key::PAGE_UP) && key("\x1b[6~", Key::PAGE_DOWN) && key("\x1b[H", Key::HOME) && key("\x1b[4~", Key::END), "Page, Home, End");
+    CHECK(key("\r", Key::ENTER) && key("\n", Key::ENTER) && key("\x03", Key::INTERRUPT) && key("\x7f", Key::BACKSPACE), "Enter, Ctrl+C, Backspace");
+    CHECK(key("\x1b", Key::ESCAPE), "Escape alone is the Escape key");
+    CHECK(key("\x1b[<0;15", Key::NONE) && key("\x1b[", Key::NONE), "Half a mouse report is not the Escape key");
+    const auto two = decode("\x1b\x1b[B");
+    CHECK(two.size() == 2 && two[0].key == Key::ESCAPE && two[1].key == Key::DOWN, "Escape before an arrow key");
+    const auto text = decode("12");
+    CHECK(text.size() == 2 && text[0].key == Key::TEXT && text[0].text == '1' && text[1].text == '2', "Digits");
+
+    const auto press = decode("\x1b[<0;15;9M"), both = decode("\x1b[<0;15;9M\x1b[<0;15;9m");
+    CHECK(press.size() == 1 && press[0].key == Key::NONE, "Pressing the button does nothing yet");
+    CHECK(both.size() == 2 && both[1].key == Key::CLICK && both[1].column == 15 && both[1].row == 9, "Releasing it is the click");
+    CHECK(decode("\x1b[<2;15;9m")[0].key == Key::NONE && decode("\x1b[<35;15;9M")[0].key == Key::NONE, "Other buttons and movement are ignored");
+    CHECK(key("\x1b[<64;1;1M", Key::UP) && key("\x1b[<65;1;1M", Key::DOWN), "Wheel");
+    const auto old = decode(std::string("\x1b[M") + char(32 + 3) + char(32 + 15) + char(32 + 9));
+    CHECK(old.size() == 1 && old[0].key == Key::CLICK && old[0].column == 15 && old[0].row == 9, "Mouse reports of old terminals");
+    CHECK(tui::fit("abcdef", 4) == "abc\xE2\x80\xA6" && tui::fit("abcd", 4) == "abcd" && tui::width("\xE2\x80\xBA x") == 3, "Text is cut by characters, not bytes");
+}
+
+Event press(Key k) { Event e; e.key = k; return e; }
+Event type(char c) { Event e; e.key = Key::TEXT; e.text = c; return e; }
+
+InstalledModel fakeModel(const std::string& name, bool metal, bool cpu) {
+    InstalledModel m;
+    m.name = name;
+    m.file.valid_gguf = true;
+    m.file.architecture = "arch-of-" + name;
+    m.file.context_length = 32768;
+    m.backends = {{"hydroxl_metal", metal, metal ? "" : "no kernels"}, {"hydroxl_cpu", cpu, cpu ? "" : "no graph"}};
+    return m;
+}
+
+int rowWith(const std::vector<tui::Row>& rows, const std::string& text) {
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].text.find(text) != std::string::npos) return static_cast<int>(i) + 1;
+    }
+    return 0;
+}
+
+Event clickOn(const std::vector<tui::Row>& rows, const std::string& text, int column = 5) {
+    Event e;
+    e.key = Key::CLICK;
+    e.row = rowWith(rows, text);
+    e.column = column;
+    return e;
+}
+
+void testModelMenu() {
+    std::vector<InstalledModel> models;
+    for (int i = 1; i <= 12; ++i) models.push_back(fakeModel("model-" + std::string(1, static_cast<char>('a' + i - 1)), i != 3, i != 3));
+    models[4] = fakeModel("model-e", false, true);
+
+    ModelMenu m(models, "benchmark");
+    CHECK(m.handle(press(Key::DOWN)) == MenuState::OPEN && m.current() == 1 && m.handle(press(Key::ENTER)) == MenuState::DONE, "Down and Enter select the second");
+    CHECK(m.handle(press(Key::HOME)) == MenuState::OPEN && m.handle(press(Key::UP)) == MenuState::OPEN && m.current() == 0, "The list has a beginning");
+    m.handle(press(Key::END));
+    m.handle(press(Key::DOWN));
+    CHECK(m.current() == 11, "And an end");
+    m.handle(type('4'));
+    CHECK(m.current() == 3, "A number moves there");
+    m.handle(press(Key::UP));
+    m.handle(type('1'));
+    CHECK(m.current() == 0, "One digit");
+    m.handle(type('2'));
+    CHECK(m.current() == 11, "Two digits");
+    m.handle(type('5'));
+    CHECK(m.current() == 4, "125 does not exist, 5 does");
+    for (Key k : {Key::ESCAPE, Key::INTERRUPT, Key::CLOSED}) CHECK(m.handle(press(k)) == MenuState::CANCELLED, "Escape, Ctrl+C and a closed terminal cancel");
+
+    m.handle(press(Key::HOME));
+    auto rows = m.render(200, 100);
+    CHECK(rowWith(rows, "Architecture: arch-of-model-b") && rowWith(rows, "Backend: Metal + CPU") && rowWith(rows, "HYDROXL MODEL SELECTOR") == 1, "The list shows what is known");
+    CHECK(m.handle(clickOn(rows, "model-d")) == MenuState::DONE && m.current() == 3, "A click selects");
+    CHECK(m.handle(clickOn(rows, "Which model")) == MenuState::OPEN && m.current() == 3, "A click elsewhere does nothing");
+    CHECK(m.handle(clickOn(rows, "Cannot be used")) == MenuState::OPEN && m.current() == 2 && m.message().find("no kernels") != std::string::npos,
+          "A model that cannot run is not selected, and the reason is given");
+
+    m.handle(press(Key::END));
+    rows = m.render(16, 60);
+    CHECK(rows.size() == 16 && rowWith(rows, "12. model-l") && !rowWith(rows, "1. model-a"), "A long list scrolls to the current model");
+    CHECK(m.handle(clickOn(rows, "12. model-l")) == MenuState::DONE && m.current() == 11, "Clicks hit the right model after scrolling");
+    m.handle(press(Key::HOME));
+    CHECK(rowWith(m.render(16, 60), "1. model-a") == 4, "And back");
+
+    ModelMenu metal(models, "chat with", "hydroxl_metal", 4);
+    CHECK(metal.handle(press(Key::ENTER)) == MenuState::OPEN && metal.message().find("does not run on Metal") != std::string::npos,
+          "A model is not offered on another backend than the requested one");
+}
+
+void testBenchForm() {
+    BenchSettings s;
+    s.backend = "hydroxl_metal";
+    BenchForm f(fakeModel("m", true, true), s);
+    auto rows = f.render(40, 100);
+    for (const char* t : {"HYDROXL BENCHMARK CONFIGURATION", "Selected model:", "Backend:", "2048", "Warmup:", "Runs:", "256"}) CHECK(rowWith(rows, t), "Settings are shown: " << t);
+    CHECK(f.handle(press(Key::ENTER)) == MenuState::DONE && f.settings().n_ctx == 2048 && f.settings().runs == 5 && f.settings().max_tokens == 256 && f.settings().warmup == 1,
+          "Enter starts with the settings as they are");
+
+    f.handle(press(Key::HOME));
+    f.handle(press(Key::RIGHT));
+    CHECK(f.settings().backend == "hydroxl_cpu", "Right changes the backend");
+    f.handle(press(Key::DOWN));
+    f.handle(press(Key::RIGHT));
+    CHECK(f.settings().n_ctx == 4096, "The context doubles");
+    for (int i = 0; i < 9; ++i) f.handle(press(Key::RIGHT));
+    CHECK(f.settings().n_ctx == 32768, "Up to what the model allows");
+    f.handle(press(Key::DOWN));
+    f.handle(press(Key::LEFT));
+    f.handle(press(Key::LEFT));
+    CHECK(f.settings().warmup == 0, "No fewer than no warmup");
+    f.handle(press(Key::DOWN));
+    f.handle(type('1'));
+    f.handle(type('2'));
+    CHECK(f.settings().runs == 12, "Digits replace the value");
+    f.handle(press(Key::BACKSPACE));
+    f.handle(press(Key::BACKSPACE));
+    CHECK(f.settings().runs == 0 && f.handle(press(Key::ENTER)) == MenuState::OPEN && !f.message().empty(), "No run at all is refused");
+    f.handle(type('3'));
+    rows = f.render(40, 100);
+    const int tokens = rowWith(rows, "Generated tokens:");
+    f.handle(clickOn(rows, "Generated tokens:", rows[static_cast<size_t>(tokens) - 1].less));
+    CHECK(f.settings().max_tokens == 128, "A click on the arrow changes a value");
+    CHECK(f.handle(clickOn(rows, "[ Start benchmark ]")) == MenuState::DONE && f.settings().runs == 3, "A click starts");
+    CHECK(f.handle(press(Key::ESCAPE)) == MenuState::CANCELLED, "Escape cancels");
+
+    BenchForm wrong(fakeModel("m", false, true), s);
+    CHECK(wrong.handle(press(Key::ENTER)) == MenuState::OPEN && wrong.settings().backend == "hydroxl_metal" && wrong.message().find("no kernels") != std::string::npos,
+          "A backend that cannot run the model is refused, not replaced");
+    wrong.handle(press(Key::RIGHT));
+    CHECK(wrong.settings().backend == "hydroxl_cpu" && wrong.handle(press(Key::ENTER)) == MenuState::DONE, "Until the user changes it");
+
+    DiscoveredModel big;
+    big.size_bytes = 1ull << 60;
+    CHECK(!needsNewPrompts(big), "Only experts are read from disk");
+    big.n_experts = 8;
+    CHECK(needsNewPrompts(big), "A mixture-of-experts model larger than memory needs new prompts");
+    big.size_bytes = 1;
+    CHECK(!needsNewPrompts(big), "A small one does not");
+}
+
 } // namespace
 
 int main() {
     std::cout << "=== test_hydroxl_cli ===\n";
+    testModelNames();
+    testModelArguments();
+    testSplitModels();
+    testInputDecoder();
+    testModelMenu();
+    testBenchForm();
     testCommandParsing();
     testSlashCommands();
     testBackendNormalization();

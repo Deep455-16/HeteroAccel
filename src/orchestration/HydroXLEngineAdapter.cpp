@@ -574,6 +574,11 @@ bool HydroXLCpuEngineAdapter::is_ready() const {
     return is_ready_;
 }
 
+std::string HydroXLCpuEngineAdapter::loaded_model_path() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_ready_ && model_ && !model_->files().empty() ? model_->files().front() : std::string();
+}
+
 // ---------------------------------------------------------------------------
 // HydroXLVulkanEngineAdapter
 // ---------------------------------------------------------------------------
@@ -1208,6 +1213,11 @@ std::string HydroXLVulkanEngineAdapter::backend_id() const {
 bool HydroXLVulkanEngineAdapter::is_ready() const {
     std::lock_guard<std::mutex> lk(mu_);
     return is_ready_;
+}
+
+std::string HydroXLVulkanEngineAdapter::loaded_model_path() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_ready_ && model_ && !model_->files().empty() ? model_->files().front() : std::string();
 }
 
 namespace {
@@ -2393,6 +2403,11 @@ std::string HydroXLMetalEngineAdapter::backend_id() const {
 bool HydroXLMetalEngineAdapter::is_ready() const {
     std::lock_guard<std::mutex> lk(mu_);
     return is_ready_;
+}
+
+std::string HydroXLMetalEngineAdapter::loaded_model_path() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_ready_ && model_ && !model_->files().empty() ? model_->files().front() : std::string();
 }
 
 } // namespace orchestration

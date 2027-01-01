@@ -272,9 +272,6 @@ int runPerformanceReport(const HydroXLConfig& cfg, bool as_json, std::ostream& o
 
     nlohmann::json rows = nlohmann::json::array();
     for (const auto& d : scanModels(cfg)) {
-        // The first part of a split model stands for all of them.
-        const auto of = d.filename.find("-of-");
-        if (of != std::string::npos && of >= 6 && d.filename.compare(of - 6, 6, "-00001") != 0) continue;
         const ModelFacts facts = modelFacts(d.path);
         const auto report = agr::compat::validateModelFile(d.path);
         for (const auto& b : backends) {

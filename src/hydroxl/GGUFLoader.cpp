@@ -19,9 +19,6 @@ static constexpr uint32_t GGUF_VER_MIN = 2;
 static constexpr uint32_t GGUF_VER_MAX = 3;
 static constexpr uint32_t GGUF_DEFAULT_ALIGN = 32;
 
-namespace {
-
-// Splits "<prefix>-00002-of-00005.gguf" into prefix, 2 and 5.
 bool parseShardName(const std::string& path, std::string& prefix, uint32_t& no, uint32_t& count) {
     static const char kTail[] = "-00000-of-00000.gguf";
     constexpr size_t n = sizeof(kTail) - 1;
@@ -42,8 +39,6 @@ std::string shardName(const std::string& prefix, uint32_t no, uint32_t count) {
     std::snprintf(buf, sizeof(buf), "-%05u-of-%05u.gguf", no, count);
     return prefix + buf;
 }
-
-} // namespace
 
 bool GGUFLoader::open(const std::string& path) {
     std::string prefix;

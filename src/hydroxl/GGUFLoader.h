@@ -50,6 +50,11 @@ using GGUFValue = std::variant<
     std::vector<std::string>  // STRING arrays (tokenizer vocab / merges)
 >;
 
+/// Splits "<prefix>-00002-of-00005.gguf" into prefix, 2 and 5. False for any other name.
+bool parseShardName(const std::string& path, std::string& prefix, uint32_t& no, uint32_t& count);
+/// The name of part `no` of `count`.
+std::string shardName(const std::string& prefix, uint32_t no, uint32_t count);
+
 // ---------------------------------------------------------------------------
 // GGUFLoader: parses the header and builds metadata + tensor descriptors
 // ---------------------------------------------------------------------------

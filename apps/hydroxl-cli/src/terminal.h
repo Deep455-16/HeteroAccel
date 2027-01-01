@@ -10,6 +10,8 @@ namespace hydroxl_cli {
 namespace term {
 
 bool isTty();
+/// Someone can be asked: the keyboard and at least one output are a terminal.
+bool isInteractive();
 void setColorEnabled(bool enabled);
 bool colorEnabled();
 
@@ -29,6 +31,8 @@ void printBanner(const std::string& model_label,
 
 std::string jsonEscape(const std::string& s);
 std::string formatBytes(uint64_t bytes);
+/// Text from a file name or a model file, without control characters that the terminal would obey.
+std::string printable(std::string s);
 
 } // namespace term
 

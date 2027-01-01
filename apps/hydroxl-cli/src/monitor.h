@@ -56,9 +56,11 @@ public:
 };
 
 struct DiscoveredModel {
-    std::string path;
+    std::string path;            ///< Of a split model: the first part
     std::string filename;
-    uint64_t size_bytes = 0;
+    uint32_t parts = 1;          ///< Files the model consists of
+    uint64_t size_bytes = 0;     ///< Of all parts
+    std::string type;            ///< general.type: "model", or "mmproj", "imatrix", "adapter"
     bool accessible = false;
     bool valid_gguf = false;
     uint32_t gguf_version = 0;
@@ -77,10 +79,15 @@ struct DiscoveredModel {
     std::string chat_template;
 };
 
-/// Inspect a single GGUF file safely without loading tensor weights.
+/// Inspect a model safely without loading tensor weights. For a split model, every part is opened and checked.
 DiscoveredModel inspectGgufModel(const std::string& path);
 
-/// Discover GGUF files in configured directories.
+/// GGUF models below a folder, sorted. A split model is one entry, its first part.
+std::vector<std::string> modelFilesIn(const std::string& dir);
+/// The same for all configured folders, each model once.
+std::vector<std::string> modelFiles(const HydroXLConfig& cfg);
+
+/// Discover the models in configured directories and read their metadata.
 std::vector<DiscoveredModel> scanModels(const HydroXLConfig& cfg);
 
 /// Dispatch monitoring/discovery commands.

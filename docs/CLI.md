@@ -12,19 +12,59 @@ The root `./hydroxl` launcher invokes the compiled `hydroxl-cli` binary (`apps/h
 Every command below is verified against `apps/hydroxl-cli/src/commands.cpp`.
 
 ```bash
-./hydroxl                        # Launch interactive chat (default)
+./hydroxl                        # Choose a model and chat (default)
 ./hydroxl help [command]         # Show general or command-specific help
 ./hydroxl --help | -h            # Alias for help
 ./hydroxl version | --version    # Show runtime, version, and Git commit
 ```
 
+### Choosing a model
+
+`./hydroxl chat` and `./hydroxl bench` ask which installed model to use:
+
+```text
+HYDROXL MODEL SELECTOR
+Which model do you want to benchmark?
+
+› 1. Qwen3-30B-A3B
+     Architecture: qwen3moe
+     Quantization: IQ4_XS
+     Size: 15.33 GiB
+     Backend: Metal + CPU, also llama.cpp on Metal
+
+  2. Qwen3-Coder-Next
+     Architecture: qwen3next
+     Quantization: Q4_1
+     Size: 46.78 GiB in 2 files
+     Backend: Metal + CPU
+```
+
+- `↑`/`↓`, the mouse wheel or a number move; `Enter` or a click selects; `Esc`, `q` or `Ctrl+C` cancel. After cancelling no model is loaded and the exit code is 130.
+- The list comes from the files in the model folders of `.hydroxl/config.toml`. A model split into several files is one entry, and all its files are checked before loading.
+- `Backend` names only what this build can run with this file on this machine. Models that cannot be used are at the end, with the reason.
+- The model configured as the default is only where the list starts. It is never used without asking.
+
+To skip the list, name the model. All forms also work with `--model`:
+
+```bash
+./hydroxl bench Qwen3-30B-A3B                  # name, in any spelling
+./hydroxl chat coder-next                      # whole words of the name are enough
+./hydroxl bench "/path/to/model.gguf"          # path; of a split model, any of its files
+```
+
+- A name that fits no model, or a path that does not exist, is an error that lists the installed models. If a name fits several models, only those are offered.
+- A model that does not run on the backend given with `--backend` is refused. Neither the model nor the backend is replaced.
+- Without a terminal (scripts, pipes) nobody can be asked: if several models are installed, the command fails and lists them. Terminals without cursor control (`TERM=dumb`) get a numbered list.
+- The console version of the list for Windows has been written but not tested.
+
 ### Interactive Chat
 
 ```bash
-./hydroxl chat [--model <path.gguf>] [--backend <name>] [--verbose]
+./hydroxl chat [name|path.gguf] [--backend <name>] [--verbose]
 ```
 
-- Resolves defaults from `.hydroxl/config.toml`.
+- Resolves everything but the model from `.hydroxl/config.toml`.
+- `/model switch` shows the list again, `/model switch <name|path>` changes directly. If the new model cannot be loaded, the previous one is loaded again.
 - Multiline input: end a line with `\` or wrap text in `"""` delimiters.
 - `Ctrl+C` cancels active generation; `Ctrl+C` or `Ctrl+D` on an empty prompt exits cleanly.
 - Slash commands are never sent to the model as prompts.
@@ -32,25 +72,33 @@ Every command below is verified against `apps/hydroxl-cli/src/commands.cpp`.
 ### Benchmarking
 
 ```bash
-./hydroxl bench [options]
+./hydroxl bench [name|path.gguf] [options]
+./hydroxl bench --all
 ```
+
+After choosing a model from the list, the settings (backend, context, warmup, runs, generated tokens, prompts) are shown and can be changed with the arrow keys, digits or the mouse before the benchmark starts. With a model on the command line the benchmark starts at once. The results name the file that the engine has loaded; if that is not the chosen one, the benchmark stops.
+
+`--all` measures every installed model one after the other, each in its own process, so that two large models are never in memory together. Models that cannot run are listed with the reason. The comparison is saved as `hydroxl_comparison_<timestamp>.json`.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--backend <name>` | `.hydroxl/config.toml` | `auto` (see [SCHEDULING.md](SCHEDULING.md)), or a verified backend: `metal`, `cpu`, `llama.cpp`, `vulkan`, `cuda` |
-| `--all` | off | Benchmark all available registered backends |
-| `--model <path.gguf>` | configured default | Override model path |
+| `--all` | off | Benchmark every installed model and compare them |
+| `--all-backends` | off | Benchmark one model on every backend that can run it (this was `--all` before) |
+| `--model <name\|path.gguf>` | asks | The model, as an option |
 | `--prompt <text>` | configured default | Override prompt string |
 | `--n-ctx <N>` | `2048` | Context window length |
 | `--max-tokens <N>` | `256` | Generated token count |
 | `--warmup <N>` | `1` | Warm-up runs excluded from summary statistics |
 | `--speculate` | off | Guess repeated text and check several tokens at once; also for `chat`. See [SPECULATION.md](SPECULATION.md) |
-| `--new-prompts` | off | Use a different built-in prompt in every run. Repeating one prompt flatters models that page experts from disk, because everything it needs is already in memory |
+| `--new-prompts` | on for models larger than memory | Use a different built-in prompt in every run. Repeating one prompt flatters models that page experts from disk, because everything it needs is already in memory |
+| `--same-prompt` | on for all others | Use the same prompt in every run |
 | `--runs <N>` | `5` | Measured runs for median/mean/stddev/min/max |
 | `--standard` | off | Measure prompts (`pp32` to `pp1024`) and decoding (`tg128`) the way `llama-bench` does, and compare with `docs/benchmarks/llama_cpp_reference.json`. Saved as `hydroxl_standard_<timestamp>.json` |
 | `--report` | off | Measure nothing: list every local model with its target, status and distance to llama.cpp from stored results |
 | `--check` | off | Repeat the baselines of this machine from `docs/benchmarks/baselines.json`. Exit code 3 if one is more than 10% slower |
 | `--json` | off | Emit machine-readable JSON |
+| `--json-file <path>` | — | Also write the JSON report to this file |
 | `--help` | — | Show benchmark help |
 
 `./hydroxl bench` forces the requested backend with `allow_cpu_fallback = false` and aborts if `res.backend_used != requested` — it never silently substitutes CPU for GPU. Every result gets a status (`TARGET ACHIEVED`, `BELOW TARGET`, `HARDWARE LIMITED`, `UNSUPPORTED`, `NOT BENCHMARKED`) against the target of its model; see [MODEL_PERFORMANCE.md](MODEL_PERFORMANCE.md#targets). Raw logs are written to `.hydroxl/logs/bench_<backend>_<timestamp>.log` and JSON reports to `docs/benchmarks/hydroxl_bench_<timestamp>.json`.
@@ -148,7 +196,7 @@ Separates prefill throughput, decode throughput, TTFT, and per-token latency. Un
 | `/status` | Show runtime status and live memory usage |
 | `/bench [--runs N]` | Run a benchmark with the active model and backend |
 | `/models [scan\|loaded\|info]` | List or inspect locally configured models |
-| `/model [inspect [path]\|switch <path>]` | Display, inspect, or switch active model |
+| `/model [inspect [path]\|switch [name\|path]]` | Display, inspect, or switch the active model; `switch` alone shows the list |
 | `/backend [<auto\|metal\|cpu\|...>]` | Display or switch active backend |
 | `/history` | Print current session conversation history |
 | `/save <file>` | Save conversation history to a file |

@@ -38,6 +38,7 @@ public:
     void shutdown() override;
     std::string backend_id() const override;
     bool is_ready() const override;
+    std::string loaded_model_path() const override;
 
 private:
     std::unique_ptr<hydroxl::HydroXLModel>       model_;
@@ -67,6 +68,7 @@ public:
     void shutdown() override;
     std::string backend_id() const override;
     bool is_ready() const override;
+    std::string loaded_model_path() const override;
 
 private:
     bool forward_token(uint32_t token_id, uint32_t pos, std::vector<float>& logits, std::string& err, bool compute_logits = true);
@@ -142,6 +144,7 @@ public:
     void shutdown() override;
     std::string backend_id() const override;
     bool is_ready() const override;
+    std::string loaded_model_path() const override;
 
     std::string device_name() const { return metal_ops_.deviceName(); }
     int device_index() const { return device_index_; }

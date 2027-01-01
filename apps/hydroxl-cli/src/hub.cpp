@@ -1,5 +1,6 @@
 // apps/hydroxl-cli/src/hub.cpp
 #include "hub.h"
+#include "model_library.h"
 
 #include "subprocess.h"
 #include "terminal.h"
@@ -17,6 +18,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -320,8 +322,9 @@ int runRepositoryReport(const std::string& repo, bool as_json) {
 }
 
 int runModelCompatibility(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
-    const std::string target = !cmd.positional.empty() ? cmd.positional[0] : !cmd.model.empty() ? cmd.model : cfg.resolvePath(cfg.default_model);
+    std::string target = !cmd.positional.empty() ? cmd.positional[0] : !cmd.model.empty() ? cmd.model : cfg.resolvePath(cfg.default_model);
     if (looksLikeRepository(target)) return runRepositoryReport(target, cmd.json);
+    if (const ModelLookup found = findModel(cfg, target); found.paths.size() == 1) target = found.paths[0];
 
     const uint32_t ctx = static_cast<uint32_t>(cmd.n_ctx > 0 ? cmd.n_ctx : cfg.context_length);
     agr::compat::ValidateOptions opt;
@@ -335,8 +338,17 @@ int runModelCompatibility(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
     std::string error;
     const bool parsed = g.open(target) && agr::hydroxl::parseModelHParams(g, hp, error);
     // Tensor types each backend has no kernel for, from the file itself.
+    const bool hybrid = parsed && hp.graph == agr::hydroxl::GraphKind::GATED_DELTA_HYBRID;
     const auto missingTypes = [&](EngineSupport agr::compat::QuantEntry::* field) {
         std::string out;
+        if (hybrid && field == &agr::compat::QuantEntry::hydroxl_metal) {  // this graph has Metal kernels of its own
+            std::set<std::string> names;
+            for (const auto& t : g.tensors()) {
+                if (!agr::hydroxl::gatedDeltaGpuType(t.type)) names.insert(agr::hydroxl::toString(t.type));
+            }
+            for (const auto& n : names) out += (out.empty() ? "" : ", ") + n;
+            return out;
+        }
         for (const auto& [name, n] : rep.info.quant_histogram) {
             (void)n;
             for (const auto& q : caps.quants()) {

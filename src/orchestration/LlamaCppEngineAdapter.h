@@ -41,6 +41,7 @@ public:
     void shutdown() override;
     std::string backend_id() const override { return backend_id_; }
     bool is_ready() const override;
+    std::string loaded_model_path() const override;
 
     // Diagnostics for reporting.
     std::string device_name() const;
@@ -68,6 +69,7 @@ private:
     mutable std::mutex mu_;
     std::unique_ptr<LlamaCppEngine> engine_;
     bool        ready_ = false;
+    std::string model_path_;
     std::string device_name_;
     size_t      dev_total_ = 0;
     size_t      dev_free_ = 0;

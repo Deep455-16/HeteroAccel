@@ -20,6 +20,9 @@ set(HYDROXL_CLI_SOURCES
     src/updater.cpp
     src/monitor.cpp
     src/chat.cpp
+    src/model_library.cpp
+    src/selector.cpp
+    src/tui.cpp
 )
 
 execute_process(

@@ -6,6 +6,7 @@
 #include "backend_choice.h"
 #include "benchmark.h"
 #include "commands.h"
+#include "selector.h"
 #include "terminal.h"
 #include "update.h"
 
@@ -303,12 +304,21 @@ struct ActiveRuntime {
             return false;
         }
 
-        std::cout << term::dim() << "Loading " << dm.filename << " on " << canonical
+        std::cout << term::dim() << "Loading " << modelDisplayName(mpath) << " on " << canonical
                   << "..." << term::reset() << std::flush;
         auto eng = orch.create_engine(sel, sreq, err);
         std::cout << "\r" << std::string(72, ' ') << "\r" << std::flush;
         if (!eng) {
             err = "Failed to initialize '" + canonical + "': " + err;
+            return false;
+        }
+
+        // Only the chosen model may answer, by the engine's own account of what it has loaded.
+        const std::string loaded = eng->loaded_model_path();
+        std::error_code ec;
+        if (loaded.empty() || !fs::equivalent(loaded, mpath, ec) || ec) {
+            err = "The engine should have loaded " + mpath + " but reports '" + loaded + "'.";
+            eng->shutdown();
             return false;
         }
 
@@ -325,7 +335,10 @@ struct ActiveRuntime {
 } // namespace
 
 int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetry& tel) {
-    std::string model_path = cfg.resolvePath(cmd.model.empty() ? cfg.default_model : cmd.model);
+    InstalledModel chosen;
+    const Choice choice = chooseModel(cfg, cmd, "chat with", chosen);
+    if (choice != Choice::SELECTED) return choice == Choice::CANCELLED ? kCancelled : 1;
+    std::string model_path = chosen.file.path;
     std::string backend_req = cmd.backend.empty() ? cfg.default_backend : cmd.backend;
     int n_ctx = (cmd.n_ctx > 0) ? cmd.n_ctx : cfg.context_length;
     int max_tokens = (cmd.max_tokens > 0) ? cmd.max_tokens : cfg.max_tokens;
@@ -336,14 +349,16 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
     if (!rt.load(model_path, backend_req, n_ctx, err)) {
         std::cerr << term::red() << "Error: " << err << term::reset() << "\n";
         if (err.find("ARCH_UNSUPPORTED") != std::string::npos) explainOutdatedBuild(cfg);
-        std::cerr << "Tip: run './hydroxl models scan' or pass '--model <path>' / '--backend <name>'.\n";
+        const std::string usable = chosen.usableBackends();
+        if (!usable.empty()) std::cerr << chosen.name << " runs on: " << usable << ". Choose one with --backend.\n";
         return 1;
     }
 
     tel.setActive(rt.model_path, rt.backend_id, rt.device_name, rt.n_ctx, cfg.threads, 0, 0);
 
-    std::string model_label = rt.meta.filename;
-    if (rt.meta.quantization != "N/A") model_label += " (" + rt.meta.quantization + ")";
+    std::string model_label = modelDisplayName(rt.model_path) + " (";
+    if (rt.meta.quantization != "N/A") model_label += rt.meta.quantization + ", ";
+    model_label += term::formatBytes(rt.meta.size_bytes) + (rt.meta.parts > 1 ? " in " + std::to_string(rt.meta.parts) + " files)" : ")");
     term::printBanner(model_label, rt.backend_id, rt.device_name, "Ready");
     std::cout << term::dim() << "Type /help for commands, /exit to quit.\n\n" << term::reset();
 
@@ -419,7 +434,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                 ParsedCommand bp;
                 bp.command = "bench";
                 bp.model = rt.model_path;
-                bp.backend = rt.backend_id;
+                bp.backend = backendArgument(rt.backend_id);
                 bp.runs = 3;
                 bp.warmup = 1;
                 for (size_t i = 0; i < sc.args.size(); ++i) {
@@ -433,8 +448,9 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                 rt.unload();
                 runBenchCommand(cfg, bp, tel);
                 std::string rerr;
-                if (!rt.load(model_path, rt.backend_id, rt.n_ctx, rerr)) {
+                if (!rt.load(model_path, backendArgument(rt.backend_id), rt.n_ctx, rerr)) {
                     std::cerr << term::red() << "Reload failed: " << rerr << term::reset() << "\n";
+                    return 1;
                 }
             } else if (sc.name == "/models") {
                 ParsedCommand p; p.command = "models";
@@ -448,10 +464,21 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                     p.positional.push_back(sc.args.size() > 1 ? cfg.resolvePath(sc.args[1]) : rt.model_path);
                     runModelsCommand(cfg, p, tel);
                 } else {
-                    std::string target = (sc.args[0] == "switch" && sc.args.size() > 1) ? sc.args[1] : sc.raw_arg;
-                    std::string resolved = cfg.resolvePath(target);
+                    // "/model switch", "/model switch NAME" or "/model NAME"; names and paths may contain spaces.
+                    ParsedCommand want;
+                    want.command = "chat";
+                    want.backend = backendArgument(rt.backend_id);
+                    want.n_ctx = rt.n_ctx;
+                    want.model = sc.raw_arg;
+                    if (sc.args[0] == "switch") {
+                        const size_t at = sc.raw_arg.find_first_not_of(" \t", std::string("switch").size());
+                        want.model = at == std::string::npos ? "" : sc.raw_arg.substr(at);
+                    }
+                    InstalledModel next;
+                    if (chooseModel(cfg, want, "switch to", next) != Choice::SELECTED) continue;
+                    const std::string resolved = next.file.path, previous = rt.model_path;
                     std::string lerr;
-                    if (rt.load(resolved, rt.backend_id, rt.n_ctx, lerr)) {
+                    if (rt.load(resolved, want.backend, want.n_ctx, lerr)) {
                         model_path = resolved;
                         profile = detectProfileForRuntime(rt.meta, cfg.chat_mode);
                         conv.setProfile(profile);
@@ -459,10 +486,16 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                         conv.reset();
                         total_ctx_used = 0;
                         tel.setActive(rt.model_path, rt.backend_id, rt.device_name, rt.n_ctx, cfg.threads, 0, 0);
-                        std::cout << term::green() << "Switched model to " << rt.meta.filename
+                        std::cout << term::green() << "Switched model to " << modelDisplayName(rt.model_path)
                                   << " (format=" << profile.format_name << ")" << term::reset() << "\n";
                     } else {
                         std::cerr << term::red() << lerr << term::reset() << "\n";
+                        // The old model had to make room first. Without one there is nobody to chat with.
+                        if (!rt.load(previous, want.backend, want.n_ctx, lerr)) {
+                            std::cerr << term::red() << "The previous model could not be loaded again: " << lerr << term::reset() << "\n";
+                            return 1;
+                        }
+                        std::cerr << "Continuing with " << modelDisplayName(previous) << ".\n";
                     }
                 }
             } else if (sc.name == "/backend") {
@@ -481,7 +514,10 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                         std::cerr << term::red() << lerr << term::reset() << "\n";
                         // Restore previous backend cleanly if available
                         std::string dummy;
-                        rt.load(model_path, prev_b, n_ctx, dummy);
+                        if (!rt.load(model_path, backendArgument(prev_b), rt.n_ctx, dummy)) {
+                            std::cerr << term::red() << "The previous backend could not be started again: " << dummy << term::reset() << "\n";
+                            return 1;
+                        }
                     }
                 }
             } else if (sc.name == "/history") {
