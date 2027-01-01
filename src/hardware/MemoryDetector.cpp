@@ -1,4 +1,5 @@
 #include "hardware/MemoryDetector.h"
+#include "hardware/MemoryTelemetry.h"
 
 #if defined(_WIN32)
     #include <windows.h>
@@ -34,6 +35,7 @@ MemoryInfo MemoryDetector::detect() {
     if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
         info.total_physical_mb = memsize / (1024ULL * 1024ULL);
     }
+    MemoryTelemetry::awaitCurrentReading();
     vm_statistics64_data_t vm{};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64,

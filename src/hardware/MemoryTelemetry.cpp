@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -72,6 +74,26 @@ void MemoryTelemetry::setSimulatedAvailableBytesForTesting(uint64_t bytes,
 void MemoryTelemetry::clearSimulatedAvailableBytesForTesting() {
     g_sim_avail_bytes.store(0, std::memory_order_release);
     g_sim_pressure.store(0, std::memory_order_release);
+}
+
+void MemoryTelemetry::awaitCurrentReading() {
+#if defined(__APPLE__)
+    if (g_sim_avail_bytes.load(std::memory_order_acquire) != 0) return;
+    vm_size_t page = 16384;
+    host_page_size(mach_host_self(), &page);
+    const uint64_t tolerated = (256ull << 20) / page;
+    for (int i = 0; i < 30; ++i) {
+        vm_statistics64_data_t vm{};
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        unsigned int now = 0;  // this counter is always current
+        size_t len = sizeof(now);
+        if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count) != KERN_SUCCESS ||
+            sysctlbyname("vm.page_free_count", &now, &len, nullptr, 0) != 0) return;
+        const uint64_t then = vm.free_count > vm.speculative_count ? vm.free_count - vm.speculative_count : 0;
+        if ((then > now ? then - now : now - then) <= tolerated) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+#endif
 }
 
 SystemMemorySnapshot MemoryTelemetry::captureSystem() {

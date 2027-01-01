@@ -7,8 +7,13 @@
 #include "hardware/MemoryTelemetry.h"
 #include "hydroxl/ExpertCache.h"
 
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#endif
+
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <fstream>
 #include <list>
@@ -302,6 +307,26 @@ void testReadErrors() {
     }
 }
 
+/// Memory given back must count at once: the next model's cache is sized right after the last one is closed.
+void testReleasedMemoryCounts() {
+#if defined(__APPLE__)
+    constexpr size_t SIZE = 1ull << 30;
+    bool seen = false;
+    for (int attempt = 0; attempt < 3 && !seen; ++attempt) {  // other programs use memory, too
+        void* block = mmap(nullptr, SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);  // not kept by malloc
+        if (block == MAP_FAILED) return;
+        std::memset(block, 1, SIZE);
+        MemoryTelemetry::awaitCurrentReading();
+        uint64_t held = 0;
+        for (int i = 0; i < 40; ++i) held = MemoryTelemetry::captureSystem().available_reclaimable_bytes;
+        munmap(block, SIZE);
+        MemoryTelemetry::awaitCurrentReading();
+        seen = MemoryTelemetry::captureSystem().available_reclaimable_bytes > held + SIZE / 2;
+    }
+    AGR_CHECK(seen);
+#endif
+}
+
 void testMemoryPressure(const Fixture& f) {
     ExpertCache c;
     std::string err;
@@ -378,6 +403,7 @@ int main() {
     testBatchesDoNotJudgePrefetching(f);
     testPrefetchingFollowsNeed(f);
     std::printf("=== Memory pressure ===\n");
+    testReleasedMemoryCounts();
     testMemoryPressure(f);
     std::printf("=== Single reader thread ===\n");
     {

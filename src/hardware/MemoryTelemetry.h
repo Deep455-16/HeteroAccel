@@ -99,6 +99,12 @@ struct ModelExecutionFeasibility {
 class MemoryTelemetry {
 public:
     static SystemMemorySnapshot captureSystem();
+
+    /// macOS answers frequent callers with a copy of its memory statistics that can be a second old. When that copy
+    /// is clearly out of date, as after closing a model, this waits until it is renewed (1.5 s at most); otherwise
+    /// it returns at once. Call it before deciding how much to load, not for every token.
+    static void awaitCurrentReading();
+
     static ProcessMemorySnapshot captureProcess();
     static MappedRegionResidency inspectMappedRegion(const void* addr, size_t len);
 

@@ -152,6 +152,7 @@ ExpertCache::~ExpertCache() {
 }
 
 uint64_t ExpertCache::recommendedBudget(uint64_t other_bytes) {
+    MemoryTelemetry::awaitCurrentReading();  // the model used before may have been closed just now
     const auto sys = MemoryTelemetry::captureSystem();
     const uint64_t spoken_for = other_bytes + systemReserve(sys.total_physical_bytes);
     const uint64_t left = sys.available_reclaimable_bytes > spoken_for ? sys.available_reclaimable_bytes - spoken_for : 0;
