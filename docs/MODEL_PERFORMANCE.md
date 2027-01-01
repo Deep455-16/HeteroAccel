@@ -94,13 +94,17 @@ afterwards (single runs of a test program). Reading experts from the disk is the
 ² Several sessions. Single answers range from 42 to 62 tok/s, depending on how many experts they need from disk.
 
 - **Time per token on Metal:** about 19 ms, of which 5 to 6 ms are spent waiting for experts.
+- **Without the disk** a token takes 12.7 ms, which is 79 tok/s (24 tokens repeated, so that every expert is in memory; measured
+  with a test program). About 9.6 ms of that is reading weights, the rest the many small steps that depend on each other. The CPU
+  needs 0.14 ms per token to choose experts. The kernels for Q4_1 read 275 GB/s, so there is little left to gain in them.
+- **Moving wrongly guessed experts to the end of the cache** was tried and made it slower: 49.7 instead of 50.4 tok/s.
 - **Operations:** 95% run on the GPU. The CPU picks experts, reads them and samples. No run fell back to the CPU.
 - **Memory:** 14 to 15 GiB, no swap, normal memory pressure.
 
 ### Can it reach 90 tok/s on this Mac?
 
-Not with this file. A token reads 2.65 GB of weights, so 90 tok/s would take 239 GB/s, 85% of what the GPU reads at best. That
-leaves 1.6 ms per token for everything else, and waiting for experts from disk alone takes 5 to 6 ms now. More memory, more
+Not with this file. Even with every expert in memory it decodes at 79 tok/s, and a token reads 2.65 GB of weights, so 90 tok/s would
+take 239 GB/s, 85% of what the GPU reads at best. In practice waiting for experts from disk adds 5 to 6 ms. More memory, more
 bandwidth or a smaller quantization changes that.
 
 ## Qwen3-30B-A3B IQ4_XS
