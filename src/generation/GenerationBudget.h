@@ -123,7 +123,21 @@ constexpr const char* kStopSequence = "stop_sequence";
 constexpr const char* kTimeBudget   = "time_budget";
 constexpr const char* kCancelled    = "cancelled";
 constexpr const char* kContextLimit = "context_limit";
+constexpr const char* kError        = "error";
 } // namespace finish
+
+/// How long a reply may get. `max_new_tokens`: a limit, kUntilDone (negative) for none, 0 for the default of 16.
+/// The context is always the last limit, and `reason` says which of the two it would be.
+struct ReplyRoom {
+    int tokens = 0;  ///< 0 if the prompt leaves no room
+    const char* reason = finish::kMaxTokens;
+};
+inline ReplyRoom replyRoom(int max_new_tokens, int prompt_tokens, int context_tokens) {
+    if (prompt_tokens >= context_tokens) return {0, finish::kContextLimit};
+    const int room = context_tokens - prompt_tokens + 1;  // the last token is not fed back
+    if (max_new_tokens < 0 || max_new_tokens > room) return {room, finish::kContextLimit};
+    return {max_new_tokens > 0 ? max_new_tokens : (room < 16 ? room : 16), finish::kMaxTokens};
+}
 
 } // namespace generation
 } // namespace agr

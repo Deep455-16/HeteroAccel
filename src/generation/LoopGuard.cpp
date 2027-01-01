@@ -16,6 +16,7 @@ constexpr size_t kMaxPeriod = 250;  // longest repeated block, in words
 /// occur in legitimate text (tables, data, verse), long ones practically never do.
 size_t copiesNeeded(size_t period, bool code) {
     const size_t n = period == 1 ? 40 : period <= 3 ? 20 : period <= 8 ? 8 : period <= 25 ? 4 : 3;
+    if (code && period > 60) return 4;  // whole functions
     return code ? n * 4 : n;
 }
 
@@ -53,6 +54,7 @@ bool LoopGuard::feed(const std::string& chunk) {
         if (ticks_ == 3) code_ = !code_;
         const bool space = std::isspace(static_cast<unsigned char>(c)) != 0;
         if (space) {
+            run_.clear();
             const bool end = c == '\n' || (!word_.empty() && (word_.back() == '.' || word_.back() == '!' || word_.back() == '?' || word_.back() == ':'));
             endWord();
             if (!looping_ && end) endSentence();
@@ -60,8 +62,25 @@ bool LoopGuard::feed(const std::string& chunk) {
             word_ += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             // Text without spaces still has to be noticed.
             if (word_.size() >= 48) endWord();
+            run_ += c;
+            if (!looping_ && run_.size() % 16 == 0 && longWordLoops()) return true;
         }
         if (looping_) return true;
+    }
+    return false;
+}
+
+/// "test_pop_and_push_and_peek_and_push_and_peek_and…": four copies and 100 characters without a space.
+bool LoopGuard::longWordLoops() {
+    if (run_.size() > 1200) run_.erase(0, 600);
+    for (size_t p = 1; p <= 150 && 4 * p <= run_.size(); ++p) {
+        const size_t need = std::max<size_t>(3 * p, 100 - std::min<size_t>(p, 100));  // the first copy is not counted
+        size_t same = 0;
+        while (same < need && same + p < run_.size() && run_[run_.size() - 1 - same] == run_[run_.size() - 1 - same - p]) ++same;
+        if (same < need) continue;
+        if (p < 12) return false;  // a line of dashes, "\\u0000\\u0000", "&nbsp;&nbsp;"
+        const bool letters = std::any_of(run_.end() - static_cast<std::ptrdiff_t>(p), run_.end(), [](unsigned char c) { return std::isalpha(c) || c >= 0x80; });
+        if (letters) return stop("the same text kept repeating", pos_ - same);
     }
     return false;
 }
@@ -81,12 +100,13 @@ void LoopGuard::endWord() {
     if (words_.size() > 2 * kWindow) words_.erase(words_.begin(), words_.begin() + static_cast<long>(kWindow));
 
     const size_t n = words_.size();
-    for (size_t p = 1; p <= std::min(kMaxPeriod, n / 3); ++p) {
+    suspects_ = false;
+    for (size_t p = 1; p <= std::min(kMaxPeriod, n / 2); ++p) {
         if (words_[n - 1].text != words_[n - 1 - p].text) continue;
-        const size_t need = copiesNeeded(p, code_) * p;
-        if (need > n) continue;
+        const size_t need = copiesNeeded(p, code_) * p, most = std::min(need, n);
         size_t same = p;
-        while (same < need && words_[n - 1 - (same - p)].text == words_[n - 1 - same].text) ++same;
+        while (same < most && words_[n - 1 - (same - p)].text == words_[n - 1 - same].text) ++same;
+        if (same >= std::max(2 * p, need / 2)) suspects_ = true;
         if (same >= need) {
             stop("the same text kept repeating", words_[n - need + p - 1].end);
             return;

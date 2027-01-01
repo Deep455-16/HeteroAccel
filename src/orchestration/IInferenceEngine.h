@@ -20,7 +20,7 @@ using StreamCallback = std::function<bool(const std::string& token_text, int tok
 struct InferenceRequest {
     std::string prompt;
     std::vector<int> prompt_token_ids;
-    int max_new_tokens = 16;
+    int max_new_tokens = 16;                   ///< Negative (generation::kUntilDone): until the model is done or the context is full
     float temperature = 0.0f;
     float top_p = 0.95f;
     bool stream = false;
@@ -60,7 +60,7 @@ struct InferenceResult {
     bool success = false;
     std::string error;
     /// Why generation ended: "eos", "max_tokens", "stop_sequence",
-    /// "time_budget", "cancelled" or "context_limit" (empty if unknown).
+    /// "time_budget", "cancelled", "context_limit" or "error" (empty if unknown). See generation::completionOf().
     std::string finish_reason;
 
     // Phase 38 trustworthy execution & memory audit report
@@ -84,6 +84,10 @@ public:
     virtual bool supports_streaming() const { return false; }
     virtual void set_context_size(int /*n_ctx*/) {}
     virtual void reset_kv_cache() {}
+    /// Tokens the prompt and the reply can have together, which may be less than what was asked for. 0: unknown.
+    virtual int context_size() const { return 0; }
+    /// How many tokens this model makes of a prompt, or -1 if the engine cannot tell.
+    virtual int count_tokens(const std::string& /*text*/, bool /*parse_special*/) const { return -1; }
     virtual void shutdown() = 0;
     virtual std::string backend_id() const = 0;
     virtual bool is_ready() const = 0;

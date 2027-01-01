@@ -39,6 +39,8 @@ public:
     std::string backend_id() const override;
     bool is_ready() const override;
     std::string loaded_model_path() const override;
+    int context_size() const override;
+    int count_tokens(const std::string& text, bool parse_special) const override;
 
 private:
     std::unique_ptr<hydroxl::HydroXLModel>       model_;
@@ -69,6 +71,8 @@ public:
     std::string backend_id() const override;
     bool is_ready() const override;
     std::string loaded_model_path() const override;
+    int context_size() const override;
+    int count_tokens(const std::string& text, bool parse_special) const override;
 
 private:
     bool forward_token(uint32_t token_id, uint32_t pos, std::vector<float>& logits, std::string& err, bool compute_logits = true);
@@ -145,6 +149,8 @@ public:
     std::string backend_id() const override;
     bool is_ready() const override;
     std::string loaded_model_path() const override;
+    int context_size() const override;
+    int count_tokens(const std::string& text, bool parse_special) const override;
 
     std::string device_name() const { return metal_ops_.deviceName(); }
     int device_index() const { return device_index_; }
@@ -153,6 +159,8 @@ public:
 
 private:
     bool initialize_delta(uint32_t max_seq, std::string& error);
+    /// Runs a pass of metal_ops_. If the GPU is out of memory, which can pass, waits a little and tries again.
+    template <class Pass> bool withRoomOnGpu(Pass&& pass);
     bool run_delta(const InferenceRequest& req, StreamCallback cb, InferenceResult& res);
     bool forward_token(uint32_t token_id, uint32_t pos, std::vector<float>& logits,
                        std::string& err, bool compute_logits = true,
@@ -171,6 +179,7 @@ private:
     std::unique_ptr<hydroxl::HydroXLKVCache>     kv_cache_;
     hydroxl::MetalTensorOps                      metal_ops_;
     std::unique_ptr<hydroxl::GatedDeltaMetal>    delta_;      ///< Runs Gated DeltaNet hybrids instead of metal_ops_
+    uint64_t                                     memory_recoveries_ = 0;  ///< Of metal_ops_ during the current run
     agr::ModelExecutionFeasibility               feasibility_;
     agr::SystemMemorySnapshot                    init_mem_snap_;
 

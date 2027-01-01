@@ -1,6 +1,7 @@
 // src/hydroxl/GatedDeltaMetal.mm
 #include "hydroxl/GatedDeltaMetal.h"
 
+#include "hydroxl/MetalError.h"
 #include "hydroxl/MetalMatrixUnits.h"
 
 #include "hydroxl/ArchRegistry.h"
@@ -18,6 +19,7 @@
 #include <future>
 #include <map>
 #include <numeric>
+#include <thread>
 
 namespace agr {
 namespace hydroxl {
@@ -511,6 +513,8 @@ constexpr uint32_t kRowsPerGroup = 4;
 constexpr uint32_t kGiveUp = UINT32_MAX;
 constexpr uint32_t kWaitLoops = 1u << 24;  ///< The GPU gives up waiting for the CPU after this many polls
 constexpr double   kCpuWaitMs = 5000.0;
+constexpr uint32_t kMemoryRetries = 4;     ///< After the GPU ran out of memory, each with half the experts
+constexpr uint32_t kMemoryPauseMs = 100;   ///< Before the first of them; doubles
 
 inline void spinPause() {
 #if defined(__aarch64__)
@@ -600,6 +604,8 @@ struct GatedDeltaMetal::Impl {
     uint32_t max_seq = 0, next_pos = 0, serial = 0, predict_width = 0;
     bool signalling = false, can_signal = false;
     bool signal_failed = false;           ///< The last failure was the signalling itself
+    bool out_of_memory = false;           ///< The last failure was the GPU running out of memory
+    bool copy_failed = false;             ///< A copy of the recurrent state did not complete
     uint32_t wait_loops = kWaitLoops;
     std::string fallback;                 ///< Why signalling was given up, if it was
     std::vector<uint32_t> fed;            ///< Every token since position 0, to rebuild the state from
@@ -776,9 +782,15 @@ struct GatedDeltaMetal::Impl {
         ++st.command_buffers;
         st.gpu_ms += (p.cb.GPUEndTime - p.cb.GPUStartTime) * 1000.0;
         st.dispatches += p.dispatches;
-        if (p.cb.status == MTLCommandBufferStatusCompleted) return true;
-        error = std::string("The GPU reported an error: ") + (p.cb.error ? p.cb.error.localizedDescription.UTF8String : "unknown");
-        return false;
+        return commandBufferSucceeded(p.cb, error, out_of_memory);
+    }
+    /// Waits for the last copy of the recurrent state.
+    void finishCopy() {
+        if (!copying) return;
+        [copying waitUntilCompleted];
+        std::string why;
+        if (!commandBufferSucceeded(copying, why, out_of_memory)) copy_failed = true;
+        copying = nil;
     }
     bool runSplit(uint32_t T, uint32_t pos, uint32_t logits, std::string& error);  ///< logits: for how many of the last tokens
     bool runWide(uint32_t T, uint32_t pos, bool logits, std::string& error);       ///< Likewise, on the matrix units
@@ -801,8 +813,12 @@ struct GatedDeltaMetal::Impl {
     id<MTLCommandBuffer> copying = nil;
     Pass running;                         ///< Committed and answered, perhaps not yet completed
     std::future<Token> ahead;             ///< Encoding the next token while this one runs
+    void restart();
+    bool rebuild(const std::vector<uint32_t>& before, std::string& error);
     bool run(const uint32_t* tokens, uint32_t count, uint32_t pos, std::vector<float>& logits, bool want, std::string& error,
              bool every);
+    bool runOnce(const uint32_t* tokens, uint32_t count, uint32_t pos, std::vector<float>& logits, bool want, std::string& error,
+                 bool every);
     uint32_t tile() const {
         // Experts of one layer are pinned together.
         return std::max(1u, std::min(kTile, cache->capacity() / std::max(1u, 2 * hp.n_experts_used)));
@@ -1678,6 +1694,10 @@ bool GatedDeltaMetal::Impl::runSignalled(uint32_t pos, bool logits, std::string&
         ok = false;
         error = "The GPU gave up waiting for expert weights";
     }
+    if (ok && MemoryTelemetry::takeSimulatedGpuMemoryFailure()) {
+        ok = false;
+        out_of_memory = true;
+    }
     signal_failed = !ok && served;
     if (ok) {
         // All results are in shared memory; the command buffer itself completes in a moment.
@@ -1690,20 +1710,20 @@ bool GatedDeltaMetal::Impl::runSignalled(uint32_t pos, bool logits, std::string&
     if (ahead.valid()) ahead.get();
     releaseHeld();
     box[32].store(serial, std::memory_order_release);
-    if (now.pass.cb.status == MTLCommandBufferStatusError) {
-        error = std::string("The GPU reported an error: ") + now.pass.cb.error.localizedDescription.UTF8String;
+    if (out_of_memory) {
+        error = kGpuOutOfMemory;
+    } else if (now.pass.cb.status == MTLCommandBufferStatusError) {
+        (void)commandBufferSucceeded(now.pass.cb, error, out_of_memory);
     } else if (error.empty()) {
         error = "The GPU stopped answering";
     }
+    signal_failed = signal_failed && !out_of_memory;
     return false;
 }
 
 /// Waits for the last signalled token to leave the GPU entirely.
 void GatedDeltaMetal::Impl::settle() {
-    if (copying) {
-        [copying waitUntilCompleted];
-        copying = nil;
-    }
+    finishCopy();
     if (!running.cb) return;
     [running.cb waitUntilCompleted];
     st.gpu_ms += (running.cb.GPUEndTime - running.cb.GPUStartTime) * 1000.0;
@@ -1716,6 +1736,7 @@ bool GatedDeltaMetal::Impl::copyState(bool back, std::string& error) {
         error = "No recurrent state was saved";
         return false;
     }
+    finishCopy();
     if (!saved) {
         NSUInteger bytes = 0;
         for (const auto& [at, size] : recurrent) bytes += size;
@@ -1747,14 +1768,59 @@ bool GatedDeltaMetal::Impl::copyState(bool back, std::string& error) {
     return true;
 }
 
+void GatedDeltaMetal::Impl::restart() {
+    settle();
+    copy_failed = false;
+    std::memset(state.contents, 0, state.length);
+    next_pos = 0;
+    fed.clear();
+}
+
+/// Brings the state to where it was after `before`, including the saved copy.
+bool GatedDeltaMetal::Impl::rebuild(const std::vector<uint32_t>& before, std::string& error) {
+    const uint32_t size = static_cast<uint32_t>(before.size()), kept = saved_pos <= size ? saved_pos : 0;
+    const bool copy = saved_pos <= size;
+    std::vector<float> none;
+    restart();
+    if (kept > 0 && !runOnce(before.data(), kept, 0, none, false, error, false)) return false;
+    if (copy && !copyState(false, error)) return false;
+    return kept == size || runOnce(before.data() + kept, size - kept, kept, none, false, error, false);
+}
+
 bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t pos, std::vector<float>& logits, bool want,
                                 std::string& error, bool every) {
-    if (pos == 0) {
+    std::vector<uint32_t> before;  // the tokens the state has to contain; only needed after a failure
+    for (uint32_t attempt = 0;; ++attempt) {
+        out_of_memory = false;
+        bool ok = (attempt == 0 || pos == 0 || rebuild(before, error)) && runOnce(tokens, count, pos, logits, want, error, every);
+        finishCopy();
+        if (copy_failed) {
+            // The state was not what it had to be, and neither are the results.
+            copy_failed = false;
+            if (ok) {
+                fed.resize(pos);
+                error = out_of_memory ? kGpuOutOfMemory : "The GPU could not copy the recurrent state";
+            }
+            ok = false;
+            next_pos = UINT32_MAX;
+        }
+        if (ok) return true;
+        if (!out_of_memory || attempt == kMemoryRetries) return false;
+        if (attempt == 0) before = fed;
+        // Whatever else needs the GPU's memory, this model can do with less of it. That only takes longer.
+        if (ahead.valid()) ahead.get();
+        token = Token{};
         settle();
-        std::memset(state.contents, 0, state.length);
-        next_pos = 0;
-        fed.clear();
+        (void)cache->giveBack(pos + count);
+        std::this_thread::sleep_for(std::chrono::milliseconds(kMemoryPauseMs << attempt));
+        ++st.memory_recoveries;
+        error.clear();
     }
+}
+
+bool GatedDeltaMetal::Impl::runOnce(const uint32_t* tokens, uint32_t count, uint32_t pos, std::vector<float>& logits, bool want,
+                                    std::string& error, bool every) {
+    if (pos == 0) restart();
     if (pos != next_pos) {
         error = "Recurrent state is at position " + std::to_string(next_pos) + " and cannot resume at " + std::to_string(pos);
         return false;
@@ -1807,9 +1873,12 @@ bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t
                 fallback = error + "; using a command buffer per layer";
                 error.clear();
                 signalling = false;
-                std::vector<uint32_t> all = fed;
+                const std::vector<uint32_t> before = fed;
+                std::vector<uint32_t> all = before;
                 all.insert(all.end(), tokens, tokens + count);
-                return run(all.data(), static_cast<uint32_t>(all.size()), 0, logits, want, error, false);
+                if (runOnce(all.data(), static_cast<uint32_t>(all.size()), 0, logits, want, error, false)) return true;
+                fed = before;
+                return false;
             }
         }
         cache->tick(T);

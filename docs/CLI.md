@@ -60,12 +60,13 @@ To skip the list, name the model. All forms also work with `--model`:
 ### Interactive Chat
 
 ```bash
-./hydroxl chat [name|path.gguf] [--backend <name>] [--verbose]
+./hydroxl chat [name|path.gguf] [--backend <name>] [--max-tokens <N|unlimited>] [--n-ctx <N|auto>] [--verbose]
 ```
 
 - Resolves everything but the model from `.hydroxl/config.toml`.
 - `/model switch` shows the list again, `/model switch <name|path>` changes directly. If the new model cannot be loaded, the previous one is loaded again.
 - Multiline input: end a line with `\` or wrap text in `"""` delimiters.
+- Answers have no length limit unless you set one. If an answer is cut off, a note says why; see [RESPONSE_COMPLETION.md](RESPONSE_COMPLETION.md).
 - `Ctrl+C` cancels active generation; `Ctrl+C` or `Ctrl+D` on an empty prompt exits cleanly.
 - Slash commands are never sent to the model as prompts.
 
@@ -128,7 +129,6 @@ Measured speeds and limits per model are in [MODEL_PERFORMANCE.md](MODEL_PERFORM
 - Finished lines of an answer are checked: a wrong `expression = number` gets a `↳ corrected:` line. Statements that are not plain arithmetic are not checked, and neither is the reasoning itself.
 - LaTeX and Markdown emphasis are shown as Unicode text; code is left unchanged.
 - `math_assist = false` under `[runtime]` in `.hydroxl/config.toml` turns all three off.
-- Generation stops with a `[stopped: …]` note when the model loops, unless you asked for repetition. Answers cut by a limit end with `[incomplete: …]`.
 - The calculator keeps integers and fractions exact (up to about 10,000 digits); irrational results have about 14 digits and are marked `≈`. Angles are radians unless written with `°`. Not supported: more than one unknown, equations above degree 2, calculus, matrices.
 
 ### Updating
@@ -209,7 +209,7 @@ Separates prefill throughput, decode throughput, TTFT, and per-token latency. Un
 | `/memory [pressure]` | Show process/system memory and pressure |
 | `/cache` | Show runtime and disk cache status |
 | `/threads` | Show configured CPU thread count |
-| `/context` | Show context window utilization |
+| `/context` | Show context window utilization, the answer length limit, and how the last answer ended |
 | `/queue` | Show active execution queue status |
 | `/diagnostics` | Run runtime and backend diagnostics |
 | `/logs` | Show recent benchmark/runtime logs |
@@ -243,15 +243,15 @@ external_directories = []
 
 [runtime]
 default_backend = "metal"
-context_length = 2048
-max_tokens = 256
-temperature = 0.0
-top_p = 1.0
-top_k = 1
-repeat_penalty = 1.0
+context_length = "auto"    # up to 8192 tokens, as the model and the free memory allow; or a number
+max_tokens = "unlimited"   # the model ends its answers itself; or a number
+temperature = 0.6
+top_p = 0.9
+top_k = 20
+repeat_penalty = 1.05
 seed = 42
 threads = 0
-chat_mode = "raw"
+chat_mode = "auto"
 think = false
 
 [benchmark]

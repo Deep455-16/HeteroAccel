@@ -45,7 +45,7 @@ struct ExecutionContext {
     // ---------------------------------------------------------------
     // Generation constraints
     // ---------------------------------------------------------------
-    int      max_tokens   = 256;   ///< Maximum tokens to generate
+    int      max_tokens   = 256;   ///< Maximum tokens to generate; negative = until done or the context is full
     float    temperature  = 0.7f;  ///< Sampling temperature
     uint32_t seed         = 42;    ///< RNG seed for reproducibility
     int      n_ctx        = 2048;  ///< Context window size (tokens)

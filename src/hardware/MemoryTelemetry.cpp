@@ -51,6 +51,7 @@ namespace {
 std::atomic<uint64_t> g_sim_avail_bytes{0};
 std::atomic<int>      g_sim_pressure{0};
 std::atomic<uint64_t> g_sim_decompressed{0};
+std::atomic<uint32_t> g_sim_gpu_skip{0}, g_sim_gpu_failures{0};
 
 std::string fmtMiB(uint64_t bytes) {
     char buf[48];
@@ -74,6 +75,21 @@ void MemoryTelemetry::setSimulatedAvailableBytesForTesting(uint64_t bytes,
 
 void MemoryTelemetry::setSimulatedDecompressedBytesForTesting(uint64_t bytes) {
     g_sim_decompressed.store(bytes, std::memory_order_release);
+}
+
+void MemoryTelemetry::setSimulatedGpuMemoryFailuresForTesting(uint32_t skip, uint32_t count) {
+    g_sim_gpu_skip.store(skip, std::memory_order_relaxed);
+    g_sim_gpu_failures.store(count, std::memory_order_release);
+}
+
+bool MemoryTelemetry::takeSimulatedGpuMemoryFailure() {
+    if (g_sim_gpu_failures.load(std::memory_order_acquire) == 0) return false;
+    if (g_sim_gpu_skip.load(std::memory_order_relaxed) > 0) {
+        g_sim_gpu_skip.fetch_sub(1, std::memory_order_relaxed);
+        return false;
+    }
+    g_sim_gpu_failures.fetch_sub(1, std::memory_order_acq_rel);
+    return true;
 }
 
 void MemoryTelemetry::clearSimulatedAvailableBytesForTesting() {

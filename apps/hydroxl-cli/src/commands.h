@@ -35,8 +35,8 @@ struct ParsedCommand {
     std::string backend;
     std::string model;
     std::string prompt;
-    int max_tokens = -1;
-    int n_ctx = -1;
+    int max_tokens = 0;      // 0 = not given; kUntilDone = "unlimited"
+    int n_ctx = -1;          // -1 = not given; 0 = "auto"
     float temperature = -1.0f;
     int warmup = -1;
     int runs = -1;

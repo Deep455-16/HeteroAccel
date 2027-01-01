@@ -58,6 +58,7 @@ struct ExecutionTransparencyReport {
     uint64_t cpu_op_calls = 0;
     uint64_t fallback_count = 0;
     std::vector<std::string> fallback_reasons;
+    uint64_t gpu_memory_recoveries = 0;  ///< Times the GPU was out of memory and the same work succeeded on another try
 
     double gpu_hardware_ms = 0.0;          // sum(GPUEndTime - GPUStartTime) * 1000
     double prefill_gpu_hardware_ms = 0.0;
@@ -130,7 +131,9 @@ struct ExecutionTransparencyReport {
           << ", gpu_dispatches=" << gpu_kernel_dispatches
           << ", gpu_ops=" << gpu_op_calls
           << ", cpu_ops=" << cpu_op_calls
-          << ", fallbacks=" << fallback_count << "\n";
+          << ", fallbacks=" << fallback_count;
+        if (gpu_memory_recoveries > 0) o << ", gpu_memory_recoveries=" << gpu_memory_recoveries;
+        o << "\n";
         o << "  CPU Stages   : tokenize=" << cpu_tokenize_ms << " ms"
           << ", logits_xfer=" << cpu_logits_transfer_ms << " ms"
           << ", sample/detok=" << cpu_sampling_detok_ms << " ms\n";
@@ -196,6 +199,7 @@ struct ExecutionTransparencyReport {
         o << "  \"gpu_op_calls\": " << gpu_op_calls << ",\n";
         o << "  \"cpu_op_calls\": " << cpu_op_calls << ",\n";
         o << "  \"fallback_count\": " << fallback_count << ",\n";
+        o << "  \"gpu_memory_recoveries\": " << gpu_memory_recoveries << ",\n";
         o << "  \"gpu_hardware_ms\": " << gpu_hardware_ms << ",\n";
         o << "  \"prefill_gpu_hardware_ms\": " << prefill_gpu_hardware_ms << ",\n";
         o << "  \"decode_gpu_hardware_ms\": " << decode_gpu_hardware_ms << ",\n";

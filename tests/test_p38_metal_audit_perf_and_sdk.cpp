@@ -312,8 +312,12 @@ void testTransparencyAuditBatchedPrefillAndParity(const std::string& dense_path,
         AGR_CHECK(!res.transparency.fallback_reasons.empty());
     }
 
-    // B) Quantized mmap Qwen3-MoE path: batched prefill (> TILE_T=8), parallel MoE decode, GPU argmax, zero fallback
-    {
+    // B) Quantized mmap Qwen3-MoE path: batched prefill (> TILE_T=8), parallel MoE decode, GPU argmax, zero fallback.
+    // Short of memory, prompts run in smaller batches with the same result. The test sets the state of the memory itself,
+    // so that it does not depend on what else is open on this machine.
+    for (const auto pressure : {SystemMemoryPressure::NORMAL, SystemMemoryPressure::WARNING}) {
+        MemoryTelemetry::setSimulatedAvailableBytesForTesting(8ull << 30, pressure);
+        const uint32_t batch = pressure == SystemMemoryPressure::NORMAL ? 12 : 8;
         orchestration::HydroXLCpuEngineAdapter cpu;
         orchestration::HydroXLMetalEngineAdapter mtl(0);
         std::string err;
@@ -337,7 +341,7 @@ void testTransparencyAuditBatchedPrefillAndParity(const std::string& dense_path,
 
         const auto& tr = r_mtl.transparency;
         AGR_CHECK(tr.prefill_batched);
-        AGR_CHECK(tr.prefill_batch_size_used == 12);
+        AGR_CHECK(tr.prefill_batch_size_used == batch);
         AGR_CHECK(tr.fallback_count == 0);
         AGR_CHECK(tr.gpu_op_calls > 0);
         AGR_CHECK(tr.gpu_hardware_ms > 0.0);
@@ -350,8 +354,9 @@ void testTransparencyAuditBatchedPrefillAndParity(const std::string& dense_path,
 
         std::cout << "    Metal vs CPU 12-tok prefill + 4-tok decode parity matched ("
                   << r_mtl.output_token_ids.size() << " tokens, gpu_hw="
-                  << tr.gpu_hardware_ms << " ms, fallbacks=" << tr.fallback_count << ")\n";
+                  << tr.gpu_hardware_ms << " ms, batch=" << batch << ", fallbacks=" << tr.fallback_count << ")\n";
     }
+    MemoryTelemetry::clearSimulatedAvailableBytesForTesting();
 }
 
 void testDirectBatchVsSingleTokenMetal(const std::string& moe_path) {
@@ -503,6 +508,15 @@ void testPhase38DeveloperSdkAPIs(const std::string& moe_path) {
     HaResult r{};
     AGR_CHECK(ha_infer_stream_ex(s, &pinf, nullptr, nullptr, &r) == HA_OK);
     AGR_CHECK(r.n_output_tokens == 3);
+    AGR_CHECK(std::string(ha_session_last_finish_reason(s)) == "max_tokens");
+
+    // Without a limit: until the model is done or the context is full, which a small model reaches soon.
+    pinf.max_tokens = -1;
+    HaResult whole{};
+    AGR_CHECK(ha_infer_stream_ex(s, &pinf, nullptr, nullptr, &whole) == HA_OK);
+    const std::string why = ha_session_last_finish_reason(s);
+    AGR_CHECK(whole.n_output_tokens > 3 && (why == "eos" || why == "context_limit"));
+    pinf.max_tokens = 3;
 
     HaExecutionTelemetry tel{};
     std::vector<char> jbuf(65536, '\0');

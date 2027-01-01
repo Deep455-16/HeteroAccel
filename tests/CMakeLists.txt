@@ -586,6 +586,16 @@ target_include_directories(test_arch_parity PRIVATE
 )
 set_tests_properties(test_arch_parity PROPERTIES TIMEOUT 300)
 
+# How replies end: completion status, repeated text, context limits and long answers, on every backend that runs here
+add_executable(test_response_completion test_response_completion.cpp)
+target_link_libraries(test_response_completion PRIVATE agr_orchestration agr_generation)
+target_include_directories(test_response_completion PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_dependencies(test_response_completion agr_shaders)
+add_test(NAME test_response_completion_model COMMAND test_arch_parity --write qwen3moe test_response_completion_moe.gguf)
+add_test(NAME test_response_completion COMMAND test_response_completion test_response_completion_moe.gguf)
+set_tests_properties(test_response_completion_model PROPERTIES FIXTURES_SETUP reply_model)
+set_tests_properties(test_response_completion PROPERTIES FIXTURES_REQUIRED reply_model TIMEOUT 300)
+
 # Choosing a model in `hydroxl bench` and `hydroxl chat`: the real program in a pseudo-terminal, with small real models
 if(Python3_Interpreter_FOUND)
     add_test(NAME test_hydroxl_select

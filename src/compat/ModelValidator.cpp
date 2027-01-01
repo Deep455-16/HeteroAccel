@@ -610,7 +610,8 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
         }
         const uint32_t ctx_eff = opt.requested_ctx ? opt.requested_ctx
                                                    : std::min<uint32_t>(info.context_length ? info.context_length : 2048, 2048);
-        const uint64_t kv_elems = 2ull * (hparams_ok ? hp.kvLayers() : info.n_layers) * info.n_kv_heads * head_dim * ctx_eff;
+        r.kv_values_per_token = 2ull * (hparams_ok ? hp.kvLayers() : info.n_layers) * info.n_kv_heads * head_dim;
+        const uint64_t kv_elems = r.kv_values_per_token * ctx_eff;
         const bool quant_mmap = hp.is_moe || (r.info.file_size_bytes >= (128ull << 20));
         if (quant_mmap) {
             const uint64_t f32_aux = static_cast<uint64_t>(info.n_layers) *

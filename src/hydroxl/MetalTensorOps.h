@@ -54,6 +54,9 @@ public:
     bool initialize(std::string& error_out);
     bool isReady() const;
     std::string lastError() const;
+    /// Whether the last failed pass failed because the GPU was out of memory. It can be run again: a pass writes the same
+    /// positions of the KV cache again.
+    bool ranOutOfMemory() const;
     const std::string& deviceName() const;
     bool isUnifiedMemory() const;
     int deviceIndex() const { return deviceIndex_; }

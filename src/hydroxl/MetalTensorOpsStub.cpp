@@ -28,6 +28,7 @@ bool MetalTensorOps::initialize(std::string& error_out) {
 }
 bool MetalTensorOps::isReady() const { return false; }
 std::string MetalTensorOps::lastError() const { return impl_->lastError; }
+bool MetalTensorOps::ranOutOfMemory() const { return false; }
 const std::string& MetalTensorOps::deviceName() const { return impl_->deviceName; }
 bool MetalTensorOps::isUnifiedMemory() const { return false; }
 size_t MetalTensorOps::memoryUsedBytes() const { return 0; }

@@ -42,6 +42,12 @@ struct InstalledModel {
     std::string problem() const;
 };
 
+/// The context a chat gets unless one is asked for: 8,192 tokens if the model and the memory allow it, else less.
+/// The KV cache takes its memory for the whole context at once, so more would cost every model on every machine.
+/// `backend_id` may be empty if it is not decided yet.
+int automaticContext(const std::string& path, const std::string& backend_id);
+constexpr int kSmallestContext = 2048;
+
 /// Reads the metadata of all parts and checks every backend. Loads no weights.
 InstalledModel describeModel(const std::string& path, int n_ctx);
 

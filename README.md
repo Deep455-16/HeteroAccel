@@ -597,9 +597,10 @@ Observed interactive decode throughput:
 - **Model-family-aware conversation formatting** across 6 families (`chatml`/Qwen, `llama3`, `mistral`, `gemma`, `deepseek`, `phi3`) plus `raw` fallback and control-token sanitization.
 - **Reasoning token parsing and suppression** (`ReasoningStreamParser` supporting `<think>`, `[THINK]`, `<thought>`, and `<|thought|>` safely across streaming chunk boundaries).
 - **Clean answer-only conversation history** (`ConversationManager` strips residual reasoning tags before storing assistant replies).
+- **Answers without a length limit, and an honest reason when one is cut off** (repeated passages are left out, loops are recovered from or named; see [docs/RESPONSE_COMPLETION.md](docs/RESPONSE_COMPLETION.md)).
 - **Multi-turn context management and rolling summaries** (opt-in `reuse_kv_prefix` incremental prefill plus token-budgeted deterministic rolling digests when older turns are trimmed).
 - **Interactive chat commands** (`/think`, `/mode`, `/system`, `/reset`, `/clear`, `/history`, `/save`, `/load`, `/bench`, `/info`, `/status`, `/models`, `/model`, `/backend`).
-- **Separation of interactive vs. benchmark config** (`.hydroxl/config.toml` keeps `[runtime]` configured for chat — `chat_mode="auto"`, `temperature=0.6`, `top_p=0.9`, `top_k=20`, `repeat_penalty=1.05`, `max_tokens=1024` — while `[benchmark]` remains strictly greedy/raw).
+- **Separation of interactive vs. benchmark config** (`.hydroxl/config.toml` keeps `[runtime]` configured for chat — `chat_mode="auto"`, `temperature=0.6`, `top_p=0.9`, `top_k=20`, `repeat_penalty=1.05`, `max_tokens="unlimited"` — while `[benchmark]` remains strictly greedy/raw).
 
 #### Reproducibility
 

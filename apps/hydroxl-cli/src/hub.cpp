@@ -326,7 +326,7 @@ int runModelCompatibility(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
     if (looksLikeRepository(target)) return runRepositoryReport(target, cmd.json);
     if (const ModelLookup found = findModel(cfg, target); found.paths.size() == 1) target = found.paths[0];
 
-    const uint32_t ctx = static_cast<uint32_t>(cmd.n_ctx > 0 ? cmd.n_ctx : cfg.context_length);
+    const uint32_t ctx = static_cast<uint32_t>(cmd.n_ctx > 0 ? cmd.n_ctx : cfg.context_length > 0 ? cfg.context_length : kSmallestContext);
     agr::compat::ValidateOptions opt;
     opt.requested_ctx = ctx;
     const auto rep = agr::compat::validateModelFile(target, opt);

@@ -32,6 +32,7 @@ public:
         double   gpu_ms = 0.0;            ///< GPU time, including waiting for the CPU
         double   serve_ms = 0.0;          ///< CPU time from a layer's scores to its experts being ready
         double   encode_ms = 0.0;
+        uint64_t memory_recoveries = 0;   ///< Times the GPU was out of memory and the run went on with fewer experts in memory
     };
 
     GatedDeltaMetal();
@@ -43,7 +44,8 @@ public:
     /// `expert_budget` bytes. `model` must outlive this object.
     bool init(HydroXLModel& model, uint32_t max_seq, uint64_t expert_budget, std::string& error);
 
-    /// Same contract as GatedDeltaGraph::run. `every` allows at most kMaxEvery tokens.
+    /// Same contract as GatedDeltaGraph::run. `every` allows at most kMaxEvery tokens. If the GPU runs out of memory,
+    /// this gives part of the experts back, rebuilds the state and tries again, a few times at most.
     static constexpr uint32_t kMaxEvery = 8;
     bool run(const uint32_t* tokens, uint32_t count, uint32_t pos_start, std::vector<float>& logits,
              bool compute_logits, std::string& error, bool every = false);

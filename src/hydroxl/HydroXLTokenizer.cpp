@@ -237,6 +237,8 @@ bool HydroXLTokenizer::loadFromGGUF(GGUFLoader& gguf) {
                                                  static_cast<uint32_t>(TOKEN_INVALID)));
     eot_id_ = static_cast<TokenID>(gguf.kvUInt32("tokenizer.ggml.eot_token_id",
                                                  static_cast<uint32_t>(TOKEN_INVALID)));
+    eom_id_ = static_cast<TokenID>(gguf.kvUInt32("tokenizer.ggml.eom_token_id",
+                                                 static_cast<uint32_t>(TOKEN_INVALID)));
     unk_id_ = static_cast<TokenID>(gguf.kvUInt32("tokenizer.ggml.unknown_token_id",
                                                  static_cast<uint32_t>(TOKEN_INVALID)));
     if (auto* v = gguf.kv("tokenizer.ggml.add_bos_token")) {
@@ -251,15 +253,14 @@ bool HydroXLTokenizer::loadFromGGUF(GGUFLoader& gguf) {
 void HydroXLTokenizer::buildSpecialTables() {
     special_pieces_.clear();
     eog_ids_.clear();
-    static const char* const kEogTexts[] = {
-        "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<end_of_turn>", "</s>",
-        "<|end|>", "<|eom_id|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
-        "<|end_of_text|>", "<｜end▁of▁sentence｜>"
+    // The same tokens as in llama.cpp (llama-vocab.cpp), so that a model ends its reply alike on every backend.
+    // They count whatever their type is: Qwen3, for one, has a "</s>" that is marked as ordinary text.
+    static const std::unordered_set<std::string> kEogTexts = {
+        "<|eot_id|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>", "<|calls|>", "<end_of_turn>",
+        "<|endoftext|>", "</s>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]", "[EOS]", "<|end_of_text|>",
+        "<end_of_utterance>", "<eos>", "<turn|>", "<|tool_response>", "<｜end▁of▁sentence｜>"
     };
-    static const char* const kEogOverrideTexts[] = {
-        "</s>", "<|endoftext|>", "<|im_end|>", "<|eot_id|>", "<end_of_turn>",
-        "<|end_of_text|>", "<｜end▁of▁sentence｜>"
-    };
+    static const std::unordered_set<std::string> kEogControlTexts = {"<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"};
     for (size_t i = 0; i < vocab_.size(); ++i) {
         const std::string& t = vocab_[i];
         const int type = (i < token_type_.size()) ? token_type_[i] : 1;
@@ -272,31 +273,27 @@ void HydroXLTokenizer::buildSpecialTables() {
         } else if (is_bracket_marker) {
             special_pieces_.emplace_back(t, static_cast<TokenID>(i));
         }
-        bool added_eog = false;
-        if (type == 3 || type == 4) {
-            for (const char* e : kEogTexts) {
-                if (t == e) {
-                    eog_ids_.insert(static_cast<TokenID>(i));
-                    added_eog = true;
-                    break;
-                }
-            }
-        }
-        // Match llama.cpp override for control-looking EOG tokens mis-tagged as normal
-        // (e.g. Qwen3 128247 '</s>' has token_type=1 in GGUF).
-        if (!added_eog && is_marker) {
-            for (const char* e : kEogOverrideTexts) {
-                if (t == e) {
-                    eog_ids_.insert(static_cast<TokenID>(i));
-                    break;
-                }
-            }
+        if (t.size() <= 32 && (kEogTexts.count(t) || ((type == 3 || type == 4) && kEogControlTexts.count(t)))) {
+            eog_ids_.insert(static_cast<TokenID>(i));
         }
     }
     if (eos_id_ != TOKEN_INVALID) eog_ids_.insert(eos_id_);
     if (eot_id_ != TOKEN_INVALID) eog_ids_.insert(eot_id_);
+    if (eom_id_ != TOKEN_INVALID) eog_ids_.insert(eom_id_);
+    // Two formats where one of these is only a part of the reply; also as in llama.cpp.
+    const auto ends = [&](const char* t) { return eog_ids_.count(tokenToId(t)) != 0; };
+    if ((ends("<|return|>") && ends("<|call|>")) || (ends("<|flush|>") && (ends("<|call|>") || ends("<|calls|>")))) {
+        eog_ids_.erase(tokenToId("<|end|>"));
+    }
+    if (ends("<|tool_response>")) eog_ids_.erase(tokenToId("</s>"));
     std::stable_sort(special_pieces_.begin(), special_pieces_.end(),
                      [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+}
+
+TokenID HydroXLTokenizer::controlToken(const std::string& text) const {
+    const TokenID id = tokenToId(text);
+    const bool control = id >= 0 && static_cast<size_t>(id) < token_type_.size() && token_type_[static_cast<size_t>(id)] == 3;
+    return control ? id : TOKEN_INVALID;
 }
 
 bool HydroXLTokenizer::isEndOfGeneration(TokenID id) const {

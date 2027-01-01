@@ -193,6 +193,10 @@ def _setup_signatures(lib):
     lib.ha_infer_stream.argtypes = [HaSession, ctypes.POINTER(HaInferParams), HaTokenCallback, ctypes.c_void_p]
     lib.ha_infer_stream.restype = ctypes.c_int
 
+    if hasattr(lib, "ha_session_last_finish_reason"):
+        lib.ha_session_last_finish_reason.argtypes = [HaSession]
+        lib.ha_session_last_finish_reason.restype = ctypes.c_char_p
+
     # Backends
     lib.ha_backend_count.argtypes = [HaRuntime]
     lib.ha_backend_count.restype = ctypes.c_int
@@ -429,6 +433,9 @@ class Session:
             "tokens_per_second": float(res.tokens_per_second),
             "gpu_used": bool(res.gpu_used),
             "backend_used": res.backend_used.decode("utf-8") if res.backend_used else "",
+            # "eos" and "stop_sequence" are complete replies, anything else was cut off
+            "finish_reason": lib.ha_session_last_finish_reason(self._handle).decode("utf-8")
+                             if hasattr(lib, "ha_session_last_finish_reason") else "",
         })
 
     def infer_stream(self, prompt: Optional[str] = None,

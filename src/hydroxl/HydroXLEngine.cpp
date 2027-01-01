@@ -228,7 +228,7 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
         effective_limit = static_cast<uint32_t>(ctx.n_ctx);
     }
 
-    if (prompt_tokens.size() > effective_limit) {
+    if (prompt_tokens.size() >= effective_limit) {
         result.success = false;
         result.error   = "Prompt exceeds max_seq_len";
         last_error_    = EngineError::make(EngineErrorKind::INVALID_REQUEST, result.error);
@@ -293,11 +293,8 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
     bool stop_hit = false;
 
     std::vector<hydroxl::TokenID> generated_tokens;
-    int max_new = ctx.max_tokens;
-    if (max_new <= 0) max_new = 256;
-    max_new = std::clamp(max_new,
-                         generation::BudgetLimits::kMinOutputTokens,
-                         generation::BudgetLimits::kMaxOutputTokens);
+    const int max_new = generation::replyRoom(ctx.max_tokens != 0 ? ctx.max_tokens : 256, static_cast<int>(prompt_tokens.size()),
+                                              static_cast<int>(effective_limit)).tokens;
 
     std::string output_text;
     std::string utf8_pending;
@@ -310,15 +307,18 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
             last_error_    = EngineError::make(EngineErrorKind::CANCELLED, result.error);
             return result;
         }
-        if (pos >= effective_limit) break;
-
         // Sample next token
         hydroxl::TokenID next_tok = sampler.sample(
             logits.data(),
             static_cast<uint32_t>(logits.size()),
             generated_tokens);
 
-        if (tokenizer_->isEndOfGeneration(next_tok) || next_tok == hydroxl::TOKEN_INVALID) break;
+        if (next_tok == hydroxl::TOKEN_INVALID) {
+            result.success = false;
+            result.error   = "Forward pass failed: the model returned no valid scores";
+            return result;
+        }
+        if (tokenizer_->isEndOfGeneration(next_tok)) break;
 
         generated_tokens.push_back(next_tok);
 

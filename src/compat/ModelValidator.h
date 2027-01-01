@@ -69,6 +69,8 @@ struct ValidationReport {
     /// MoE only: bytes that must stay resident when expert weights are paged (0 = not applicable).
     uint64_t estimated_hydroxl_min_bytes = 0;
     uint64_t estimated_llamacpp_bytes = 0;
+    /// Numbers in the KV cache per token of context. HydroXL CPU stores 4 bytes each, the others 2.
+    uint64_t kv_values_per_token = 0;
 
     bool hasErrors() const;
     /// First ERR issue whose scope is "file" or matches `scope` ("" = any scope).

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 
 namespace fs = std::filesystem;
@@ -157,8 +158,18 @@ bool HydroXLConfig::load(const std::string& root_dir, std::string* err_out) {
                 else if (key == "external_directories") external_dirs = parseStringArray(val);
             } else if (section == "runtime") {
                 if (key == "default_backend") default_backend = stripQuotes(val);
-                else if (key == "context_length") context_length = std::stoi(val);
-                else if (key == "max_tokens") max_tokens = std::stoi(val);
+                else if (key == "context_length" || key == "max_tokens") {
+                    // A limit that somebody set must not get lost without a word.
+                    const bool context = key == "context_length";
+                    const std::string v = stripQuotes(val);
+                    int n = 0;
+                    if (!agr::generation::parseTokenLimit(v, n)) {
+                        std::cerr << "Warning: " << config_path << ": " << key << " = " << val << " is neither a positive number nor "
+                                  << (context ? "\"auto\"" : "\"unlimited\"") << " and is ignored.\n";
+                    } else {
+                        (context ? context_length : max_tokens) = context ? std::max(n, 0) : n;
+                    }
+                }
                 else if (key == "temperature") temperature = std::stof(val);
                 else if (key == "top_p") top_p = std::stof(val);
                 else if (key == "top_k") top_k = std::stoi(val);
@@ -208,8 +219,8 @@ bool HydroXLConfig::save(std::string* err_out) const {
         << "external_directories = " << formatArray(external_dirs) << "\n\n"
         << "[runtime]\n"
         << "default_backend = \"" << default_backend << "\"\n"
-        << "context_length = " << context_length << "\n"
-        << "max_tokens = " << max_tokens << "\n"
+        << "context_length = " << (context_length > 0 ? std::to_string(context_length) : "\"auto\"") << "\n"
+        << "max_tokens = " << (max_tokens > 0 ? std::to_string(max_tokens) : "\"unlimited\"") << "\n"
         << "temperature = " << temperature << "\n"
         << "top_p = " << top_p << "\n"
         << "top_k = " << top_k << "\n"

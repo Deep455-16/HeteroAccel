@@ -98,6 +98,24 @@ int main() {
         AGR_CHECK(kr[0]==0.f && kr[1]==0.f);
     }
 
+    // ... everywhere, also in positions that truncate() gave up, for every head and layer
+    {   HydroXLKVCache c;
+        c.allocate(2, 3, 16, 2);
+        const float kv[6] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+        for (int round = 0; round < 2; ++round) {
+            for (uint32_t pos = 0; pos < (round == 0 ? 16u : 5u); ++pos) {
+                for (uint32_t l = 0; l < 2; ++l) AGR_CHECK(c.writeKV(l, pos, kv, kv));
+            }
+            c.truncate(2);
+            c.reset();
+            bool zero = c.currentSeqLen() == 0;
+            for (uint32_t l = 0; l < 2; ++l) {
+                for (size_t i = 0; i < 3u * 16u * 2u; ++i) zero = zero && c.kLayer(l)[i] == 0.f && c.vLayer(l)[i] == 0.f;
+            }
+            AGR_CHECK(zero);
+        }
+    }
+
     // Bad layer index → null
     {   HydroXLKVCache c;
         c.allocate(2, 1, 4, 2);

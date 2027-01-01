@@ -2,6 +2,8 @@
 // Portable TOML configuration loader/saver for HydroXL CLI (.hydroxl/config.toml).
 #pragma once
 
+#include "generation/Completion.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -20,8 +22,8 @@ struct HydroXLConfig {
 
     // [runtime]
     std::string default_backend = "metal";
-    int context_length = 2048;
-    int max_tokens = 1024;
+    int context_length = 0;     // 0 = "auto": as much as the model and this machine's memory allow, see automaticContext()
+    int max_tokens = agr::generation::kUntilDone;  // "unlimited": the model ends its answers itself
     float temperature = 0.6f;
     float top_p = 0.9f;
     int top_k = 20;

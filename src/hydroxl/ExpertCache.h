@@ -100,6 +100,10 @@ public:
     /// guesses would only displace it.
     bool prefetchWorthwhile() const { return prefetch_helps_ && prefetch_needed_; }
 
+    /// Frees half of the arena, but keeps room for one layer, and does not grow again for `hold` tokens and some more: the
+    /// device had no room for it. Call with nothing pinned and the device idle. Returns the bytes freed.
+    uint64_t giveBack(uint32_t hold);
+
     /// Call once per forward pass: reacts to memory pressure.
     void tick(uint32_t tokens);
 

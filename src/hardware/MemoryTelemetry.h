@@ -25,6 +25,10 @@ inline const char* memoryPressureToString(SystemMemoryPressure p) noexcept {
     return "UNKNOWN";
 }
 
+/// What the user reads when the GPU has no room for a model's work, even after waiting and giving memory back.
+inline constexpr const char* kGpuOutOfMemory =
+    "the GPU is out of memory. Another program is probably using a lot of it, for example a second model: close it and try again";
+
 struct SystemMemorySnapshot {
     uint64_t total_physical_bytes = 0;
     uint64_t available_reclaimable_bytes = 0;
@@ -118,6 +122,11 @@ public:
     static void clearSimulatedAvailableBytesForTesting();
     /// Adds to what captureProcess() reports as decompressed. Pass 0 to stop.
     static void setSimulatedDecompressedBytesForTesting(uint64_t bytes);
+    /// After `skip` more command buffers, the next `count` are treated as failed for lack of GPU memory. They did run, so
+    /// whatever they changed has to be undone. Pass 0, 0 to stop.
+    static void setSimulatedGpuMemoryFailuresForTesting(uint32_t skip, uint32_t count);
+    /// For the GPU engines: whether the command buffer just finished is one of those.
+    static bool takeSimulatedGpuMemoryFailure();
 };
 
 } // namespace agr

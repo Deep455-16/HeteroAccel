@@ -380,7 +380,7 @@ bool needsNewPrompts(const DiscoveredModel& m) {
 
 Choice chooseModel(const HydroXLConfig& cfg, const ParsedCommand& cmd, const std::string& purpose, InstalledModel& out, bool* listed) {
     if (listed) *listed = false;
-    const int n_ctx = cmd.n_ctx > 0 ? cmd.n_ctx : cmd.command == "bench" ? cfg.bench_context_length : cfg.context_length;
+    const int n_ctx = cmd.n_ctx > 0 ? cmd.n_ctx : cmd.command == "bench" ? cfg.bench_context_length : cfg.context_length > 0 ? cfg.context_length : kSmallestContext;
     if (cmd.positional.size() + (cmd.model.empty() ? 0 : 1) > 1) {
         fail("name one model. A name or path with spaces needs quotes.");
         return Choice::FAILED;

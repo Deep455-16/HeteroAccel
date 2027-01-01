@@ -290,7 +290,9 @@ add_library(agr_generation STATIC
     src/generation/ConversationManager.cpp
     src/generation/Calculator.cpp
     src/generation/MathText.cpp
+    src/generation/Completion.cpp
     src/generation/LoopGuard.cpp
+    src/generation/RepetitionFilter.cpp
 )
 
 target_include_directories(agr_generation PUBLIC
@@ -826,6 +828,7 @@ set(ORCHESTRATION_SRCS
     src/orchestration/MultiGpuPlanner.cpp
     src/orchestration/OrchestratorInit.cpp
     src/orchestration/PerfProfile.cpp
+    src/orchestration/ResponseGenerator.cpp
 )
 
 add_library(agr_orchestration STATIC

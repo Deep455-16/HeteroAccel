@@ -42,6 +42,8 @@ public:
     std::string backend_id() const override { return backend_id_; }
     bool is_ready() const override;
     std::string loaded_model_path() const override;
+    int context_size() const override;
+    int count_tokens(const std::string& text, bool parse_special) const override;
 
     // Diagnostics for reporting.
     std::string device_name() const;

@@ -8,8 +8,10 @@ external_directories = []
 
 [runtime]
 default_backend = "metal"
-context_length = 2048
-max_tokens = 1024
+# "auto": up to 8192 tokens, as the model and the free memory allow; or a number
+context_length = "auto"
+# "unlimited": the model ends its answers itself; or a number of tokens
+max_tokens = "unlimited"
 temperature = 0.6
 top_p = 0.9
 top_k = 20

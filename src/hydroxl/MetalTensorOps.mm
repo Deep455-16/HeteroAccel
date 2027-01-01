@@ -3,6 +3,7 @@
 // residency binding, batched prefill, parallel fused MoE decode, GPU argmax,
 // and trustworthy operation-level execution telemetry.
 #include "hydroxl/MetalTensorOps.h"
+#include "hydroxl/MetalError.h"
 #include "hydroxl/MetalMatrixUnits.h"
 #include "hydroxl/MetalProjections.h"
 #include "hydroxl/HydroXLDequant.h"
@@ -698,6 +699,24 @@ inline float dequant_elem_at(uint qtype, device const uchar* row_ptr, uint k) {
         uint low4 = (q_grp >= 2u) ? (qlv >> 4) : (qlv & 0xFu);
         uint hi2  = (qhv >> (q_grp * 2u)) & 3u;
         return d * float(scv) * float(int(low4 | (hi2 << 4)) - 32);
+    }
+    if (qtype == 3u || qtype == 6u || qtype == 7u) { // Q4_1, Q5_0, Q5_1
+        uint b = k >> 5, j = k & 31u;
+        device const uchar* blk = row_ptr + ulong(b) * (qtype == 3u ? 20ul : qtype == 6u ? 22ul : 24ul);
+        uint at = qtype == 6u ? 2u : 4u;                       // after the scale and, except for Q5_0, the minimum
+        uint high = qtype == 3u ? 0u : ((read_u32(blk + at) >> j) & 1u) << 4;
+        uchar bv = blk[at + (qtype == 3u ? 0u : 4u) + (j & 15u)];
+        uint q = ((j < 16u) ? (bv & 0xFu) : (bv >> 4)) | high;
+        return qtype == 6u ? read_f16(blk) * float(int(q) - 16) : read_f16(blk) * float(q) + read_f16(blk + 2u);
+    }
+    if (qtype == 10u || qtype == 11u) { // Q2_K, Q3_K
+        uint b = k >> 8, r = k & 255u, n_half = r >> 7, pair = (r & 127u) >> 5, l = r & 31u, is = r >> 4;
+        device const uchar* blk = row_ptr + ulong(b) * (qtype == 10u ? 84ul : 110ul);
+        uint low2 = (blk[(qtype == 10u ? 16u : 32u) + n_half * 32u + l] >> (pair * 2u)) & 3u;
+        if (qtype == 10u) return read_f16(blk + 80u) * float(blk[is] & 0xFu) * float(low2) - read_f16(blk + 82u) * float(blk[is] >> 4);
+        uint sc = ((blk[96u + (is & 7u)] >> (is < 8u ? 0u : 4u)) & 0xFu) | (((blk[104u + (is & 3u)] >> (2u * (is >> 2))) & 3u) << 4);
+        int q = int(low2) - ((blk[l] & (1u << (n_half * 4u + pair))) ? 0 : 4);
+        return read_f16(blk + 108u) * float(int(sc) - 32) * float(q);
     }
     return 0.0f;
 }
@@ -6555,8 +6574,10 @@ struct MetalTensorOps::Impl {
         telemetryActiveQuants.push_back(qname);
     }
 
+    bool outOfMemory = false;  ///< Why the last failed pass failed
     bool commitAndWait(id<MTLCommandBuffer> cmd, bool is_prefill, double host_encode_ms,
                        double* out_gpu_ms = nullptr, double* out_wait_ms = nullptr) {
+        outOfMemory = false;
         auto t_wait0 = std::chrono::steady_clock::now();
         [cmd commit];
         [cmd waitUntilCompleted];
@@ -6580,13 +6601,7 @@ struct MetalTensorOps::Impl {
         if (out_gpu_ms)  *out_gpu_ms = gpu_ms;
         if (out_wait_ms) *out_wait_ms = overhead_ms;
 
-        if ([cmd status] != MTLCommandBufferStatusCompleted) {
-            NSError* err = [cmd error];
-            lastErr = std::string("Metal command buffer error: ") +
-                      (err ? std::string([[err localizedDescription] UTF8String]) : "unknown");
-            return false;
-        }
-        return true;
+        return commandBufferSucceeded(cmd, lastErr, outOfMemory);
     }
 
     F32Binding resolveF32(const std::string& name) const {
@@ -7272,6 +7287,7 @@ bool MetalTensorOps::initialize(std::string& error_out) {
 
 bool MetalTensorOps::isReady() const { return impl_->ready; }
 std::string MetalTensorOps::lastError() const { return impl_->lastErr; }
+bool MetalTensorOps::ranOutOfMemory() const { return impl_->outOfMemory; }
 const std::string& MetalTensorOps::deviceName() const { return impl_->deviceNameStr; }
 bool MetalTensorOps::isUnifiedMemory() const { return impl_->unifiedMemory; }
 
@@ -7929,6 +7945,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                      GpuSampleFilter* sample_filter, bool greedy_continues) {
     @autoreleasepool {
         if (sample_filter) sample_filter->clearOutputs();
+        impl_->outOfMemory = false;
         if (!impl_->ready || !impl_->statePrepared || pos >= impl_->stateMaxSeq) {
             impl_->lastErr = "forwardTokenGpu precondition failed (not prepared or pos out of bounds)";
             return false;
@@ -8602,10 +8619,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             [last waitUntilCompleted];
             const double wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wait0).count();
             for (id<MTLCommandBuffer> done : {first, last}) {
-                if (done != nil && [done status] != MTLCommandBufferStatusCompleted) {
-                    NSError* err = [done error];
-                    impl_->lastErr = std::string("Metal command buffer error: ") +
-                                     (err ? std::string([[err localizedDescription] UTF8String]) : "unknown");
+                if (done != nil && !commandBufferSucceeded(done, impl_->lastErr, impl_->outOfMemory)) {
                     impl_->dropAhead();
                     return false;
                 }
@@ -9130,6 +9144,7 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                      GpuSampleFilter* sample_filter) {
     @autoreleasepool {
         if (sample_filter) sample_filter->clearOutputs();
+        impl_->outOfMemory = false;
         if (!impl_->ready || !impl_->statePrepared || !token_ids || n_tokens == 0) {
             impl_->lastErr = "forwardBatchGpu precondition failed";
             return false;

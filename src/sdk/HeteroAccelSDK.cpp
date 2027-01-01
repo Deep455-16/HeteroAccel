@@ -84,6 +84,7 @@ struct HaSession_ {
     std::string last_output_text;
     std::vector<int> last_output_token_ids;
     std::string last_backend_used;
+    std::string last_finish_reason;
     std::string last_error_message;
     std::string last_telemetry_report;
     std::string last_query_category;
@@ -436,9 +437,7 @@ HaResult ha_infer(HaSession session, const HaInferParams* params) {
 
     try {
         agr::orchestration::InferenceRequest req;
-        req.max_new_tokens = (params->max_new_tokens > 0)
-                                 ? std::min(params->max_new_tokens, agr::generation::BudgetLimits::kMaxOutputTokens)
-                                 : 16;
+        req.max_new_tokens = params->max_new_tokens != 0 ? params->max_new_tokens : 16;
         req.temperature = params->temperature;
         req.top_p = (params->top_p > 0.0f) ? params->top_p : 0.95f;
         req.stream = false;
@@ -456,6 +455,7 @@ HaResult ha_infer(HaSession session, const HaInferParams* params) {
         agr::orchestration::InferenceResult inf_res = session->engine->run(req);
 
         session->last_backend_used = inf_res.backend_used;
+        session->last_finish_reason = inf_res.finish_reason;
         if (!inf_res.success) {
             session->last_error_message = inf_res.error.empty() ? "Inference run failed" : inf_res.error;
             session->last_output_text.clear();
@@ -547,9 +547,7 @@ HaError ha_infer_stream(HaSession session, const HaInferParams* params,
 
     try {
         agr::orchestration::InferenceRequest req;
-        req.max_new_tokens = (params->max_new_tokens > 0)
-                                 ? std::min(params->max_new_tokens, agr::generation::BudgetLimits::kMaxOutputTokens)
-                                 : 16;
+        req.max_new_tokens = params->max_new_tokens != 0 ? params->max_new_tokens : 16;
         req.temperature = params->temperature;
         req.top_p = (params->top_p > 0.0f) ? params->top_p : 0.95f;
         req.stream = true;
@@ -580,6 +578,7 @@ HaError ha_infer_stream(HaSession session, const HaInferParams* params,
             }, inf_res);
 
             session->last_backend_used = inf_res.backend_used;
+            session->last_finish_reason = inf_res.finish_reason;
             session->last_output_text = std::move(inf_res.output_text);
             session->last_output_token_ids = std::move(inf_res.output_token_ids);
             session->last_transparency = inf_res.transparency;
@@ -627,6 +626,7 @@ HaError ha_infer_stream(HaSession session, const HaInferParams* params,
         // Fallback: post-hoc simulated streaming for engines that don't support native streaming
         agr::orchestration::InferenceResult inf_res = session->engine->run(req);
         session->last_backend_used = inf_res.backend_used;
+        session->last_finish_reason = inf_res.finish_reason;
         if (!inf_res.success) {
             session->last_error_message = inf_res.error.empty() ? "Inference run failed" : inf_res.error;
             return HA_ERR_INFERENCE;
@@ -1154,7 +1154,7 @@ HaError ha_infer_stream_ex(HaSession session,
         std::vector<std::string> extra_stops;
         const std::string arch = session->model ? session->model->arch : "";
         req.prompt = formatPromptEx(arch, params, parse_special, extra_stops);
-        req.max_new_tokens = params->max_tokens > 0 ? params->max_tokens : 64;
+        req.max_new_tokens = params->max_tokens != 0 ? params->max_tokens : 64;
         req.temperature = params->temperature;
         req.top_p = params->top_p > 0.0f ? params->top_p : 0.95f;
         req.repeat_penalty = params->repeat_penalty > 0.0f ? params->repeat_penalty : 1.0f;
@@ -1182,6 +1182,7 @@ HaError ha_infer_stream_ex(HaSession session,
         }
 
         session->last_backend_used = inf_res.backend_used;
+        session->last_finish_reason = inf_res.finish_reason;
         session->last_transparency = inf_res.transparency;
         if (!ok || !inf_res.success) {
             session->last_error_message = inf_res.error.empty() ? "Inference failed" : inf_res.error;
@@ -1235,6 +1236,10 @@ HaResult ha_infer_ex(HaSession session, const HaInferParamsEx* params) {
     HaResult res = {};
     ha_infer_stream_ex(session, params, nullptr, nullptr, &res);
     return res;
+}
+
+const char* ha_session_last_finish_reason(HaSession session) {
+    return session ? session->last_finish_reason.c_str() : "";
 }
 
 HaError ha_session_last_telemetry(HaSession session,

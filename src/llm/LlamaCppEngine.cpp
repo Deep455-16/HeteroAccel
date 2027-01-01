@@ -186,7 +186,7 @@ bool LlamaCppEngine::initialize(const LlmConfig& config) {
     // Validate configuration
     if (config_.n_ctx <= 0) config_.n_ctx = 2048;
     if (config_.n_batch <= 0) config_.n_batch = 512;
-    if (config_.max_new_tokens <= 0) config_.max_new_tokens = 256;
+    if (config_.max_new_tokens == 0) config_.max_new_tokens = 256;
 
     // Validate model path
     if (config_.model_path.empty()) {
@@ -464,8 +464,14 @@ void LlamaCppEngine::runDecode(std::vector<int32_t>& tokens, LlmResult& result,
             int n_eval = std::min(n_batch, static_cast<int>(tokens.size()) - i);
             llama_batch batch = llama_batch_get_one(tokens.data() + i, n_eval);
 
+            if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+                result.error = "Generation cancelled";
+                result.finish_reason = generation::finish::kCancelled;
+                return;
+            }
             int ret = llama_decode(ctx_, batch);
             if (ret != 0) {
+                result.finish_reason = ret == 1 ? generation::finish::kContextLimit : generation::finish::kError;
                 result.error = "llama_decode failed during prompt evaluation (ret=" +
                                std::to_string(ret) + ", chunk starting at " + std::to_string(i) + ")";
                 return;
@@ -500,12 +506,22 @@ void LlamaCppEngine::runDecode(std::vector<int32_t>& tokens, LlmResult& result,
 
     // Phase 33: wall-clock budget, stop sequences, real streaming, finish reason.
     generation::Deadline deadline(config_.time_budget_ms);
-    generation::StopSequenceFilter stop_filter(config_.stop_sequences);
-    std::string finish_reason = generation::finish::kMaxTokens;
+    const generation::ReplyRoom room = generation::replyRoom(config_.max_new_tokens, static_cast<int>(tokens.size()), config_.n_ctx);
+    // Stop sequences that are control tokens: their text never shows up in the reply. "</s>" may also be HTML.
+    std::vector<std::string> stop_texts = config_.stop_sequences;
+    std::vector<llama_token> stop_tokens;
+    for (const auto& s : config_.stop_sequences) {
+        llama_token id[2];
+        const int n = llama_tokenize(vocab, s.c_str(), static_cast<int32_t>(s.size()), id, 2, false, true);
+        if (n == 1 && (llama_vocab_get_attr(vocab, id[0]) & LLAMA_TOKEN_ATTR_CONTROL)) stop_tokens.push_back(id[0]);
+    }
+    if (!stop_tokens.empty()) stop_texts.erase(std::remove(stop_texts.begin(), stop_texts.end(), "</s>"), stop_texts.end());
+    generation::StopSequenceFilter stop_filter(std::move(stop_texts));
+    std::string finish_reason = room.reason;
     std::string utf8_pending;
     bool stop_hit = false;
     bool stream_cancelled = false;
-    bool cancelled = false;
+    bool cancelled = false, failed = false;
     TokenStreamCallback stream_cb = std::move(stream_cb_);
     stream_cb_ = nullptr;
     auto emit = [&](const std::string& text, int tok_id) {
@@ -517,7 +533,7 @@ void LlamaCppEngine::runDecode(std::vector<int32_t>& tokens, LlmResult& result,
     double t_gen_start = nowMs();
     int n_generated = 0;
 
-    for (int i = 0; i < config_.max_new_tokens; ++i) {
+    for (int i = 0; i < room.tokens; ++i) {
         if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
             result.error = "Generation cancelled";
             finish_reason = generation::finish::kCancelled;
@@ -534,6 +550,10 @@ void LlamaCppEngine::runDecode(std::vector<int32_t>& tokens, LlmResult& result,
         // End-of-generation token?
         if (llama_vocab_is_eog(vocab, new_token)) {
             finish_reason = generation::finish::kEos;
+            break;
+        }
+        if (std::find(stop_tokens.begin(), stop_tokens.end(), new_token) != stop_tokens.end()) {
+            finish_reason = generation::finish::kStopSequence;
             break;
         }
 
@@ -567,17 +587,15 @@ void LlamaCppEngine::runDecode(std::vector<int32_t>& tokens, LlmResult& result,
 
         // Advance context: single-token decode
         llama_pos current_pos = static_cast<llama_pos>(tokens.size() + i);
-        if (current_pos >= config_.n_ctx) {
-            // Context limit reached
-            finish_reason = generation::finish::kContextLimit;
-            break;
-        }
+        if (current_pos >= config_.n_ctx) break;  // the last token the context allows
 
         llama_batch next = llama_batch_get_one(&new_token, 1);
         int ret = llama_decode(ctx_, next);
         if (ret != 0) {
-            // Treat as soft stop (context may be full)
-            finish_reason = generation::finish::kContextLimit;
+            // 1: no room in the KV cache. Anything else is an error and must not pass for a finished reply.
+            failed = ret != 1;
+            finish_reason = failed ? generation::finish::kError : generation::finish::kContextLimit;
+            if (failed) result.error = "llama_decode failed during generation (ret=" + std::to_string(ret) + ")";
             break;
         }
 
@@ -609,7 +627,7 @@ void LlamaCppEngine::runDecode(std::vector<int32_t>& tokens, LlmResult& result,
     result.tokens_per_sec = (result.generation_ms > 0.0)
                                 ? (n_generated / (result.generation_ms / 1000.0))
                                 : 0.0;
-    result.success = !cancelled;
+    result.success = !cancelled && !failed;
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +667,11 @@ LlmResult LlamaCppEngine::infer(const std::string& prompt, std::atomic<bool>* ca
     }
     tokens.resize(static_cast<size_t>(n_prompt));
     result.prompt_tokens = n_prompt;
+    if (n_prompt >= config_.n_ctx) {
+        result.error = "Prompt (" + std::to_string(n_prompt) + " tokens) does not fit the context window (" + std::to_string(config_.n_ctx) + ")";
+        result.finish_reason = generation::finish::kContextLimit;
+        return result;
+    }
 
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
         result.error = "Cancelled before evaluation";
@@ -673,6 +696,8 @@ LlmResult LlamaCppEngine::inferTokens(const std::vector<int>& prompt_ids,
     }
     if (static_cast<int>(prompt_ids.size()) >= config_.n_ctx) {
         result.error = "Prompt (" + std::to_string(prompt_ids.size()) + " tokens) does not fit the context window (" + std::to_string(config_.n_ctx) + ")";
+        result.prompt_tokens = static_cast<int>(prompt_ids.size());
+        result.finish_reason = generation::finish::kContextLimit;
         return result;
     }
     const llama_vocab* vocab = llama_model_get_vocab(model_);
@@ -690,6 +715,13 @@ LlmResult LlamaCppEngine::inferTokens(const std::vector<int>& prompt_ids,
     result.prompt_tokens = static_cast<int>(tokens.size());
     runDecode(tokens, result, cancel_flag);
     return result;
+}
+
+int LlamaCppEngine::countTokens(const std::string& text, bool parse_special) const {
+    if (!initialized_) return -1;
+    // Without a buffer the result is the number of tokens, negated.
+    const int n = llama_tokenize(llama_model_get_vocab(model_), text.c_str(), static_cast<int32_t>(text.size()), nullptr, 0, true, parse_special);
+    return n < 0 ? -n : n;
 }
 
 // ---------------------------------------------------------------------------

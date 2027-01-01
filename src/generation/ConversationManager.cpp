@@ -1,5 +1,6 @@
 // src/generation/ConversationManager.cpp
 #include "generation/ConversationManager.h"
+#include "generation/GenerationBudget.h"
 #include "generation/PromptTemplates.h"
 #include "generation/ReasoningParser.h"
 
@@ -88,11 +89,13 @@ void ConversationManager::rollbackLastUserMessage() {
 void ConversationManager::reset() {
     turns_.clear();
     evicted_summary_.clear();
+    evicted_ = 0;
 }
 
 void ConversationManager::setHistory(const std::vector<ChatMessage>& messages) {
     turns_.clear();
     evicted_summary_.clear();
+    evicted_ = 0;
     turns_.reserve(messages.size());
     for (const auto& m : messages) {
         if (m.role == "assistant") {
@@ -104,37 +107,41 @@ void ConversationManager::setHistory(const std::vector<ChatMessage>& messages) {
     }
 }
 
-std::string ConversationManager::condenseTurns(const std::vector<ChatMessage>& evicted) {
-    if (evicted.empty()) return "";
-    // Deterministic compact bullet digest (zero extra model inference calls).
-    constexpr size_t kMaxSnippet = 100;
-    constexpr size_t kMaxBullets = 12;
-    size_t start = evicted.size() > kMaxBullets ? evicted.size() - kMaxBullets : 0;
-    std::ostringstream oss;
-    for (size_t i = start; i < evicted.size(); ++i) {
+std::string ConversationManager::condenseTurns(const std::vector<ChatMessage>& evicted, size_t max_chars, size_t tail_chars) {
+    // Deterministic compact bullet digest (zero extra model inference calls), newest turns first in line for the room.
+    // What the user said weighs more than how it was answered.
+    std::string out;
+    size_t i = evicted.size();
+    if (i > 0 && evicted[i - 1].role == "assistant" && evicted[i - 1].content.size() > tail_chars) {
+        const std::string& answer = evicted[--i].content;
+        size_t from = answer.size() - tail_chars;
+        const size_t word = answer.find_first_of(" \n", from);
+        if (word != std::string::npos && word < from + 40) from = word + 1;
+        while (from < answer.size() && (static_cast<unsigned char>(answer[from]) & 0xC0) == 0x80) ++from;
+        out = "- Assistant, a long answer that ended with: ..." + trimCopy(answer.substr(from));
+        max_chars += out.size();
+    }
+    while (i-- > 0) {
+        const bool assistant = evicted[i].role == "assistant";
+        const size_t limit = assistant ? 100 : 240;
         std::string flat;
-        flat.reserve(std::min(evicted[i].content.size(), kMaxSnippet + 8));
-        bool last_sp = false;
         for (char c : evicted[i].content) {
-            if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
-                if (!last_sp && !flat.empty()) {
-                    flat.push_back(' ');
-                    last_sp = true;
-                }
-            } else {
-                flat.push_back(c);
-                last_sp = false;
-            }
-            if (flat.size() >= kMaxSnippet) break;
+            const bool space = c == '\n' || c == '\r' || c == '\t' || c == ' ';
+            if (!space) flat += c;
+            else if (!flat.empty() && flat.back() != ' ') flat += ' ';
+            if (flat.size() > limit) break;
+        }
+        const bool cut = flat.size() > limit;
+        if (cut) {
+            flat.resize(limit);
+            trimIncompleteUtf8Tail(flat);
         }
         flat = trimCopy(flat);
         if (flat.empty()) continue;
-        if (evicted[i].content.size() > kMaxSnippet) flat += "...";
-        oss << "- " << (evicted[i].role == "assistant" ? "Assistant" : "User")
-            << ": " << flat << "\n";
+        flat = std::string(assistant ? "- Assistant: " : "- User: ") + flat + (cut ? "..." : "");
+        if (out.size() + flat.size() > max_chars) break;
+        out = flat + (out.empty() ? "" : "\n") + out;
     }
-    std::string out = oss.str();
-    if (!out.empty() && out.back() == '\n') out.pop_back();
     return out;
 }
 
@@ -146,51 +153,50 @@ int ConversationManager::countTokens(const std::string& text, const TokenCounter
     return estimateTokens(text);
 }
 
-PreparedTurn ConversationManager::buildTurnPrompt(bool enable_thinking,
-                                                  TokenCounterFn counter) const {
+int ConversationManager::promptBudget() const {
+    const int context = config_.context_tokens;
+    const int reply = config_.max_output_tokens > 0 ? std::min(config_.max_output_tokens, context / 2) : std::min(context / 4, 2048);
+    return std::max(64, context - reply - config_.safety_margin_tokens);
+}
+
+PreparedTurn ConversationManager::buildTurnPrompt(bool enable_thinking, TokenCounterFn counter, const std::string& begun) {
+    const bool think = enable_thinking && begun.empty();
     PreparedTurn out;
     out.parse_special = profile_.parse_special;
-    out.starts_in_reasoning = startsInReasoning(profile_, enable_thinking);
+    out.starts_in_reasoning = startsInReasoning(profile_, think);
     out.stop_sequences = profile_.stop_sequences;
 
-    const int budget = std::max(
-        64, config_.context_tokens - config_.max_output_tokens - config_.safety_margin_tokens);
+    const int budget = promptBudget();
+    const std::string reply = sanitizeControlTokens(begun, nullptr);
+    const auto render = [&](size_t start, bool digest) {
+        const auto first = turns_.begin() + static_cast<std::ptrdiff_t>(start);
+        const std::string summary = digest ? condenseTurns({turns_.begin(), first}, static_cast<size_t>(std::clamp(budget / 2, 200, 2400)),
+                                                           static_cast<size_t>(std::clamp(budget, 200, 1600))) : "";
+        out.prompt = renderConversation(profile_, effectiveSystemPrompt(summary), {first, turns_.end()}, think) + reply;
+        out.estimated_prompt_tokens = countTokens(out.prompt, counter);
+    };
+    // An exchange is a question and what was answered.
+    const auto nextExchange = [&](size_t i) {
+        for (++i; i < turns_.size() && turns_[i].role != "user";) ++i;
+        return i;
+    };
 
-    // Try rendering full history first.
-    const std::string base_sys = effectiveSystemPrompt();
-    std::string rendered = renderConversation(profile_, base_sys, turns_, enable_thinking);
-    int tok_count = countTokens(rendered, counter);
-    if (tok_count <= budget || turns_.size() <= 1) {
-        out.prompt = std::move(rendered);
-        out.estimated_prompt_tokens = tok_count;
-        out.turns_evicted = 0;
-        return out;
+    size_t start = std::min(evicted_, turns_.empty() ? 0 : turns_.size() - 1);
+    const size_t before = start;
+    render(start, true);
+    // Once something has to go, make room for a few more turns, but keep the newest exchange if it fits.
+    while (out.estimated_prompt_tokens > (start == before ? budget : budget / 4 * 3)) {
+        const size_t next = nextExchange(start);
+        if (next >= turns_.size() || (out.estimated_prompt_tokens <= budget && nextExchange(next) >= turns_.size())) break;
+        start = next;
+        render(start, true);
     }
+    if (out.estimated_prompt_tokens > budget && start > 0) render(start, false);
 
-    // Evict oldest turns while keeping at least the latest user turn.
-    std::vector<ChatMessage> evicted;
-    std::vector<ChatMessage> kept = turns_;
-    while (kept.size() > 1) {
-        evicted.push_back(kept.front());
-        kept.erase(kept.begin());
-        const std::string digest = condenseTurns(evicted);
-        const std::string sys_with_digest = effectiveSystemPrompt(digest);
-        rendered = renderConversation(profile_, sys_with_digest, kept, enable_thinking);
-        tok_count = countTokens(rendered, counter);
-        if (tok_count <= budget) {
-            break;
-        }
-    }
-
-    // If still slightly over budget with a long digest, drop digest and keep newest turn(s).
-    if (tok_count > budget) {
-        rendered = renderConversation(profile_, effectiveSystemPrompt(""), kept, enable_thinking);
-        tok_count = countTokens(rendered, counter);
-    }
-
-    out.prompt = std::move(rendered);
-    out.estimated_prompt_tokens = tok_count;
-    out.turns_evicted = static_cast<int>(evicted.size());
+    evicted_ = start;
+    out.turns_evicted = static_cast<int>(start);
+    out.newly_evicted = static_cast<int>(start - before);
+    out.fits = out.estimated_prompt_tokens + std::min(64, config_.context_tokens / 8) <= config_.context_tokens;
     return out;
 }
 

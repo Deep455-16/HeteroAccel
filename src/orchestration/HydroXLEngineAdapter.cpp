@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -42,6 +43,40 @@ void collectRecentUniqueTokens(const std::vector<int>& generated,
             recent_out.push_back(tok);
         }
     }
+}
+
+bool contains(const std::vector<hydroxl::TokenID>& ids, hydroxl::TokenID id) {
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
+/// Stop sequences that are control tokens of this model. Their text never shows up in the reply, so they have to be
+/// recognized as tokens. Models that spell them out are still caught by the text, except for "</s>", which is HTML.
+std::vector<hydroxl::TokenID> stopTokens(const hydroxl::HydroXLTokenizer& tok, std::vector<std::string>& texts) {
+    std::vector<hydroxl::TokenID> ids;
+    for (const auto& t : texts) {
+        const hydroxl::TokenID id = tok.controlToken(t);
+        if (id != hydroxl::TOKEN_INVALID) ids.push_back(id);
+    }
+    if (!ids.empty()) texts.erase(std::remove(texts.begin(), texts.end(), "</s>"), texts.end());
+    return ids;
+}
+
+/// Nothing of the prompt is dropped to make room: that used to cost the system prompt without a word.
+bool doesNotFit(InferenceResult& res, uint32_t context) {
+    res.success = false;
+    res.error = "Prompt (" + std::to_string(res.prompt_tokens) + " tokens) does not fit the context window (" + std::to_string(context) + ")";
+    res.finish_reason = generation::finish::kContextLimit;
+    return false;
+}
+
+bool generationFailed(InferenceResult& res, const std::string& why, const std::vector<int>& ids, const std::string& text) {
+    res.success = false;
+    res.error = "Forward pass failed during generation: " + why;
+    res.finish_reason = generation::finish::kError;
+    res.output_token_ids = ids;
+    res.output_text = text;
+    res.output_tokens = static_cast<int>(ids.size());
+    return false;
 }
 
 void recordAuditOp(hydroxl::ExecutionTransparencyReport* trace_out,
@@ -260,17 +295,9 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
         prompt_tokens.push_back(1); // minimal token fallback
     }
 
-    int max_new_cap = req.max_new_tokens > 0 ? req.max_new_tokens : 16;
-    uint32_t max_seq = kv_cache_->maxSeqLen();
-    uint32_t max_prompt = (max_seq > static_cast<uint32_t>(max_new_cap + 2))
-                              ? (max_seq - static_cast<uint32_t>(max_new_cap + 2))
-                              : (max_seq > 1 ? max_seq - 1 : 1);
-    if (prompt_tokens.size() > max_prompt) {
-        prompt_tokens.erase(prompt_tokens.begin(),
-                            prompt_tokens.end() - static_cast<std::ptrdiff_t>(max_prompt));
-    }
-
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
+    const generation::ReplyRoom room = generation::replyRoom(req.max_new_tokens, res.prompt_tokens, static_cast<int>(kv_cache_->maxSeqLen()));
+    if (room.tokens <= 0) return doesNotFit(res, kv_cache_->maxSeqLen());
     size_t cpu_prefix_common = 0;
     if (req.reuse_kv_prefix && !kv_prefix_tokens_.empty() && prompt_tokens.size() > 1) {
         const size_t limit = std::min(kv_prefix_tokens_.size(), prompt_tokens.size() - 1);
@@ -323,6 +350,7 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
             kv_prefix_tokens_.clear();
             res.success = false;
             res.error = "Prefill failed: " + forward_pass_->lastError();
+            res.finish_reason = generation::finish::kError;
             return false;
         }
         pos += static_cast<uint32_t>(cnt);
@@ -405,10 +433,12 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     std::vector<hydroxl::TokenID> recent_tokens;
     std::string out_text;
     std::string utf8_pending;
-    int max_new = req.max_new_tokens > 0 ? req.max_new_tokens : 16;
+    const int max_new = room.tokens;
 
-    generation::StopSequenceFilter stop_filter(req.stop_sequences);
-    std::string finish_reason = generation::finish::kMaxTokens;
+    std::vector<std::string> stop_texts = req.stop_sequences;
+    const std::vector<hydroxl::TokenID> stop_tokens = stopTokens(*tokenizer_, stop_texts);
+    generation::StopSequenceFilter stop_filter(std::move(stop_texts));
+    std::string finish_reason = room.reason;
     bool stop_hit = false;
 
     auto t_gen_start = std::chrono::steady_clock::now();
@@ -449,10 +479,6 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
             finish_reason = generation::finish::kTimeBudget;
             break;
         }
-        if (pos >= kv_cache_->maxSeqLen()) {
-            finish_reason = generation::finish::kContextLimit;
-            break;
-        }
 
         if (sp.repeat_penalty != 1.0f) {
             collectRecentUniqueTokens(out_ids, recent_tokens);
@@ -469,8 +495,16 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
 
         const bool fed = static_cast<size_t>(i) < req.feed_token_ids.size();
         if (fed) next_tok = static_cast<hydroxl::TokenID>(req.feed_token_ids[static_cast<size_t>(i)]);
-        if ((!fed && tokenizer_->isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
+        if (next_tok == hydroxl::TOKEN_INVALID) {
+            kv_prefix_tokens_.clear();
+            return generationFailed(res, "the model returned no valid scores", out_ids, out_text);
+        }
+        if (!fed && tokenizer_->isEndOfGeneration(next_tok)) {
             finish_reason = generation::finish::kEos;
+            break;
+        }
+        if (!fed && contains(stop_tokens, next_tok)) {
+            finish_reason = generation::finish::kStopSequence;
             break;
         }
 
@@ -499,12 +533,7 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
                 : forward_pass_->forward(static_cast<uint32_t>(next_tok), pos, logits, true);
             if (!stepped) {
                 kv_prefix_tokens_.clear();
-                res.success = false;
-                res.error = "Forward pass failed during generation: " + (speculation ? step_err : forward_pass_->lastError());
-                res.output_token_ids = out_ids;
-                res.output_text = out_text;
-                res.output_tokens = static_cast<int>(out_ids.size());
-                return false;
+                return generationFailed(res, (speculation ? step_err : forward_pass_->lastError()), out_ids, out_text);
             }
             if (req.reuse_kv_prefix) {
                 kv_prefix_tokens_.push_back(next_tok);
@@ -572,6 +601,16 @@ std::string HydroXLCpuEngineAdapter::backend_id() const {
 bool HydroXLCpuEngineAdapter::is_ready() const {
     std::lock_guard<std::mutex> lk(mu_);
     return is_ready_;
+}
+
+int HydroXLCpuEngineAdapter::context_size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_ready_ && kv_cache_ ? static_cast<int>(kv_cache_->maxSeqLen()) : 0;
+}
+
+int HydroXLCpuEngineAdapter::count_tokens(const std::string& text, bool parse_special) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_ready_ && tokenizer_ ? static_cast<int>(tokenizer_->encode(text, tokenizer_->addsBos(), parse_special).size()) : -1;
 }
 
 std::string HydroXLCpuEngineAdapter::loaded_model_path() const {
@@ -1025,17 +1064,9 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
         prompt_tokens.push_back(1); // minimal token fallback
     }
 
-    int max_new_cap = req.max_new_tokens > 0 ? req.max_new_tokens : 16;
-    uint32_t max_seq = kv_cache_->maxSeqLen();
-    uint32_t max_prompt = (max_seq > static_cast<uint32_t>(max_new_cap + 2))
-                              ? (max_seq - static_cast<uint32_t>(max_new_cap + 2))
-                              : (max_seq > 1 ? max_seq - 1 : 1);
-    if (prompt_tokens.size() > max_prompt) {
-        prompt_tokens.erase(prompt_tokens.begin(),
-                            prompt_tokens.end() - static_cast<std::ptrdiff_t>(max_prompt));
-    }
-
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
+    const generation::ReplyRoom room = generation::replyRoom(req.max_new_tokens, res.prompt_tokens, static_cast<int>(kv_cache_->maxSeqLen()));
+    if (room.tokens <= 0) return doesNotFit(res, kv_cache_->maxSeqLen());
     kv_cache_->reset();
 
     generation::Deadline deadline(req.time_budget_ms);
@@ -1061,6 +1092,7 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
         if (!forward_token(static_cast<uint32_t>(prompt_tokens[pi]), pos, logits, err, compute_logits)) {
             res.success = false;
             res.error = "Prefill failed: " + err;
+            res.finish_reason = generation::finish::kError;
             return false;
         }
         ++pos;
@@ -1084,10 +1116,12 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
     std::vector<hydroxl::TokenID> recent_tokens;
     std::string out_text;
     std::string utf8_pending;
-    int max_new = req.max_new_tokens > 0 ? req.max_new_tokens : 16;
+    const int max_new = room.tokens;
 
-    generation::StopSequenceFilter stop_filter(req.stop_sequences);
-    std::string finish_reason = generation::finish::kMaxTokens;
+    std::vector<std::string> stop_texts = req.stop_sequences;
+    const std::vector<hydroxl::TokenID> stop_tokens = stopTokens(*tokenizer_, stop_texts);
+    generation::StopSequenceFilter stop_filter(std::move(stop_texts));
+    std::string finish_reason = room.reason;
     bool stop_hit = false;
 
     auto t_gen_start = std::chrono::steady_clock::now();
@@ -1103,10 +1137,6 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
         }
         if (deadline.expired()) {
             finish_reason = generation::finish::kTimeBudget;
-            break;
-        }
-        if (pos >= kv_cache_->maxSeqLen()) {
-            finish_reason = generation::finish::kContextLimit;
             break;
         }
 
@@ -1125,8 +1155,15 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
 
         const bool fed = static_cast<size_t>(i) < req.feed_token_ids.size();
         if (fed) next_tok = static_cast<hydroxl::TokenID>(req.feed_token_ids[static_cast<size_t>(i)]);
-        if ((!fed && tokenizer_->isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
+        if (next_tok == hydroxl::TOKEN_INVALID) {
+            return generationFailed(res, "the model returned no valid scores", out_ids, out_text);
+        }
+        if (!fed && tokenizer_->isEndOfGeneration(next_tok)) {
             finish_reason = generation::finish::kEos;
+            break;
+        }
+        if (!fed && contains(stop_tokens, next_tok)) {
+            finish_reason = generation::finish::kStopSequence;
             break;
         }
 
@@ -1150,12 +1187,7 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
 
         if (i + 1 < max_new) {
             if (!forward_token(static_cast<uint32_t>(next_tok), pos, logits, err, true)) {
-                res.success = false;
-                res.error = "Forward pass failed during generation: " + err;
-                res.output_token_ids = out_ids;
-                res.output_text = out_text;
-                res.output_tokens = static_cast<int>(out_ids.size());
-                return false;
+                return generationFailed(res, err, out_ids, out_text);
             }
             ++vk_decode_steps;
             ++pos;
@@ -1213,6 +1245,16 @@ std::string HydroXLVulkanEngineAdapter::backend_id() const {
 bool HydroXLVulkanEngineAdapter::is_ready() const {
     std::lock_guard<std::mutex> lk(mu_);
     return is_ready_;
+}
+
+int HydroXLVulkanEngineAdapter::context_size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_ready_ && kv_cache_ ? static_cast<int>(kv_cache_->maxSeqLen()) : 0;
+}
+
+int HydroXLVulkanEngineAdapter::count_tokens(const std::string& text, bool parse_special) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_ready_ && tokenizer_ ? static_cast<int>(tokenizer_->encode(text, tokenizer_->addsBos(), parse_special).size()) : -1;
 }
 
 std::string HydroXLVulkanEngineAdapter::loaded_model_path() const {
@@ -1511,17 +1553,9 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
                   "[text]", "[" + std::to_string(prompt_tokens.size()) + "]", "I32",
                   false, false, "", tokenize_ms, 0.0, 0);
 
-    int max_new_cap = req.max_new_tokens > 0 ? req.max_new_tokens : 16;
-    uint32_t max_seq = kv_cache.maxSeqLen();
-    uint32_t max_prompt = (max_seq > static_cast<uint32_t>(max_new_cap + 2))
-                              ? (max_seq - static_cast<uint32_t>(max_new_cap + 2))
-                              : (max_seq > 1 ? max_seq - 1 : 1);
-    if (prompt_tokens.size() > max_prompt) {
-        prompt_tokens.erase(prompt_tokens.begin(),
-                            prompt_tokens.end() - static_cast<std::ptrdiff_t>(max_prompt));
-    }
-
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
+    const generation::ReplyRoom room = generation::replyRoom(req.max_new_tokens, res.prompt_tokens, static_cast<int>(kv_cache.maxSeqLen()));
+    if (room.tokens <= 0) return doesNotFit(res, kv_cache.maxSeqLen());
     size_t prefix_common = 0;
     if (req.reuse_kv_prefix && kv_prefix_tokens && !kv_prefix_tokens->empty() &&
         prompt_tokens.size() > 1) {
@@ -1594,7 +1628,8 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
                        logits, err, true, gptr)) {
             if (kv_prefix_tokens) kv_prefix_tokens->clear();
             res.success = false;
-            res.error = "Batched prefill failed: " + err;
+            res.error = err == kGpuOutOfMemory ? err : "Batched prefill failed: " + err;
+            res.finish_reason = generation::finish::kError;
             return false;
         }
         pos = static_cast<uint32_t>(prompt_tokens.size());
@@ -1620,7 +1655,8 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
                          compute_logits, gptr, "prefill")) {
                 if (kv_prefix_tokens) kv_prefix_tokens->clear();
                 res.success = false;
-                res.error = "Prefill failed: " + err;
+                res.error = err == kGpuOutOfMemory ? err : "Prefill failed: " + err;
+                res.finish_reason = generation::finish::kError;
                 return false;
             }
             if (compute_logits && use_gpu_greedy) have_gpu_tok = true;
@@ -1641,10 +1677,12 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
     std::vector<hydroxl::TokenID> recent_tokens;
     std::string out_text;
     std::string utf8_pending;
-    int max_new = req.max_new_tokens > 0 ? req.max_new_tokens : 16;
+    const int max_new = room.tokens;
 
-    generation::StopSequenceFilter stop_filter(req.stop_sequences);
-    std::string finish_reason = generation::finish::kMaxTokens;
+    std::vector<std::string> stop_texts = req.stop_sequences;
+    const std::vector<hydroxl::TokenID> stop_tokens = stopTokens(tokenizer, stop_texts);
+    generation::StopSequenceFilter stop_filter(std::move(stop_texts));
+    std::string finish_reason = room.reason;
     bool stop_hit = false;
 
     auto t_gen_start = std::chrono::steady_clock::now();
@@ -1669,10 +1707,6 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
         }
         if (deadline.expired()) {
             finish_reason = generation::finish::kTimeBudget;
-            break;
-        }
-        if (pos >= kv_cache.maxSeqLen()) {
-            finish_reason = generation::finish::kContextLimit;
             break;
         }
 
@@ -1705,10 +1739,15 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
 
         const bool fed = static_cast<size_t>(i) < req.feed_token_ids.size();
         if (fed) next_tok = static_cast<hydroxl::TokenID>(req.feed_token_ids[static_cast<size_t>(i)]);
-        if ((!fed && tokenizer.isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
+        if (next_tok == hydroxl::TOKEN_INVALID) {
+            if (kv_prefix_tokens) kv_prefix_tokens->clear();
+            return generationFailed(res, "the model returned no valid scores", out_ids, out_text);
+        }
+        const bool ends = !fed && tokenizer.isEndOfGeneration(next_tok);
+        if (ends || (!fed && contains(stop_tokens, next_tok))) {
             cpu_sample_detok_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - ts0).count();
-            finish_reason = generation::finish::kEos;
+            finish_reason = ends ? generation::finish::kEos : generation::finish::kStopSequence;
             break;
         }
 
@@ -1750,12 +1789,7 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
                                                   static_cast<uint32_t>(max_new - i - 2), logits, err)
                               : fwd_tok(static_cast<uint32_t>(next_tok), pos, logits, err, true, gptr, "decode"))) {
                 if (kv_prefix_tokens) kv_prefix_tokens->clear();
-                res.success = false;
-                res.error = "Forward pass failed during generation: " + err;
-                res.output_token_ids = out_ids;
-                res.output_text = out_text;
-                res.output_tokens = static_cast<int>(out_ids.size());
-                return false;
+                return generationFailed(res, err, out_ids, out_text);
             }
             if (use_gpu_greedy) have_gpu_tok = true;
             if (req.reuse_kv_prefix && kv_prefix_tokens) {
@@ -2223,6 +2257,7 @@ bool HydroXLMetalEngineAdapter::run_delta(const InferenceRequest& req, StreamCal
         t.fallback_count += 1;
         t.fallback_reasons.push_back(delta_->fallbackReason());
     }
+    t.gpu_memory_recoveries = prefill.memory_recoveries + decode.memory_recoveries;
     t.op_timing_mode = "batched_command_buffer_hw_timestamps";
     t.command_buffers_submitted += prefill.command_buffers + decode.command_buffers;
     t.gpu_kernel_dispatches += prefill.dispatches + decode.dispatches;
@@ -2270,6 +2305,19 @@ void HydroXLMetalEngineAdapter::reset_kv_cache() {
     if (kv_cache_) kv_cache_->reset();
 }
 
+template <class Pass>
+bool HydroXLMetalEngineAdapter::withRoomOnGpu(Pass&& pass) {
+    constexpr int kRetries = 3;
+    for (int attempt = 0;; ++attempt) {
+        if (pass()) {
+            memory_recoveries_ += attempt > 0;
+            return true;
+        }
+        if (!metal_ops_.ranOutOfMemory() || attempt == kRetries) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250 << attempt));
+    }
+}
+
 bool HydroXLMetalEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
                                               std::vector<float>& logits,
                                               std::string& err,
@@ -2286,10 +2334,12 @@ bool HydroXLMetalEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
         if (compute_logits && greedy_token_out == nullptr && logits.size() != model_->hparams().vocab_size) {
             logits.resize(model_->hparams().vocab_size);
         }
-        if (!metal_ops_.forwardTokenGpu(*model_, token_id, pos,
-                                        (compute_logits && greedy_token_out == nullptr) ? logits.data() : nullptr,
-                                        compute_logits, !unbatched_, greedy_token_out, sample_filter,
-                                        greedy_continues)) {
+        if (!withRoomOnGpu([&] {
+                return metal_ops_.forwardTokenGpu(*model_, token_id, pos,
+                                                  (compute_logits && greedy_token_out == nullptr) ? logits.data() : nullptr,
+                                                  compute_logits, !unbatched_, greedy_token_out, sample_filter,
+                                                  greedy_continues);
+            })) {
             err = metal_ops_.lastError();
             return false;
         }
@@ -2313,9 +2363,11 @@ bool HydroXLMetalEngineAdapter::forward_batch(const uint32_t* token_ids, uint32_
     if (compute_logits && greedy_token_out == nullptr && logits.size() != model_->hparams().vocab_size) {
         logits.resize(model_->hparams().vocab_size);
     }
-    if (!metal_ops_.forwardBatchGpu(*model_, token_ids, n_tokens, start_pos,
-                                    (compute_logits && greedy_token_out == nullptr) ? logits.data() : nullptr,
-                                    compute_logits, greedy_token_out, sample_filter)) {
+    if (!withRoomOnGpu([&] {
+            return metal_ops_.forwardBatchGpu(*model_, token_ids, n_tokens, start_pos,
+                                              (compute_logits && greedy_token_out == nullptr) ? logits.data() : nullptr,
+                                              compute_logits, greedy_token_out, sample_filter);
+        })) {
         err = metal_ops_.lastError();
         return false;
     }
@@ -2343,6 +2395,7 @@ bool HydroXLMetalEngineAdapter::run_stream(const InferenceRequest& req,
     if (delta_) return run_delta(req, std::move(cb), res);
     metal_ops_.setOpTraceEnabled(req.collect_op_trace);
     metal_ops_.resetTelemetry();
+    memory_recoveries_ = 0;
     const auto sys_before = agr::MemoryTelemetry::captureSystem();
 
     const bool use_batch = use_quant_gpu_ && !unbatched_ && metal_ops_.maxBatchLen() > 1u;
@@ -2355,7 +2408,8 @@ bool HydroXLMetalEngineAdapter::run_stream(const InferenceRequest& req,
         [&](uint32_t tok, uint32_t p, std::vector<float>& lg, std::string& e,
             bool cl, uint32_t* greedy_out, const std::string& phase) {
             // The reply's last token is chosen but never fed, so the last position fed is two before its end.
-            const int64_t last_fed = static_cast<int64_t>(res.prompt_tokens) + (req.max_new_tokens > 0 ? req.max_new_tokens : 16) - 2;
+            const int64_t last_fed = static_cast<int64_t>(res.prompt_tokens) - 2 +
+                generation::replyRoom(req.max_new_tokens, res.prompt_tokens, static_cast<int>(kv_cache_->maxSeqLen())).tokens;
             const bool continues = phase == "decode" && static_cast<int64_t>(p) < last_fed && req.feed_token_ids.empty();
             return forward_token(tok, p, lg, e, cl, greedy_out,
                                  use_quant_gpu_ ? nullptr : &res.transparency,
@@ -2371,6 +2425,7 @@ bool HydroXLMetalEngineAdapter::run_stream(const InferenceRequest& req,
     metal_ops_.finishAhead();
 
     metal_ops_.consumeTelemetry(res.transparency);
+    res.transparency.gpu_memory_recoveries = memory_recoveries_;
     res.transparency.sys_mem_before = sys_before;
     res.transparency.sys_mem_after  = agr::MemoryTelemetry::captureSystem();
     res.transparency.proc_mem_after = agr::MemoryTelemetry::captureProcess();
@@ -2403,6 +2458,16 @@ std::string HydroXLMetalEngineAdapter::backend_id() const {
 bool HydroXLMetalEngineAdapter::is_ready() const {
     std::lock_guard<std::mutex> lk(mu_);
     return is_ready_;
+}
+
+int HydroXLMetalEngineAdapter::context_size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_ready_ && kv_cache_ ? static_cast<int>(kv_cache_->maxSeqLen()) : 0;
+}
+
+int HydroXLMetalEngineAdapter::count_tokens(const std::string& text, bool parse_special) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return is_ready_ && tokenizer_ ? static_cast<int>(tokenizer_->encode(text, tokenizer_->addsBos(), parse_special).size()) : -1;
 }
 
 std::string HydroXLMetalEngineAdapter::loaded_model_path() const {

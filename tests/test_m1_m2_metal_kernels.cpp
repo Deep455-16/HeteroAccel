@@ -6,6 +6,8 @@
 
 #include "gguf_fixture.h"
 #include "hydroxl/HydroXLDequant.h"
+#include "hydroxl/HydroXLForwardPass.h"
+#include "hydroxl/HydroXLKVCache.h"
 #include "hydroxl/HydroXLModel.h"
 #include "hydroxl/HydroXLSampler.h"
 #include "hydroxl/KernelSelector.h"
@@ -66,13 +68,22 @@ std::vector<uint8_t> quantizeMatrix(GGMLType t, const std::vector<float>& src, u
             case GGMLType::Q5_K:   quantize_row_q5_K_ref(rf, reinterpret_cast<block_q5_K*>(dst), k); break;
             case GGMLType::Q6_K:   quantize_row_q6_K_ref(rf, reinterpret_cast<block_q6_K*>(dst), k); break;
             case GGMLType::Q8_0:   quantize_row_q8_0_ref(rf, reinterpret_cast<block_q8_0*>(dst), k); break;
+            case GGMLType::Q4_0:   quantize_row_q4_0_ref(rf, reinterpret_cast<block_q4_0*>(dst), k); break;
+            case GGMLType::Q4_1:   quantize_row_q4_1_ref(rf, reinterpret_cast<block_q4_1*>(dst), k); break;
+            case GGMLType::Q5_0:   quantize_row_q5_0_ref(rf, reinterpret_cast<block_q5_0*>(dst), k); break;
+            case GGMLType::Q5_1:   quantize_row_q5_1_ref(rf, reinterpret_cast<block_q5_1*>(dst), k); break;
+            case GGMLType::Q2_K:   quantize_row_q2_K_ref(rf, reinterpret_cast<block_q2_K*>(dst), k); break;
+            case GGMLType::Q3_K:   quantize_row_q3_K_ref(rf, reinterpret_cast<block_q3_K*>(dst), k); break;
+            case GGMLType::Q4_K:   quantize_row_q4_K_ref(rf, reinterpret_cast<block_q4_K*>(dst), k); break;
             default: break;
         }
     }
     return out;
 }
 
-void writeSynthQwen3MoE(const std::string& path) {
+/// `all`: every matrix in this format, the embedding included. F32: the mixture that the M2 kernels are made for.
+/// `decoded`: the same weights after their loss of precision, but stored as F32.
+void writeSynthQwen3MoE(const std::string& path, GGMLType all = GGMLType::F32, bool decoded = false) {
     fixture::GgufWriter b;
     const uint32_t n_embd = 256, n_heads = 4, n_kv = 2, hd = 64;
     const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd;
@@ -109,15 +120,25 @@ void writeSynthQwen3MoE(const std::string& path) {
     std::normal_distribution<float> nd(0.0f, 0.08f);
     auto rf32 = [&](size_t n) { std::vector<float> v(n); for (auto& x : v) x = nd(rng); return v; };
     auto ones = [&](size_t n) { return std::vector<float>(n, 1.0f); };
+    const auto decode = [](GGMLType& t, std::vector<uint8_t>& q, size_t n) {
+        std::vector<float> plain(n);
+        CHECK(dequantize_tensor(t, q.data(), plain.data(), n), "reference weights");
+        q.assign(reinterpret_cast<const uint8_t*>(plain.data()), reinterpret_cast<const uint8_t*>(plain.data() + n));
+        t = GGMLType::F32;
+    };
     auto addQ = [&](const std::string& name, GGMLType t, uint32_t m, uint32_t k) {
         auto f = rf32(static_cast<size_t>(m) * k);
+        if (all != GGMLType::F32) t = all;
         auto q = quantizeMatrix(t, f, m, k);
+        if (decoded) decode(t, q, f.size());
         b.tensor(name, {k, m}, static_cast<uint32_t>(t), q);
     };
     auto addMoe = [&](const std::string& name, uint32_t m, uint32_t k, uint32_t e) {
         auto f = rf32(static_cast<size_t>(e) * m * k);
-        auto q = quantizeMatrix(GGMLType::IQ4_XS, f, e * m, k);
-        b.tensor(name, {k, m, e}, static_cast<uint32_t>(GGMLType::IQ4_XS), q);
+        GGMLType t = all != GGMLType::F32 ? all : GGMLType::IQ4_XS;
+        auto q = quantizeMatrix(t, f, e * m, k);
+        if (decoded) decode(t, q, f.size());
+        b.tensor(name, {k, m, e}, static_cast<uint32_t>(t), q);
     };
 
     addQ("token_embd.weight", GGMLType::IQ4_XS, vocab, n_embd);
@@ -176,6 +197,81 @@ void testM2KernelSelector() {
 }
 
 #if defined(AGR_HAVE_METAL) && AGR_HAVE_METAL
+/// Models mix formats freely: a Q3_K_M file, for one, has its embedding in Q3_K. Whatever the GPU accepts has to give the
+/// scores that the CPU computes from the same weights in F32, token by token and as a batch.
+void testEveryWeightFormat() {
+    std::string err;
+    MetalTensorOps probe;
+    if (!probe.initialize(err)) return;  // reported by testM2MetalParity()
+    probe.shutdown();
+    const std::string path = (fs::temp_directory_path() / "hydroxl_formats_qwen3moe.gguf").string(), plain = path + ".f32";
+    for (GGMLType t : {GGMLType::Q4_0, GGMLType::Q4_1, GGMLType::Q5_0, GGMLType::Q5_1, GGMLType::Q8_0, GGMLType::Q2_K, GGMLType::Q3_K,
+                       GGMLType::Q4_K, GGMLType::Q5_K, GGMLType::Q6_K, GGMLType::IQ4_XS}) {
+        writeSynthQwen3MoE(path, t);
+        writeSynthQwen3MoE(plain, t, true);
+        HydroXLModel model, reference;
+        HydroXLKVCache kv;
+        HydroXLForwardPass cpu;
+        MetalTensorOps gpu;
+        const std::string name = toString(t);
+        if (!model.load(path) || !reference.load(plain) || !gpu.initialize(err)) {
+            CHECK(false, name + " loads: " + model.lastError() + err);
+            continue;
+        }
+        const auto& hp = model.hparams();
+        CHECK(kv.allocate(hp.n_layers, hp.n_kv_heads, 64, hp.n_head_dim), "KV cache");
+        cpu.attach(&reference, &kv);
+        bool ok = gpu.registerMappedRegion(model.mappedData(), model.mappedSize());
+        const auto upF32 = [&](const std::string& n, const std::vector<float>& v) { ok = ok && gpu.uploadTensor(n, v.data(), static_cast<uint32_t>(v.size())); };
+        const auto upQ = [&](const std::string& n, const QuantTensorView& v) { ok = ok && gpu.uploadQuantTensor(n, v); };
+        upF32("output_norm", model.outputNorm());
+        upQ("token_embd", model.tokenEmbeddingView());
+        upQ("output.weight", model.lmHeadView());
+        for (uint32_t l = 0; l < hp.n_layers; ++l) {
+            const auto& w = model.layer(l);
+            const std::string b = "blk." + std::to_string(l) + ".";
+            upF32(b + "attn_norm", w.attn_norm);
+            upF32(b + "ffn_norm", w.ffn_norm);
+            upF32(b + "attn_q_norm", w.attn_q_norm);
+            upF32(b + "attn_k_norm", w.attn_k_norm);
+            upF32(b + "ffn_gate_inp", w.ffn_gate_inp);
+            upQ(b + "attn_q", w.attn_q_view);
+            upQ(b + "attn_k", w.attn_k_view);
+            upQ(b + "attn_v", w.attn_v_view);
+            upQ(b + "attn_output", w.attn_out_view);
+            upQ(b + "ffn_gate_exps", w.ffn_gate_exps_view);
+            upQ(b + "ffn_up_exps", w.ffn_up_exps_view);
+            upQ(b + "ffn_down_exps", w.ffn_down_exps_view);
+        }
+        CHECK(ok && gpu.prepareTransformerState(hp, 64, 8, false), name + " is accepted by the GPU: " + gpu.lastError());
+        // A batch of eight, then single tokens
+        const std::vector<uint32_t> ids = {1, 7, 23, 42, 11, 60, 5, 33, 9, 17, 50, 3};
+        std::vector<std::vector<float>> scores[2];
+        for (uint32_t pos = 0; pos < ids.size(); ++pos) {
+            std::vector<float> c, g(hp.vocab_size, 0.0f);
+            CHECK(cpu.forward(ids[pos], pos, c, true), name + " on the CPU: " + cpu.lastError());
+            if (pos < 7) continue;
+            CHECK(pos == 7 ? gpu.forwardBatchGpu(model, ids.data(), 8, 0, g.data(), true) : gpu.forwardTokenGpu(model, ids[pos], pos, g.data(), true, true, nullptr),
+                  name + " on the GPU: " + gpu.lastError());
+            scores[0].push_back(c);
+            scores[1].push_back(g);
+        }
+        gpu.shutdown();
+        double size = 0, error = 0;
+        for (size_t i = 0; i < std::min(scores[0].size(), scores[1].size()); ++i) {
+            for (size_t k = 0; k < scores[0][i].size(); ++k) {
+                size += double(scores[0][i][k]) * scores[0][i][k];
+                error += std::pow(double(scores[0][i][k]) - scores[1][i][k], 2);
+            }
+        }
+        const double typical = std::sqrt(error / (size + 1e-30));
+        std::cout << "  " << name << ": typical difference " << typical << "\n";
+        CHECK(scores[0].size() == 5 && size > 0 && typical < 0.003, name + " gives the same scores on the GPU");
+    }
+    fs::remove(path);
+    fs::remove(plain);
+}
+
 void testM2MetalParity() {
     MetalTensorOps probe;
     std::string err;
@@ -430,6 +526,7 @@ int main() {
     testM2KernelSelector();
 #if defined(AGR_HAVE_METAL) && AGR_HAVE_METAL
     testM2MetalParity();
+    testEveryWeightFormat();
 #else
     std::cout << "  [SKIP] AGR_HAVE_METAL=0: portable KernelSelector checks only\n";
 #endif

@@ -74,10 +74,7 @@ bool LlamaCppEngineAdapter::run_stream(const InferenceRequest& req,
         return false;
     }
 
-    int max_new = req.max_new_tokens > 0 ? req.max_new_tokens : 16;
-    max_new = std::min(max_new, generation::BudgetLimits::kMaxOutputTokens);
-
-    engine_->setGeneration(max_new, req.temperature, req.seed);
+    engine_->setGeneration(req.max_new_tokens != 0 ? req.max_new_tokens : 16, req.temperature, req.seed);
     engine_->setBudget(req.time_budget_ms, req.stop_sequences);
     engine_->setParseSpecial(req.parse_special);
     engine_->setRepeatPenalty(req.repeat_penalty);
@@ -176,6 +173,16 @@ bool LlamaCppEngineAdapter::is_ready() const {
 std::string LlamaCppEngineAdapter::loaded_model_path() const {
     std::lock_guard<std::mutex> lk(mu_);
     return ready_ ? model_path_ : std::string();
+}
+
+int LlamaCppEngineAdapter::context_size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ready_ && engine_ ? engine_->contextSize() : 0;
+}
+
+int LlamaCppEngineAdapter::count_tokens(const std::string& text, bool parse_special) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return ready_ && engine_ ? engine_->countTokens(text, parse_special) : -1;
 }
 
 std::string LlamaCppEngineAdapter::device_name() const { std::lock_guard<std::mutex> lk(mu_); return device_name_; }

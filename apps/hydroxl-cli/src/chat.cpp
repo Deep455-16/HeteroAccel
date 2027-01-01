@@ -14,13 +14,12 @@
 #include "generation/ConversationManager.h"
 #include "generation/LoopGuard.h"
 #include "generation/MathText.h"
-#include "generation/GenerationBudget.h"
 #include "generation/ModelChatAdapter.h"
-#include "generation/ReasoningParser.h"
 #include "hardware/MemoryTelemetry.h"
 #include "orchestration/EngineOrchestrator.h"
 #include "orchestration/HardwareDetector.h"
 #include "orchestration/OrchestratorInit.h"
+#include "orchestration/ResponseGenerator.h"
 
 #include <algorithm>
 #include <atomic>
@@ -71,12 +70,9 @@ std::string nowTag() {
     return buf;
 }
 
-agr::generation::ConversationConfig makeConvConfig(const HydroXLConfig& cfg,
-                                                   int n_ctx,
-                                                   int max_tokens) {
+agr::generation::ConversationConfig makeConvConfig(const HydroXLConfig& cfg, int n_ctx) {
     agr::generation::ConversationConfig cc;
     cc.context_tokens = n_ctx;
-    cc.max_output_tokens = max_tokens;
     cc.safety_margin_tokens = 64;
     cc.custom_system_prompt = cfg.system_prompt;
     cc.include_runtime_identity = cfg.runtime_identity;
@@ -199,6 +195,10 @@ public:
         if (enabled_) math_.feed(text);
         else std::cout << text << std::flush;
     }
+    /// Shows what the formula renderer still holds back, before something else is printed.
+    void flush() {
+        if (enabled_) math_.finish();
+    }
     void finish() {
         if (!enabled_) return;
         math_.finish();
@@ -246,7 +246,7 @@ struct ActiveRuntime {
     std::string backend_id;
     std::string device_name;
     DiscoveredModel meta;
-    int n_ctx = 2048;
+    int n_ctx = 0;  ///< What the engine really has
 
     void unload() {
         if (engine) {
@@ -255,6 +255,7 @@ struct ActiveRuntime {
         }
     }
 
+    /// `ctx_len` 0: as much as the model and the memory allow
     bool load(const std::string& mpath, const std::string& requested_backend,
               int ctx_len, std::string& err) {
         unload();
@@ -282,13 +283,15 @@ struct ActiveRuntime {
 
         if (canonical == "auto") {
             std::string reason;
-            canonical = chooseBackend(cfg, orch, mpath, ctx_len, reason);
+            canonical = chooseBackend(cfg, orch, mpath, ctx_len > 0 ? ctx_len : kSmallestContext, reason);
             if (canonical.empty()) {
                 err = "Cannot choose a backend: " + reason;
                 return false;
             }
             std::cout << term::dim() << "Chose " << canonical << ": " << reason << term::reset() << "\n";
         }
+
+        if (ctx_len <= 0) ctx_len = automaticContext(mpath, canonical);
 
         agr::orchestration::EngineOrchestrator::SelectionRequest sreq;
         sreq.model_path = mpath;
@@ -327,7 +330,7 @@ struct ActiveRuntime {
         backend_id = engine->backend_id();
         device_name = resolveBackendDeviceName(backend_id);
         meta = std::move(dm);
-        n_ctx = ctx_len;
+        n_ctx = engine->context_size() > 0 ? engine->context_size() : ctx_len;
         return true;
     }
 };
@@ -340,11 +343,11 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
     if (choice != Choice::SELECTED) return choice == Choice::CANCELLED ? kCancelled : 1;
     std::string model_path = chosen.file.path;
     std::string backend_req = cmd.backend.empty() ? cfg.default_backend : cmd.backend;
-    int n_ctx = (cmd.n_ctx > 0) ? cmd.n_ctx : cfg.context_length;
-    int max_tokens = (cmd.max_tokens > 0) ? cmd.max_tokens : cfg.max_tokens;
+    const int n_ctx = (cmd.n_ctx >= 0) ? cmd.n_ctx : cfg.context_length;
+    const int max_tokens = (cmd.max_tokens != 0) ? cmd.max_tokens : cfg.max_tokens;
     float temperature = (cmd.temperature >= 0.0f) ? cmd.temperature : cfg.temperature;
 
-    ActiveRuntime rt{cfg, nullptr, "", "", "", {}, n_ctx};
+    ActiveRuntime rt{cfg, nullptr, "", "", "", {}, 0};
     std::string err;
     if (!rt.load(model_path, backend_req, n_ctx, err)) {
         std::cerr << term::red() << "Error: " << err << term::reset() << "\n";
@@ -364,9 +367,10 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
 
     auto prev_sigint = std::signal(SIGINT, handleSigint);
     agr::generation::ModelChatProfile profile = detectProfileForRuntime(rt.meta, cfg.chat_mode);
-    agr::generation::ConversationManager conv(profile, makeConvConfig(cfg, rt.n_ctx, max_tokens));
+    agr::generation::ConversationManager conv(profile, makeConvConfig(cfg, rt.n_ctx));
     int total_ctx_used = 0;
     uint32_t turn_counter = 0;
+    std::string last_reply = "none yet";
 
     while (true) {
         g_sigint_requested.store(false, std::memory_order_release);
@@ -448,7 +452,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                 rt.unload();
                 runBenchCommand(cfg, bp, tel);
                 std::string rerr;
-                if (!rt.load(model_path, backendArgument(rt.backend_id), rt.n_ctx, rerr)) {
+                if (!rt.load(model_path, backendArgument(rt.backend_id), n_ctx, rerr)) {
                     std::cerr << term::red() << "Reload failed: " << rerr << term::reset() << "\n";
                     return 1;
                 }
@@ -468,7 +472,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                     ParsedCommand want;
                     want.command = "chat";
                     want.backend = backendArgument(rt.backend_id);
-                    want.n_ctx = rt.n_ctx;
+                    want.n_ctx = n_ctx;
                     want.model = sc.raw_arg;
                     if (sc.args[0] == "switch") {
                         const size_t at = sc.raw_arg.find_first_not_of(" \t", std::string("switch").size());
@@ -482,7 +486,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                         model_path = resolved;
                         profile = detectProfileForRuntime(rt.meta, cfg.chat_mode);
                         conv.setProfile(profile);
-                        conv.setConfig(makeConvConfig(cfg, rt.n_ctx, max_tokens));
+                        conv.setConfig(makeConvConfig(cfg, rt.n_ctx));
                         conv.reset();
                         total_ctx_used = 0;
                         tel.setActive(rt.model_path, rt.backend_id, rt.device_name, rt.n_ctx, cfg.threads, 0, 0);
@@ -505,7 +509,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                     std::string next_b = sc.args[0];
                     std::string prev_b = rt.backend_id;
                     std::string lerr;
-                    if (rt.load(rt.model_path, next_b, rt.n_ctx, lerr)) {
+                    if (rt.load(rt.model_path, next_b, n_ctx, lerr)) {
                         profile = detectProfileForRuntime(rt.meta, cfg.chat_mode);
                         conv.setProfile(profile);
                         tel.setActive(rt.model_path, rt.backend_id, rt.device_name, rt.n_ctx, cfg.threads, total_ctx_used, 0);
@@ -514,7 +518,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                         std::cerr << term::red() << lerr << term::reset() << "\n";
                         // Restore previous backend cleanly if available
                         std::string dummy;
-                        if (!rt.load(model_path, backendArgument(prev_b), rt.n_ctx, dummy)) {
+                        if (!rt.load(model_path, backendArgument(prev_b), n_ctx, dummy)) {
                             std::cerr << term::red() << "The previous backend could not be started again: " << dummy << term::reset() << "\n";
                             return 1;
                         }
@@ -629,7 +633,9 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
             } else if (sc.name == "/threads") {
                 std::cout << "Configured threads: " << (cfg.threads > 0 ? std::to_string(cfg.threads) : "auto (all performance cores)") << "\n";
             } else if (sc.name == "/context") {
-                std::cout << "Context window: " << total_ctx_used << " / " << rt.n_ctx << " tokens\n";
+                std::cout << "Context window: " << total_ctx_used << " / " << rt.n_ctx << " tokens\n"
+                          << "Answer length : " << agr::generation::tokenLimitText(max_tokens) << (max_tokens > 0 ? " tokens" : ", up to the context window") << "\n"
+                          << "Last answer   : " << last_reply << "\n";
             } else if (sc.name == "/queue") {
                 std::cout << "Execution queue: " << (tel.busy ? "1 active" : "0 active (idle)") << "\n";
             } else if (sc.name == "/diagnostics") {
@@ -676,99 +682,97 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
             }
         }
         conv.addUserMessage(message);
-        auto turn = conv.buildTurnPrompt(cfg.think);
 
-        agr::orchestration::InferenceRequest req;
-        req.prompt = turn.prompt;
+        agr::orchestration::ReplyOptions options;
+        options.think = cfg.think;
+        options.repetition_requested = agr::generation::LoopGuard::asksForRepetition(input);
+        auto& req = options.request;
         req.max_new_tokens = max_tokens;
         req.temperature = temperature;
         req.top_p = cfg.top_p;
         req.top_k = cfg.top_k;
         req.repeat_penalty = cfg.repeat_penalty;
         req.seed = cfg.seed + turn_counter++;
-        req.parse_special = turn.parse_special;
-        req.stop_sequences = turn.stop_sequences;
         req.reuse_kv_prefix = cfg.reuse_kv_prefix;
         req.speculate = cmd.speculate;
         g_cancel_active.store(false, std::memory_order_release);
         req.cancel_flag = &g_cancel_active;
 
         std::cout << "\n" << term::cyan() << term::bold() << "HydroXL: " << term::reset() << std::flush;
-        bool printed_think_header = false;
-        bool in_think_display = false;
-        const bool repeats = agr::generation::LoopGuard::asksForRepetition(input);
-        agr::generation::LoopGuard answer_guard(repeats), thought_guard(repeats);
+        bool thinking = false, line_start = false;
         AnswerPrinter printer(cfg.math_assist);
-        agr::generation::ReasoningStreamParser parser(
-            turn.starts_in_reasoning,
-            [&](const std::string& thought) {
-                thought_guard.feed(thought);
-                if (!cfg.think) return;
-                if (!printed_think_header) {
-                    std::cout << term::dim() << "(thinking) ";
-                    printed_think_header = true;
-                }
-                std::cout << thought << std::flush;
-                in_think_display = true;
-            },
-            [&](const std::string& answer) {
-                if (in_think_display) {
-                    std::cout << term::reset() << "\n\n" << std::flush;
-                    in_think_display = false;
-                }
-                answer_guard.feed(answer);
-                printer.feed(answer);
-            });
+        const auto endThinking = [&] {
+            if (thinking) std::cout << term::reset() << "\n\n" << std::flush;
+            thinking = false;
+        };
+        agr::orchestration::ReplyEvents events;
+        events.on_thought = [&](const std::string& thought) {
+            if (!cfg.think) return;
+            if (!thinking) std::cout << term::dim() << "(thinking) ";
+            thinking = true;
+            std::cout << thought << std::flush;
+        };
+        events.on_text = [&](const std::string& answer) {
+            endThinking();
+            printer.feed(answer);
+            line_start = answer.back() == '\n';
+        };
+        events.on_note = [&](const std::string& what) {
+            endThinking();
+            printer.flush();
+            std::cout << (line_start ? "" : "\n") << term::dim() << "[" << what << "]" << term::reset() << "\n" << std::flush;
+            line_start = true;
+        };
 
         g_generating.store(true, std::memory_order_release);
         tel.busy = true;
-
-        agr::orchestration::InferenceResult res;
-        bool ok = rt.engine->run_stream(req, [&](const std::string& piece, int /*tok_id*/) -> bool {
-            if (g_cancel_active.load(std::memory_order_acquire)) return false;
-            parser.feed(piece);
-            return !answer_guard.looping() && !thought_guard.looping();
-        }, res);
-        parser.finish();
+        const auto reply = agr::orchestration::generateReply(*rt.engine, conv, options, events);
+        endThinking();
         printer.finish();
-        const bool looped = answer_guard.looping() || thought_guard.looping();
-        if (in_think_display) {
-            std::cout << term::reset();
-            in_think_display = false;
-        }
-
         tel.busy = false;
         g_generating.store(false, std::memory_order_release);
         std::cout << "\n";
 
-        if (looped) {
-            std::cout << term::yellow() << "[stopped: " << (answer_guard.looping() ? answer_guard : thought_guard).reason() << "]\n" << term::reset();
-        } else if (res.finish_reason == agr::generation::finish::kMaxTokens || res.finish_reason == agr::generation::finish::kContextLimit) {
-            std::cout << term::yellow() << "[incomplete: " << (res.finish_reason == agr::generation::finish::kMaxTokens ? "token" : "context")
-                      << " limit reached; say \"continue\" for more]\n" << term::reset();
+        using agr::generation::Completion;
+        const auto& res = reply.result;
+        last_reply = std::string(agr::generation::completionName(reply.status)) + ", " + std::to_string(res.output_tokens) + " tokens";
+        const std::string more = reply.keep.empty() ? "" : "; say \"continue\" for more";
+        std::string ending;
+        switch (reply.status) {
+            case Completion::COMPLETED_EOS:
+            case Completion::COMPLETED_STOP_SEQUENCE:  break;
+            case Completion::USER_INTERRUPTED:         ending = "interrupted"; break;
+            case Completion::USER_TOKEN_LIMIT_REACHED: ending = "incomplete: your limit of " + std::to_string(max_tokens) + " tokens is reached" + more; break;
+            case Completion::TIME_LIMIT_REACHED:       ending = "incomplete: the time limit is reached" + more; break;
+            case Completion::CONTEXT_EXHAUSTED:        ending = (reply.sent ? "incomplete: " : "not sent: ") + reply.detail + more; break;
+            case Completion::REPETITION_STOPPED:       ending = "incomplete: stopped because " + reply.detail; break;
+            case Completion::BACKEND_ERROR:
+                ending = (reply.keep.empty() ? "not answered: " : "incomplete: ") +
+                         std::string(reply.detail == agr::kGpuOutOfMemory ? "" : "the backend failed: ") + reply.detail + more;
+                break;
         }
-
-        if (!ok && !looped && !g_cancel_active.load(std::memory_order_acquire)) {
-            std::cerr << term::red() << "Generation error: " << res.error << term::reset() << "\n\n";
+        if (reply.passages_left_out > 0) {
+            std::cout << term::dim() << "[" << reply.passages_left_out << (reply.passages_left_out == 1 ? " repeated passage" : " repeated passages")
+                      << " left out]\n" << term::reset();
+        }
+        if (!ending.empty()) {
+            const bool failed = reply.status == Completion::BACKEND_ERROR;
+            (failed ? std::cerr : std::cout) << (failed ? term::red() : term::yellow()) << "[" << ending << "]\n" << term::reset();
+        }
+        // An incomplete answer stays in the conversation, so that the model can go on with it.
+        if (reply.keep.find_first_not_of(" \t\r\n") != std::string::npos) {
+            conv.commitAssistantReply(reply.keep);
+        } else {
+            if (agr::generation::isComplete(reply.status)) {
+                std::cout << term::dim() << "(the model ended without a visible answer)\n" << term::reset();
+            }
             conv.rollbackLastUserMessage();
+        }
+        if (!reply.sent || reply.status == Completion::BACKEND_ERROR) {
+            std::cout << "\n";
             continue;
         }
-        if (g_cancel_active.load(std::memory_order_acquire)) {
-            std::cout << term::yellow() << "[cancelled]\n" << term::reset();
-        }
-        std::string clean_reply = parser.answerText();
-        // Keep the loop out of the history, or the model would pick it up again.
-        if (answer_guard.looping()) clean_reply.resize(std::min(clean_reply.size(), answer_guard.keep()));
-        if (!clean_reply.empty()) {
-            conv.commitAssistantReply(clean_reply);
-        } else if (g_cancel_active.load(std::memory_order_acquire)) {
-            conv.rollbackLastUserMessage();
-        } else {
-            // Model ended without a visible answer (e.g., exhausted tokens inside thinking).
-            std::cout << term::dim() << "(no visible answer emitted; try /think on or higher max_tokens)\n" << term::reset();
-            conv.rollbackLastUserMessage();
-        }
-        total_ctx_used = res.prompt_tokens + res.output_tokens;
+        total_ctx_used = reply.context_used;
         auto proc = agr::MemoryTelemetry::captureProcess();
         tel.setActive(rt.model_path, res.backend_used, rt.device_name, rt.n_ctx, cfg.threads,
                       total_ctx_used, static_cast<uint64_t>(res.peak_memory_bytes));

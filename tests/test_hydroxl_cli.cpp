@@ -19,6 +19,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <sstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -52,6 +54,11 @@ void testCommandParsing() {
     CHECK(cv.command == "version", "--version sets version");
 
     CHECK(parseCliArgs({"bench", "--new-prompts"}).new_prompts && !parseCliArgs({"bench"}).new_prompts, "bench --new-prompts");
+    CHECK(parseCliArgs({"chat"}).max_tokens == 0 && parseCliArgs({"chat", "--max-tokens", "8192"}).max_tokens == 8192 &&
+              parseCliArgs({"chat", "--max-tokens", "unlimited"}).max_tokens == -1, "chat --max-tokens");
+    for (const char* bad : {"0", "-7", "many", "12x", ""}) CHECK(!parseCliArgs({"chat", "--max-tokens", bad}).error.empty(), "A wrong limit is an error");
+    CHECK(!parseCliArgs({"bench", "--max-tokens", "unlimited"}).error.empty() && parseCliArgs({"bench", "--max-tokens", "64"}).error.empty(), "A benchmark needs a number");
+    CHECK(parseCliArgs({"chat", "--n-ctx", "auto"}).error.empty() && parseCliArgs({"chat", "--n-ctx", "auto"}).n_ctx == 0, "chat --n-ctx auto");
     auto cb = parseCliArgs({"bench", "--backend", "metal", "--runs", "3", "--warmup", "1", "--json"});
     CHECK(cb.command == "bench" && cb.backend == "metal" && cb.runs == 3 && cb.warmup == 1 && cb.json,
           "bench flags parsed");
@@ -170,6 +177,31 @@ void testConfigAndModelDiscovery() {
           "Config round-trip values match");
     CHECK(loaded.chat_mode == "auto" && loaded.runtime_identity && loaded.reuse_kv_prefix,
           "Conversational defaults preserved in config round-trip");
+
+    // How long an answer may get: until it is finished, unless a limit is set
+    CHECK(HydroXLConfig().max_tokens == -1 && HydroXLConfig().context_length == 0, "No limit and an automatic context by default");
+    cfg.max_tokens = -1;
+    cfg.context_length = 0;
+    CHECK(cfg.save(), "Config save succeeds without a limit");
+    std::ifstream saved(cfg.config_path);
+    const std::string toml((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
+    saved.close();
+    CHECK(toml.find("max_tokens = \"unlimited\"") != std::string::npos && toml.find("context_length = \"auto\"") != std::string::npos, "Both are written as words");
+    HydroXLConfig adaptive;
+    CHECK(adaptive.load(tmp.string()) && adaptive.max_tokens == -1 && adaptive.context_length == 0 && adaptive.bench_max_tokens > 0, "... and read again; benchmarks keep their limit");
+    for (const char* limit : {"2048", "4096", "8192"}) {
+        std::ofstream(cfg.config_path) << "[runtime]\nmax_tokens = " << limit << "\ncontext_length = 4096\n";
+        HydroXLConfig explicit_limit;
+        CHECK(explicit_limit.load(tmp.string()) && explicit_limit.max_tokens == std::stoi(limit) && explicit_limit.context_length == 4096, "A limit in the configuration holds");
+    }
+    std::ofstream(cfg.config_path) << "[runtime]\nmax_tokens = 2O48\ncontext_length = \"auto\"  # a comment\n";
+    std::ostringstream warnings;
+    auto* const cerr_buffer = std::cerr.rdbuf(warnings.rdbuf());
+    HydroXLConfig mistyped;
+    const bool read = mistyped.load(tmp.string());
+    std::cerr.rdbuf(cerr_buffer);
+    CHECK(read && mistyped.context_length == 0 && warnings.str().find("max_tokens = 2O48 is neither") != std::string::npos &&
+              warnings.str().find("context_length") == std::string::npos, "A limit that cannot be read is reported");
 
     auto found = scanModels(loaded);
     CHECK(found.size() == 1 && found[0].filename == "bad.gguf", "scanModels finds GGUF files");

@@ -81,6 +81,9 @@ public:
     /// tokens (<|im_end|>, <|endoftext|>, <|eot_id|>, <end_of_turn>, ...).
     bool isEndOfGeneration(TokenID id) const;
 
+    /// The id of a control token like "<|im_start|>", which never shows up in decoded text. TOKEN_INVALID if `text` is none.
+    TokenID controlToken(const std::string& text) const;
+
     /// Decode a sequence of token IDs to a UTF-8 string.
     std::string decode(const std::vector<TokenID>& ids, bool skip_special = true) const;
 
@@ -147,6 +150,7 @@ private:
     TokenID bos_id_ = 151643;
     TokenID eos_id_ = 151645;
     TokenID eot_id_ = TOKEN_INVALID;
+    TokenID eom_id_ = TOKEN_INVALID;
     TokenID unk_id_ = TOKEN_INVALID;
 
     // Phase 33: literal special-token strings (control/user-defined) used when

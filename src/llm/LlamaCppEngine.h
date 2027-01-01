@@ -50,12 +50,15 @@ public:
                           std::atomic<bool>* cancel_flag = nullptr);
 
     // Adjust generation settings between runs (does not reload the model).
+    // max_new_tokens: negative = until the model is done or the context is full, 0 = unchanged.
     void setGeneration(int max_new_tokens, float temperature, uint32_t seed) {
-        if (max_new_tokens > 0) config_.max_new_tokens = max_new_tokens;
+        if (max_new_tokens != 0) config_.max_new_tokens = max_new_tokens;
         config_.temperature = temperature;
         config_.seed = seed;
     }
     int contextSize() const { return config_.n_ctx; }
+    /// Number of tokens of a prompt, or -1 on failure.
+    int countTokens(const std::string& text, bool parse_special) const;
 
     // Phase 33: per-run wall-clock budget and stop sequences (does not reload).
     void setBudget(int time_budget_ms, std::vector<std::string> stop_sequences) {

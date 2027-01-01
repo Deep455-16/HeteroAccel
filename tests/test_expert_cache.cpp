@@ -422,6 +422,14 @@ void testMemoryPressure(const Fixture& f) {
     AGR_CHECK(run(700) && c.stats().resident_bytes == squeezed);
     AGR_CHECK(run(4000) && c.stats().resident_bytes == full);
     MemoryTelemetry::setSimulatedDecompressedBytesForTesting(0);
+    // A device without room for it gets half of it back, which stays so for the time asked for and a while after that.
+    const uint64_t back = c.giveBack(300);
+    const uint64_t halved = c.stats().resident_bytes;
+    AGR_CHECK(back > 0 && halved == full - back && halved >= full / 2 - 8 * c.slotBytes() && halved <= full * 2 / 3);
+    AGR_CHECK(run(700) && c.stats().resident_bytes == halved);
+    for (int i = 0; i < 5; ++i) (void)c.giveBack(0);
+    AGR_CHECK(c.stats().resident_bytes >= EXPERTS * c.slotBytes() && run(8));
+    AGR_CHECK(run(1200) && c.stats().resident_bytes == full);
     uint64_t hooked = 0;
     for (const auto& kv : live) hooked += kv.second.bytes;
     AGR_CHECK(hooks_ok && hooked == full);

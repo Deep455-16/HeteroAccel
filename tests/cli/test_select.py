@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,6 @@ try:
     import fcntl
     import pty
     import select
-    import struct
     import termios
 except ImportError:
     pty = None
@@ -137,8 +137,8 @@ class Base(unittest.TestCase):
         self.qwen = self.root / "models/Qwen3-30B-A3B" / QWEN
         self.coder = self.root / "models/coder" / CODER
 
-    def run_cli(self, *args):
-        p = subprocess.run([ARGS.cli, *map(str, args)], cwd=self.root, env={**os.environ, "HYDROXL_ROOT": str(self.root)}, stdin=subprocess.DEVNULL,
+    def run_cli(self, *args, typed=""):
+        p = subprocess.run([ARGS.cli, *map(str, args)], cwd=self.root, env={**os.environ, "HYDROXL_ROOT": str(self.root)}, input=typed.encode(),
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
@@ -382,6 +382,56 @@ class WithoutTerminal(Base):
         code, out, err = self.run_cli("bench", "--all", "--json")
         self.assertEqual(0, code, err)
         self.assertEqual(3, len(json.loads(out)["models"]))
+
+    def answers(self, *args, typed):
+        """What `hydroxl chat` prints for each message, and the status it reports for it. In the vocabulary of the small
+        models the instructions alone have about 500 tokens, so they get more context than they were made for."""
+        for path, key in ((self.qwen, b"qwen3moe.context_length"), (self.coder, b"qwen3next.context_length")):
+            data = path.read_bytes()
+            at = data.index(key) + len(key) + 4  # after the type
+            path.write_bytes(data[:at] + struct.pack("<I", 1024) + data[at + 4:])
+        messages = "".join(f"{m}\n/context\n" for m in typed)
+        code, out, err = self.run_cli("chat", *args, "--n-ctx", 1024, typed=messages + "/exit\n")
+        self.assertEqual(0, code, out + err)
+        parts = re.split(r"Last answer   : (\w+), (\d+) tokens", CONTROL.sub("", out))
+        self.assertEqual(3 * len(typed) + 1, len(parts), out)
+        return [(parts[i], parts[i + 1], int(parts[i + 2])) for i in range(0, len(parts) - 1, 3)]
+
+    def test_an_answer_ends_by_itself_or_says_why(self):
+        ENDINGS = {"COMPLETED_EOS": None, "CONTEXT_EXHAUSTED": "[incomplete: the context of 1024 tokens is full", "REPETITION_STOPPED": "[incomplete: stopped because "}
+        for model in ("qwen3-30b", "coder-next"):
+            for text, status, tokens in self.answers(model, typed=["hello", "world", "hello world"]):
+                with self.subTest(model=model, status=status):
+                    self.assertIn(status, ENDINGS)
+                    self.assertIn("unlimited, up to the context window", text)
+                    self.assertNotIn("limit of", text)
+                    if ENDINGS[status]:
+                        self.assertIn(ENDINGS[status], text)
+                    else:
+                        self.assertNotIn("incomplete", text)
+
+    def test_a_limit_is_kept_and_named(self):
+        for limit in (3, 5):
+            for text, status, tokens in self.answers("coder-next", "--max-tokens", limit, typed=["hello", "world"]):
+                self.assertEqual(("USER_TOKEN_LIMIT_REACHED", limit), (status, tokens))
+                self.assertIn(f"[incomplete: your limit of {limit} tokens is reached", text)
+        config = self.root / ".hydroxl/config.toml"
+        config.write_text(config.read_text(encoding="utf-8").replace("[runtime]", "[runtime]\nmax_tokens = 4"), encoding="utf-8")
+        self.assertEqual(4, self.answers("coder-next", typed=["hello"])[0][2])
+        self.assertGreater(self.answers("coder-next", "--max-tokens", "unlimited", typed=["hello"])[0][2], 4)
+
+    def test_a_message_that_does_not_fit_is_not_sent(self):
+        long, short = self.answers("coder-next", typed=["hello " * 300, "hello"])
+        self.assertEqual(("CONTEXT_EXHAUSTED", 0), long[1:])
+        self.assertIn("[not sent: ", long[0])
+        self.assertNotIn("[not sent: ", short[0])
+        self.assertGreater(short[2], 0)
+
+    def test_bench_needs_a_number(self):
+        code, out, err = self.run_cli("bench", "coder-next", "--max-tokens", "unlimited")
+        self.assertNotEqual(0, code)
+        self.assertIn("fixed amount of work", out + err)
+        self.assert_nothing_ran(out + err)
 
     def test_scan_lists_a_split_model_once(self):
         code, out, _ = self.run_cli("models", "scan", "--json")

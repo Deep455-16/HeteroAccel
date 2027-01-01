@@ -83,6 +83,7 @@ private:
     uint32_t max_seq_len_ = 0;
     uint32_t head_dim_    = 0;
     uint32_t seq_len_     = 0;  ///< Current filled position count
+    uint32_t written_     = 0;  ///< Positions written since the last reset(), also those that truncate() gave up
     bool     allocated_   = false;
 
     // k_data_[layer] and v_data_[layer] each store:

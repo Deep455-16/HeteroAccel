@@ -26,6 +26,7 @@ bool HydroXLKVCache::allocate(uint32_t n_layers, uint32_t n_kv_heads,
     max_seq_len_ = max_seq_len;
     head_dim_    = head_dim;
     seq_len_     = 0;
+    written_     = 0;
 
     size_t per_layer = static_cast<size_t>(per_layer_floats);
     try {
@@ -63,9 +64,15 @@ size_t HydroXLKVCache::memoryBytes() const {
 
 void HydroXLKVCache::reset() {
     seq_len_ = 0;
-    // Zero the cache data (preserves allocation)
-    for (auto& v : k_data_) std::fill(v.begin(), v.end(), 0.0f);
-    for (auto& v : v_data_) std::fill(v.begin(), v.end(), 0.0f);
+    // Zero what was written (preserves allocation). The rest of a large context was never touched.
+    const size_t row = static_cast<size_t>(max_seq_len_) * head_dim_;
+    const auto used = static_cast<std::ptrdiff_t>(static_cast<size_t>(written_) * head_dim_);
+    for (auto* data : {&k_data_, &v_data_}) {
+        for (auto& v : *data) {
+            for (size_t at = 0; at < v.size(); at += row) std::fill_n(v.begin() + static_cast<std::ptrdiff_t>(at), used, 0.0f);
+        }
+    }
+    written_ = 0;
 }
 
 void HydroXLKVCache::truncate(uint32_t new_len) {
@@ -91,6 +98,7 @@ bool HydroXLKVCache::writeKV(uint32_t layer, uint32_t pos,
     if (pos + 1u > seq_len_) {
         seq_len_ = pos + 1u;
     }
+    written_ = std::max(written_, pos + 1u);
     return true;
 }
 

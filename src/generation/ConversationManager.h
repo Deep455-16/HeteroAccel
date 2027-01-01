@@ -7,10 +7,13 @@
 //   - Multi-turn history storage with clean assistant-reply commits (strips
 //     residual reasoning blocks so history cannot be contaminated).
 //   - Context-window budgeting with deterministic, zero-inference-overhead
-//     rolling summary of evicted older turns.
+//     rolling summary of evicted older turns. Whole exchanges are condensed,
+//     several at a time, so that the following prompts begin alike and the
+//     KV cache stays useful.
 
 #pragma once
 
+#include "generation/Completion.h"
 #include "generation/ModelChatAdapter.h"
 
 #include <functional>
@@ -22,7 +25,7 @@ namespace generation {
 
 struct ConversationConfig {
     int context_tokens = 2048;
-    int max_output_tokens = 1024;
+    int max_output_tokens = kUntilDone;   ///< A limit for the reply, or kUntilDone
     int safety_margin_tokens = 64;
     std::string custom_system_prompt;     ///< Empty => default concise assistant instruction
     bool include_runtime_identity = false; ///< Strictly OFF by default for session isolation
@@ -35,7 +38,9 @@ struct PreparedTurn {
     bool starts_in_reasoning = false;
     std::vector<std::string> stop_sequences;
     int estimated_prompt_tokens = 0;
-    int turns_evicted = 0;
+    int turns_evicted = 0;      ///< Messages that are only part of the summary
+    int newly_evicted = 0;      ///< Of these, the ones that were not in the last prompt
+    bool fits = true;           ///< False if the newest message alone leaves no room for a reply
 };
 
 using TokenCounterFn = std::function<int(const std::string& text, bool parse_special)>;
@@ -72,18 +77,25 @@ public:
     void reset();
     void setHistory(const std::vector<ChatMessage>& messages);
 
-    /// Render the current conversation within the configured token budget.
-    PreparedTurn buildTurnPrompt(bool enable_thinking, TokenCounterFn counter = nullptr) const;
+    /// Render the current conversation within the configured token budget. Without `counter`, token counts are estimated.
+    /// `begun`: a reply to go on with. The prompt then ends with it, after an empty reasoning block.
+    PreparedTurn buildTurnPrompt(bool enable_thinking, TokenCounterFn counter = nullptr, const std::string& begun = "");
+
+    /// Tokens a prompt may have. The rest is kept free for the reply; a reply that turns out longer still gets
+    /// the room of older turns, see orchestration::generateReply().
+    int promptBudget() const;
 
 private:
     static std::string trimCopy(const std::string& s);
-    static std::string condenseTurns(const std::vector<ChatMessage>& evicted);
+    /// The newest answer among them keeps its last `tail_chars`, so that "continue" has something to go on from.
+    static std::string condenseTurns(const std::vector<ChatMessage>& evicted, size_t max_chars, size_t tail_chars);
     int countTokens(const std::string& text, const TokenCounterFn& counter) const;
 
     ModelChatProfile profile_;
     ConversationConfig config_;
     std::vector<ChatMessage> turns_;
     std::string evicted_summary_;
+    size_t evicted_ = 0;  ///< Messages at the beginning that no longer fit
 };
 
 } // namespace generation

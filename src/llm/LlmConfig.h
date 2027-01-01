@@ -26,7 +26,7 @@ struct LlmConfig {
     // Context / generation
     int      n_ctx         = 2048;    // Context length (tokens)
     int      n_batch       = 512;     // Batch size for prompt eval
-    int      max_new_tokens = 256;    // Maximum tokens to generate
+    int      max_new_tokens = 256;    // Maximum tokens to generate; negative = until done or the context is full
     float    temperature    = 0.7f;   // Sampling temperature
     uint32_t seed           = 42;     // RNG seed for reproducibility
     int      n_threads      = 0;      // 0 = auto-select

@@ -156,6 +156,26 @@ std::string InstalledModel::problem() const {
     return backends.empty() ? "no backend in this build" : backends.front().reason;
 }
 
+int automaticContext(const std::string& path, const std::string& backend_id) {
+    const auto report = agr::compat::validateModelFile(path);
+    const int most = report.info.context_length > 0 ? static_cast<int>(std::min<uint64_t>(report.info.context_length, 8192)) : kSmallestContext;
+    auto& hw = agr::orchestration::HardwareDetector::instance();
+    hw.detect();
+    const bool cpu = backend_id == "hydroxl_cpu";
+    const auto* gpu = cpu ? nullptr : hw.best_metal_gpu();
+    const uint64_t gpu_limit = gpu ? gpu->vram_bytes : 0, room = 512ull << 20;
+    const uint64_t free = agr::MemoryTelemetry::captureSystem().available_reclaimable_bytes;
+    const uint64_t per_value = cpu || backend_id == "hydroxl_vulkan" ? 4 : 2;
+    const uint64_t kv_limit = std::min<uint64_t>(free / 2, 4ull << 30);  // HydroXLKVCache takes no more than 4 GiB
+    const auto kv = [&](int ctx) { return report.kv_values_per_token * static_cast<uint64_t>(ctx) * per_value; };
+    const auto onGpu = [&](int ctx) { return report.info.file_size_bytes + kv(ctx) + room <= gpu_limit; };
+    for (int ctx = most; ctx > kSmallestContext; ctx /= 2) {
+        // It may take half of what is free now, and must not push a model off the GPU that fits otherwise.
+        if (kv(ctx) <= kv_limit && (gpu_limit == 0 || onGpu(ctx) || !onGpu(kSmallestContext))) return ctx;
+    }
+    return std::min(most, kSmallestContext);
+}
+
 InstalledModel describeModel(const std::string& path, int n_ctx) {
     InstalledModel m;
     m.file = inspectGgufModel(path);
@@ -169,7 +189,7 @@ InstalledModel describeModel(const std::string& path, int n_ctx) {
     const auto registered = orch.backends();
 
     agr::compat::ValidateOptions opt;
-    opt.requested_ctx = static_cast<uint32_t>(std::max(1, n_ctx));
+    opt.requested_ctx = static_cast<uint32_t>(n_ctx > 0 ? n_ctx : kSmallestContext);
     if (m.file.context_length) opt.requested_ctx = std::min(opt.requested_ctx, m.file.context_length);
     opt.available_ram_bytes = agr::MemoryTelemetry::captureSystem().total_physical_bytes;
     const auto report = agr::compat::validateModelFile(path, opt);

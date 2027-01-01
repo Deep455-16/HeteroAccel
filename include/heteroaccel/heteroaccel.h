@@ -91,7 +91,7 @@ typedef struct {
     const char* prompt;          // text prompt (may be NULL if token_ids provided)
     const int*  token_ids;       // pre-tokenized ids (may be NULL)
     int         n_token_ids;     // count of token_ids
-    int         max_new_tokens;  // maximum number of generated tokens
+    int         max_new_tokens;  // maximum number of generated tokens; negative: until the model is done or the context is full
     float       temperature;     // sampling temperature (0.0 = greedy)
     float       top_p;           // nucleus sampling threshold
 } HaInferParams;
@@ -246,7 +246,7 @@ typedef struct {
 
 typedef struct {
     const char* prompt;
-    int         max_tokens;
+    int         max_tokens;         // negative: until the model is done or the context is full
     float       temperature;
     float       top_p;
     int         top_k;
@@ -299,6 +299,9 @@ HA_API HaError   ha_infer_stream_ex(HaSession session,
                                     void* user_data,
                                     HaResult* result_out);
 HA_API HaResult  ha_infer_ex(HaSession session, const HaInferParamsEx* params);
+/// Why the last inference of this session ended: "eos", "stop_sequence", "max_tokens", "context_limit", "time_budget",
+/// "cancelled" or "error". Only the first two are complete replies. Valid until the next call; "" if there was none.
+HA_API const char* ha_session_last_finish_reason(HaSession session);
 HA_API HaError   ha_session_last_telemetry(HaSession session,
                                            HaExecutionTelemetry* out,
                                            char* json_buf,

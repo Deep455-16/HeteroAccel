@@ -38,7 +38,7 @@ struct LlmResult {
     double  tokens_per_sec = 0.0;     // output_tokens / (generation_ms / 1000)
 
     // Phase 33: why generation ended ("eos", "max_tokens", "stop_sequence",
-    // "time_budget", "cancelled", "context_limit").
+    // "time_budget", "cancelled", "context_limit", "error").
     std::string finish_reason;
 };
 

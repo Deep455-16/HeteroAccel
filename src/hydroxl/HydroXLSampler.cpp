@@ -47,7 +47,7 @@ TokenID HydroXLSampler::sample(const float* logits, uint32_t vocab_size,
         }
     }
     if (!any_valid) {
-        return 0;
+        return TOKEN_INVALID;  // a failed forward pass, not a choice of token 0
     }
     std::vector<float>& scores = scores_;
 
@@ -229,6 +229,7 @@ TokenID HydroXLSampler::sampleCandidates(const float* cand_vals,
     };
     std::sort(indices_.begin(), indices_.end(), better);
 
+    if (std::isnan(cand_vals[indices_[0]])) return TOKEN_INVALID;
     if (params_.temperature <= 0.0f) {
         return static_cast<TokenID>(cand_idxs[indices_[0]]);
     }
@@ -248,7 +249,7 @@ TokenID HydroXLSampler::sampleCandidates(const float* cand_vals,
         }
     }
     if (!std::isfinite(max_s)) {
-        return static_cast<TokenID>(cand_idxs[indices_[0]]);
+        return max_s > 0.0f ? static_cast<TokenID>(cand_idxs[indices_[0]]) : TOKEN_INVALID;
     }
 
     scores_.resize(k);

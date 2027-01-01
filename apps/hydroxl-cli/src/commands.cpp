@@ -2,6 +2,8 @@
 #include "commands.h"
 #include "terminal.h"
 
+#include "generation/Completion.h"
+
 #include <algorithm>
 #include <cctype>
 #include <iostream>
@@ -154,12 +156,14 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
             else return cmd;
         } else if (a == "--max-tokens" || a == "-n") {
             if (auto* v = needVal("--max-tokens")) {
-                try { cmd.max_tokens = std::stoi(*v); }
-                catch (...) { cmd.error = "Invalid integer for --max-tokens: " + *v; return cmd; }
+                if (!agr::generation::parseTokenLimit(*v, cmd.max_tokens)) {
+                    cmd.error = "--max-tokens takes a positive number or \"unlimited\", not: " + *v;
+                    return cmd;
+                }
             } else return cmd;
         } else if (a == "--ctx" || a == "--n-ctx" || a == "-c") {
             if (auto* v = needVal("--n-ctx")) {
-                try { cmd.n_ctx = std::stoi(*v); }
+                try { cmd.n_ctx = *v == "auto" ? 0 : std::stoi(*v); }
                 catch (...) { cmd.error = "Invalid integer for --n-ctx: " + *v; return cmd; }
             } else return cmd;
         } else if (a == "--temp" || a == "--temperature") {
@@ -200,6 +204,8 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
         cmd.error = "--all cannot be combined with --all-backends, --check or --report.";
     } else if (cmd.new_prompts && cmd.same_prompt) {
         cmd.error = "--new-prompts and --same-prompt exclude each other.";
+    } else if (cmd.command == "bench" && cmd.max_tokens == agr::generation::kUntilDone) {
+        cmd.error = "A benchmark needs a fixed amount of work, so bench --max-tokens takes a number.";
     }
     return cmd;
 }
@@ -274,8 +280,8 @@ void printCliHelp(const std::string& topic) {
                   << "Options:\n"
                   << "  --backend <auto|metal|cpu|llama.cpp|vulkan|cuda>  Backend (default: from the configuration)\n"
                   << "  --model <name|path.gguf>   The model, as an option\n"
-                  << "  --n-ctx <N>                Context length\n"
-                  << "  --max-tokens <N>           Longest answer\n"
+                  << "  --n-ctx <N|auto>           Context length (default: auto, by the model and the free memory)\n"
+                  << "  --max-tokens <N|unlimited> Longest answer (default: unlimited, the model ends its answers itself)\n"
                   << "  --temp <T>                 Temperature\n"
                   << "  --speculate                Guess repeated text and check several tokens at once\n\n";
         printChatHelp();

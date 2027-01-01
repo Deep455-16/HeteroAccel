@@ -12,6 +12,7 @@
 #include "llama.h"
 
 #include "compat/ModelValidator.h"
+#include "hardware/MemoryTelemetry.h"
 #include "hydroxl/ArchRegistry.h"
 #include "hydroxl/ExpertCache.h"
 #include "hydroxl/GatedDeltaMetal.h"
@@ -749,8 +750,12 @@ void testGatedDeltaMetal() {
         AGR_CHECK(ok && worst < 1e-4);
     }
 
-    // If the GPU gives up waiting in the middle of a sequence, the state is rebuilt and the answer is the same.
-    {
+    // If the GPU gives up waiting in the middle of a sequence, the state is rebuilt and the answer is the same. Short of
+    // memory, a token's experts cannot all stay pinned, so the GPU gets a command buffer per layer and never waits. The
+    // test sets the state of the memory itself, so that it does not depend on what else is open on this machine.
+    for (const auto pressure : {SystemMemoryPressure::NORMAL, SystemMemoryPressure::WARNING}) {
+        const bool waits = pressure == SystemMemoryPressure::NORMAL;
+        MemoryTelemetry::setSimulatedAvailableBytesForTesting(8ull << 30, pressure);
         const Case c = findCase("qwen3next");
         build(c).write(path);
         std::vector<float> ref, got;
@@ -764,11 +769,12 @@ void testGatedDeltaMetal() {
                 if (p == n / 2) gpu.setSharedSignalling(true, 0);  // the next command buffers give up at once
                 ok = ok && gpu.run(&toks[p], 1, p, got, true, err);
             }
-            std::cout << "  recovered from: " << gpu.fallbackReason() << "\n";
-            AGR_CHECK(ok && !gpu.sharedSignalling() && !gpu.fallbackReason().empty() && gpu.nextPosition() == n);
+            std::cout << "  " << (waits ? "recovered from: " + gpu.fallbackReason() : "never waits with little memory") << "\n";
+            AGR_CHECK(ok && gpu.sharedSignalling() == !waits && gpu.fallbackReason().empty() == !waits && gpu.nextPosition() == n);
             AGR_CHECK(ok && maxDiff(got, ref) / spread(ref) < 1e-3);
         }
     }
+    MemoryTelemetry::clearSimulatedAvailableBytesForTesting();
 
     // A file that becomes unreadable ends the token with an error instead of hanging the GPU.
     build(findCase("qwen3next")).write(path);
@@ -786,6 +792,60 @@ void testGatedDeltaMetal() {
     }
     std::remove(path.c_str());
     std::remove(exact.c_str());
+}
+
+/// Another program can take the GPU's memory at any time. Whatever fails then, the model gives some of its own back,
+/// rebuilds its state and ends up with the same scores.
+void testGpuOutOfMemory() {
+    if (GatedDeltaMetal::workingSetLimit() == 0) return;
+    const std::string path = "test_arch_parity_full.gguf";
+    const auto toks = prompt();
+    const uint32_t n = static_cast<uint32_t>(toks.size()), half = n / 2;
+    build(findCase("qwen3next")).write(path);
+    HydroXLModel m;
+    std::string err;
+    GatedDeltaMetal gpu;
+    AGR_CHECK(m.load(path) && gpu.init(m, CTX, 64u << 20, err));
+    // A prompt in batches, a few answers, guesses that are taken back, and more answers
+    std::vector<float> guesses;
+    const auto talk = [&](std::vector<float>& out) {
+        bool ok = gpu.run(toks.data(), half, 0, out, true, err);
+        uint32_t p = half;
+        for (; ok && p < half + 3; ++p) ok = gpu.run(&toks[p], 1, p, out, true, err);
+        ok = ok && gpu.save(err) && gpu.run(toks.data(), 3, p, guesses, true, err, true) && gpu.restore(err);
+        ok = ok && gpu.run(&toks[p], 2, p, out, true, err);
+        for (p += 2; ok && p < n; ++p) ok = gpu.run(&toks[p], 1, p, out, true, err);
+        return ok && gpu.nextPosition() == n;
+    };
+    for (const bool signal : {false, true}) {
+        gpu.setSharedSignalling(signal);
+        std::vector<float> ref, got;
+        AGR_CHECK(talk(ref) && gpu.stats().memory_recoveries == 0);
+        const auto guessed = guesses;
+        uint32_t failures = 0;
+        bool ok = true;
+        double worst = 0;
+        for (uint32_t skip = 0; ok && skip < 400; skip += skip < 12 ? 1 : 11) {
+            gpu.resetStats();
+            MemoryTelemetry::setSimulatedGpuMemoryFailuresForTesting(skip, 1 + skip % 2);
+            ok = talk(got);
+            MemoryTelemetry::setSimulatedGpuMemoryFailuresForTesting(0, 0);
+            if (gpu.stats().memory_recoveries == 0) break;  // beyond the end
+            ++failures;
+            worst = std::max({worst, maxDiff(got, ref) / spread(ref), maxDiff(guesses, guessed) / spread(guessed)});
+        }
+        std::cout << "  out of GPU memory at " << failures << " places, signal=" << signal << ": relative max diff " << worst << " " << err << "\n";
+        AGR_CHECK(ok && failures > 10 && worst < 1e-4);
+        AGR_CHECK(gpu.fallbackReason().empty() && (!signal || gpu.sharedSignalling()));
+
+        // No end to it: a plain message after a few tries, and the next conversation works again.
+        MemoryTelemetry::setSimulatedGpuMemoryFailuresForTesting(signal ? 20 : 0, 1u << 30);
+        AGR_CHECK(!talk(got) && err == kGpuOutOfMemory);
+        MemoryTelemetry::setSimulatedGpuMemoryFailuresForTesting(0, 0);
+        AGR_CHECK(talk(got) && maxDiff(got, ref) / spread(ref) < 1e-4);
+        gpu.resetStats();
+    }
+    std::remove(path.c_str());
 }
 
 /// Feeds a text that repeats itself, with a surprise now and then, with and without checking guesses. The
@@ -1050,6 +1110,7 @@ int main(int argc, char** argv) {
     testPagedExperts();
     std::cout << "=== Gated DeltaNet on the GPU ===\n";
     testGatedDeltaMetal();
+    testGpuOutOfMemory();
     testGatedDeltaWide();
     std::cout << "=== Checking guesses ===\n";
     testSpeculationOnGraphs();

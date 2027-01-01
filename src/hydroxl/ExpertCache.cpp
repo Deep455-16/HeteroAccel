@@ -718,6 +718,16 @@ void ExpertCache::tick(uint32_t tokens) {
     s_.pressure_shrinks += freed;
 }
 
+uint64_t ExpertCache::giveBack(uint32_t hold) {
+    std::lock_guard<std::mutex> lk(m_);
+    const uint32_t before = live_slots_, target = std::max(floor_slots_, live_slots_ / 2);
+    while (live_slots_ > target && freeOneChunk()) {}
+    limit_slots_ = std::max(live_slots_, floor_slots_);
+    grow_after_ = std::max(grow_after_, token_ + hold + kShrinkHoldTokens);
+    s_.pressure_shrinks += live_slots_ < before;
+    return static_cast<uint64_t>(before - live_slots_) * slot_bytes_;
+}
+
 ExpertCacheStats ExpertCache::stats() const {
     std::lock_guard<std::mutex> lk(m_);
     ExpertCacheStats r = s_;
