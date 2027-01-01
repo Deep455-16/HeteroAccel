@@ -7,13 +7,13 @@ decoding, context 2048. Only models that were actually run are listed. Raw resul
 
 | Model | Backend | Decode, sustained | Peak | Target | Status |
 |---|---|---:|---:|---|---|
-| Qwen3-Coder-Next 80B Q4_1 (46.8 GiB) | Metal | **51–54 tok/s**, new prompts | 62.0 | 50 | TARGET ACHIEVED |
+| Qwen3-Coder-Next 80B Q4_1 (46.8 GiB) | Metal | **50–54 tok/s**, new prompts ³ | 62.0 | 50 | TARGET ACHIEVED, no margin |
 | | CPU | 32–33 tok/s, new prompts | 35.7 | 50 | BELOW TARGET |
-| Qwen3-30B-A3B IQ4_XS (15.3 GiB) | Metal | **100.4 tok/s** (95.0 over 1024 tokens) | 100.5 | 95, goal 110 | TARGET ACHIEVED |
+| Qwen3-30B-A3B IQ4_XS (15.3 GiB) | Metal | **117.1 tok/s**, new prompts (114.3 over 1024 tokens) | 120.4 | 95, goal 110 | TARGET and goal ACHIEVED |
 | | CPU | 63–71 tok/s, new prompts | 75.8 | 50 | TARGET ACHIEVED |
 
-These are the last complete sessions of both models. Decoding and prompts were improved after them and the full models have not
-been measured again yet, see [Since then](#since-then).
+³ The latest two sessions, four prompts of 256 tokens each, gave [50.35](benchmarks/hydroxl_bench_20270101_164634.json) and
+[49.98](benchmarks/hydroxl_bench_20270101_164524.json) tok/s, the second just under the target. Single answers range from 41 to 62 tok/s.
 
 *Sustained* is all tokens divided by all the time, over 3 to 9 runs. *New prompts* means a different prompt in every run.
 
@@ -35,18 +35,22 @@ decoding. llama.cpp is version 47c786924, measured on the same machine. The aim 
 
 | Test | 30B, HydroXL Metal | llama.cpp Metal | | 80B, HydroXL Metal | llama.cpp CPU ¹ | |
 |---|---:|---:|---:|---:|---:|---:|
-| pp32 | 514 | 360 | 1.43× | 79 | 14.1 | 5.6× |
-| pp128 | 1187 | 950 | 1.25× | 94 | 23.6 | 4.0× |
-| pp512 | 2169 | 1552 | 1.40× | 92 | 24.4 | 3.8× |
-| pp1024 | 2372 | 1470 | **1.61×** | 98 | 24.1 | 4.1× |
-| tg128 | 101.5 | 93.4 | 1.09× | 52.3 | 15.7 | 3.3× |
+| pp32 | 531 | 360 | 1.47× | 82 | 14.1 | 5.8× |
+| pp128 | 1266 | 950 | 1.33× | 198 | 23.6 | 8.4× |
+| pp512 | 2231 | 1552 | 1.44× | 398 | 24.4 | 16× |
+| pp1024 | 2522 | 1470 | **1.72×** | 600 | 24.1 | 25× |
+| tg128 | 117.5 | 93.4 | 1.26× | 52.3 | 15.7 | 3.3× |
 
 ¹ The 80B model does not fit into GPU memory, and **loading it with llama.cpp on Metal made this Mac restart**. Mixed CPU and
 GPU settings of llama.cpp were not tested for that reason. On the CPU alone HydroXL is 2.2 to 4.3 times as fast for prompts
 and 1.7 times for decoding.
 
-The table shows the latest session. An earlier one of the 80B model on Metal gave 83, 99, 104 and 104 tok/s for the prompts and
-48.0 for tg128, where single runs varied by 8 tok/s. The 30B model varied by at most 4% between sessions.
+The table shows the latest session ([30B](benchmarks/hydroxl_standard_20270101_164346.json),
+[80B](benchmarks/hydroxl_standard_20270101_163336.json)). The pp32 result of the 80B model varied by 15 tok/s between runs.
+
+**With real text the 80B model is slower than in the table.** The benchmark repeats the same random tokens, so many experts are
+still in memory. A text of 1,024 tokens ran at 357 tok/s right after the program started and 1,000 to 1,088 tokens at 416 to 480
+afterwards (single runs of a test program). Reading experts from the disk is the limit: 27 to 34 GB for such a prompt.
 
 ### What the hardware allows for the 30B model
 
@@ -58,15 +62,20 @@ The table shows the latest session. An earlier one of the 80B model on Metal gav
   limits them to roughly 580 tok/s. This is an estimate, not a measurement.
 - **Long prompts** are limited by arithmetic. There is still room.
 
-### Since then
+### Before
 
-- **Decoding, 30B:** [117.7 tok/s](benchmarks/hydroxl_bench_20270101_145059.json) with 128 tokens (two runs) and
-  [111.0](benchmarks/hydroxl_bench_20270101_145230.json) with 1,024 (one run), taken while tuning commit `f4c1fbd`. That is about
-  1.26 times llama.cpp. These runs answer a prompt greedily, while the table above feeds random tokens.
-- **Queueing the next token early** (`5a6012b`) came later and saves about 0.24 ms per token when decoding greedily. Its effect on
-  the full 30B model is not measured.
-- **Prompts** of a copy of the 30B model with only its first 8 layers, against llama.cpp on the same copy: 1.36 times as fast
-  with 32 tokens, 1.43 with 128, 1.48 with 512 and 1.79 with 1,024. The full model is not measured.
+| Test, tok/s | 30B, M24 | 30B, now | 80B, M24 | 80B, now |
+|---|---:|---:|---:|---:|
+| pp32 | 514 | 531 | 79 | 82 |
+| pp128 | 1187 | 1266 | 94 | 198 |
+| pp512 | 2169 | 2231 | 92 | 398 |
+| pp1024 | 2372 | 2522 | 98 | 600 |
+| tg128 | 101.5 | 117.5 | 52.3 | 52.3 |
+
+- **30B:** one attention pass per layer, the next token queued early (greedy decoding only, about 0.24 ms per token), weights
+  unpacked once per pass.
+- **80B:** prompts run on the matrix units in passes of up to 1,024 tokens (`028e7bc`). Before, a pass had 32 tokens and every token
+  read its own weights. The buffers take the place of 88 experts, which costs about 0.8% of decoding speed.
 
 ## Qwen3-Coder-Next 80B Q4_1
 
@@ -78,11 +87,11 @@ The table shows the latest session. An earlier one of the 80B model on Metal gav
 | New prompts, 32 tokens | – | 50.4 | – |
 | New prompts, 64 tokens | 19.3–19.6 | – | – |
 | New prompts, 128 tokens | – | 53.6 / 51.1 ² | 33.0 / 32.2 ² |
-| New prompts, 256 tokens | – | 54.0 | – |
+| New prompts, 256 tokens | – | 54.0 / 50.4 / 50.0 ² | – |
 | New prompts, 512 tokens | – | 52.6 | – |
 | First answer after starting the program, 128 tokens | – | 49.5 | – |
 
-² Two sessions. Single answers range from 42 to 62 tok/s, depending on how many experts they need from disk.
+² Several sessions. Single answers range from 42 to 62 tok/s, depending on how many experts they need from disk.
 
 - **Time per token on Metal:** about 19 ms, of which 5 to 6 ms are spent waiting for experts.
 - **Operations:** 95% run on the GPU. The CPU picks experts, reads them and samples. No run fell back to the CPU.
@@ -96,15 +105,15 @@ bandwidth or a smaller quantization changes that.
 
 ## Qwen3-30B-A3B IQ4_XS
 
-`qwen3moe`, 128 experts, 8 per token, fits into memory. Newer decode figures are [above](#since-then).
+`qwen3moe`, 128 experts, 8 per token, fits into memory.
 
-| | Before M18 | M24 |
-|---|---:|---:|
-| Metal decode, 256 tokens (tok/s) | 100.6 | 100.4 |
-| Metal decode, 1024 tokens (tok/s) | 95.2 | 95.0 |
-| Metal prompts, 512 tokens (tok/s) | 210 | **2169** |
-| Metal prompts, 1024 tokens (tok/s) | 200 | **2372** |
-| CPU decode, 256 tokens, new prompts (tok/s) | – | 63–71 |
+| | Before M18 | M24 | Now |
+|---|---:|---:|---:|
+| Metal decode, 256 tokens (tok/s) | 100.6 | 100.4 | **117.1** |
+| Metal decode, 1024 tokens (tok/s) | 95.2 | 95.0 | **114.3** |
+| Metal prompts, 512 tokens (tok/s) | 210 | 2169 | **2231** |
+| Metal prompts, 1024 tokens (tok/s) | 200 | 2372 | **2522** |
+| CPU decode, 256 tokens, new prompts (tok/s) | – | 63–71 | – |
 
 Prompts are faster because they run on the GPU's matrix units: see [MATRIX_UNITS.md](MATRIX_UNITS.md).
 

@@ -1,7 +1,7 @@
 {
   "about": "Speeds to preserve, as harmonic means. Checked by: hydroxl bench --check",
   "baselines": [
-    {"model": "Qwen_Qwen3-30B-A3B-IQ4_XS.gguf", "backend": "hydroxl_metal", "machine": "Apple M5 Pro, 15 threads, 24 GiB", "prompt_mode": "repeated", "max_tokens": 256, "runs": 5, "decode_tps": 100.0},
+    {"model": "Qwen_Qwen3-30B-A3B-IQ4_XS.gguf", "backend": "hydroxl_metal", "machine": "Apple M5 Pro, 15 threads, 24 GiB", "prompt_mode": "repeated", "max_tokens": 256, "runs": 5, "decode_tps": 120.3},
     {"model": "Qwen_Qwen3-30B-A3B-IQ4_XS.gguf", "backend": "hydroxl_cpu", "machine": "Apple M5 Pro, 15 threads, 24 GiB", "prompt_mode": "new", "max_tokens": 256, "runs": 5, "decode_tps": 63.1},
     {"model": "Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf", "backend": "hydroxl_metal", "machine": "Apple M5 Pro, 15 threads, 24 GiB", "prompt_mode": "new", "max_tokens": 128, "runs": 9, "decode_tps": 53.6},
     {"model": "Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf", "backend": "hydroxl_cpu", "machine": "Apple M5 Pro, 15 threads, 24 GiB", "prompt_mode": "new", "max_tokens": 128, "runs": 5, "decode_tps": 33.0}

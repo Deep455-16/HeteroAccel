@@ -25,7 +25,7 @@ HeteroAccel is a unified, hardware-adaptive, collaborative multi-engine inferenc
 > [!IMPORTANT]
 > **M2.5 Release Status (HEAD `bf6c48a`):** On **Apple M5 Pro (`24 GiB` unified memory, Metal)** running **`Qwen3-30B-A3B-IQ4_XS.gguf`** (`15.33 GiB`, `n_ctx=2048`, greedy), native **HydroXL Metal (`hydroxl_metal`)** achieves **`100.97 tok/s` median** at 256 tokens (`mean 100.94 ± 0.07`, `NORMAL` pressure, `0 MiB` additional swap, **`+31.54%`** above M0 `76.76 tok/s`) and **`95.37 tok/s` median** at 1024 tokens (`mean 95.22 ± 0.28`, `NORMAL` pressure, `0 MiB` additional swap) — paired with universal multi-model conversational intelligence (`ModelChatAdapter`, `ReasoningStreamParser`, `ConversationManager`). All **`155/155`** CTest suites pass at `b1c4b12` on both `HETEROACCEL_ENABLE_METAL=ON` and `HETEROACCEL_ENABLE_METAL=OFF`. See [M2.5 90+ tok/s Throughput Report](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md), [M2.5 Conversational Intelligence Report](docs/phases/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md), [M2.5 Memory Pressure Audit](docs/phases/M2_5_MEMORY_PRESSURE_AUDIT.md), and raw JSON artifacts ([256-tok](docs/benchmarks/hydroxl_bench_20261231_120932.json), [1024-tok](docs/benchmarks/hydroxl_bench_20261231_121026.json)).
 >
-> **M18–M24 (1 January 2027):** **`Qwen3-Coder-Next` 80B `Q4_1`** (`46.8 GiB`, twice the Mac's memory) now runs natively on Metal at **`51–54 tok/s`** on new prompts, from `19.3–19.6` on the CPU before. Prompts of 512 tokens on **`Qwen3-30B-A3B`** went from `210` to **`2,169 tok/s`**, with decoding unchanged at `100 tok/s`. Against llama.cpp on the same Mac, the 30B model is `1.25–1.6×` as fast for prompts and `1.09×` for decoding. A later change raised its decoding to about **`118 tok/s`** (`1.26×`); the full comparison has not been repeated since. See [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md).
+> **M18–M24 and after (1 January 2027):** **`Qwen3-Coder-Next` 80B `Q4_1`** (`46.8 GiB`, twice the Mac's memory) runs natively on Metal at **`50–54 tok/s`** on new prompts, from `19.3–19.6` on the CPU before, and reads prompts of 1,024 tokens at **`600 tok/s`** in the benchmark and `357–480 tok/s` with real text, from `98`. **`Qwen3-30B-A3B`** decodes at **`117 tok/s`** and reads prompts of 512 tokens at **`2,231 tok/s`**, from `210`. Against llama.cpp on the same Mac, the 30B model is `1.33–1.72×` as fast for prompts and `1.26×` for decoding. See [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md).
 >
 > **Hardware validation scope (`Physically validated` vs. `Compile/Runtime-tested` vs. `Planned`).** Physical hardware validation spans **(a)** **Apple M5 Pro (15C arm64, 24 GiB Unified Memory, Metal)** running `Qwen3-30B-A3B-IQ4_XS.gguf` (M0–M2.5 + Phases 36–39.1) and **(b)** Windows 11 **Intel Core i5-1235U (10C/12T) + Intel Iris Xe Graphics (Vulkan 1.3.250, 16 GB RAM)** running `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` (Phases 29–35). CUDA (`GGML_CUDA`, Linux CUDA 12.6 CI) is compile- and fallback-tested; physical NVIDIA GPU, native AMD ROCm, and multi-node execution remain **Planned / Pending Hardware**.
 
@@ -220,7 +220,7 @@ Every decoder listed below is verified against upstream GGML reference implement
 | **M22** | **Measured choice of backend, recovery after GPU errors** | ✅ Implemented + Hardware-Validated (`4ad9cd1`) | `--backend auto` ([docs/SCHEDULING.md](docs/SCHEDULING.md)). |
 | **M23** | **Checking guessed tokens (`--speculate`)** | ✅ Implemented + Hardware-Validated (`85947cc`) | Helps with edited text on the CPU; no gain for the 80B model ([docs/SPECULATION.md](docs/SPECULATION.md)). |
 | **M24** | **Hardening, targets, matrix units** | ✅ Implemented + Hardware-Validated (`f1832f3`) | `bench --standard`, `--report`, `--check`; prompts about ten times as fast on M5 GPUs ([docs/MATRIX_UNITS.md](docs/MATRIX_UNITS.md)). |
-| **After M24** | **Faster decoding and prompts on Metal** | ✅ Implemented + Hardware-Validated (`f4c1fbd` to `8b0bd19`) | One attention pass per layer, next token queued early, weights unpacked once for long prompts, Llama 3.1+ on Metal. Qwen3-30B-A3B decodes at about `118 tok/s` ([docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md#since-then)). |
+| **After M24** | **Faster decoding and prompts on Metal** | ✅ Implemented + Hardware-Validated (`f4c1fbd` to `028e7bc`) | One attention pass per layer, next token queued early, weights unpacked once for long prompts, Llama 3.1+ on Metal, Qwen3-Next prompts on the matrix units. Qwen3-30B-A3B decodes at `117 tok/s` ([docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md)). |
 
 ---
 
@@ -624,24 +624,26 @@ Apple M5 Pro, 24 GiB, `n_ctx=2048`, greedy. All runs at `NORMAL` pressure withou
 
 | Model | Test | Before | Now |
 |---|---|---:|---:|
-| Qwen3-Coder-Next 80B `Q4_1` | decode, new prompts | `19.3–19.6 tok/s` (CPU, 64 tok) | **`51–54 tok/s`** (Metal, 128–512 tok) |
+| Qwen3-Coder-Next 80B `Q4_1` | decode, new prompts | `19.3–19.6 tok/s` (CPU, 64 tok) | **`50–54 tok/s`** (Metal, 128–512 tok) |
+| Qwen3-Coder-Next 80B `Q4_1` | prompt of 1,024 tokens | `98 tok/s` (Metal) | **`600 tok/s`** (random tokens), `357–480 tok/s` (real text) |
 | Qwen3-Coder-Next 80B `Q4_1` | decode, repeated prompt, 256 tok | `25.3 tok/s` (CPU) | **`60.6 tok/s`** (Metal) |
-| Qwen3-30B-A3B `IQ4_XS` | decode, 256 tok | `100.6 tok/s` | `100.4 tok/s` |
-| Qwen3-30B-A3B `IQ4_XS` | decode, 128 tok, after M24 ([2 runs](docs/benchmarks/hydroxl_bench_20270101_145059.json)) | `101 tok/s` | **`117.7 tok/s`** |
-| Qwen3-30B-A3B `IQ4_XS` | prompt of 512 tokens | `210 tok/s` | **`2,169 tok/s`** |
+| Qwen3-30B-A3B `IQ4_XS` | decode, new prompts, 256 tok ([3 runs](docs/benchmarks/hydroxl_bench_20270101_165109.json)) | `100.4 tok/s` | **`117.1 tok/s`** |
+| Qwen3-30B-A3B `IQ4_XS` | decode, new prompts, 1,024 tok ([2 runs](docs/benchmarks/hydroxl_bench_20270101_165122.json)) | `95.0 tok/s` | **`114.3 tok/s`** |
+| Qwen3-30B-A3B `IQ4_XS` | prompt of 512 tokens | `210 tok/s` | **`2,231 tok/s`** |
 
 Against llama.cpp on the same Mac (`hydroxl bench --standard` and `llama-bench`, tok/s):
 
 | Test | 30B, HydroXL | llama.cpp, Metal | | 80B, HydroXL | llama.cpp, CPU¹ | |
 |---|---:|---:|---:|---:|---:|---:|
-| pp128 | 1187 | 950 | 1.25× | 94 | 23.6 | 4.0× |
-| pp512 | 2169 | 1552 | 1.40× | 92 | 24.4 | 3.8× |
-| pp1024 | 2372 | 1470 | 1.61× | 98 | 24.1 | 4.1× |
-| tg128 | 101.5 | 93.4 | 1.09× | 52.3 | 15.7 | 3.3× |
+| pp32 | 531 | 360 | 1.47× | 82 | 14.1 | 5.8× |
+| pp128 | 1266 | 950 | 1.33× | 198 | 23.6 | 8.4× |
+| pp512 | 2231 | 1552 | 1.44× | 398 | 24.4 | 16× |
+| pp1024 | 2522 | 1470 | 1.72× | 600 | 24.1 | 25× |
+| tg128 | 117.5 | 93.4 | 1.26× | 52.3 | 15.7 | 3.3× |
 
 ¹ The 80B model does not fit into GPU memory; loading it with llama.cpp on Metal made the Mac restart. Here a GPU is compared with a CPU. On the CPU alone HydroXL decodes 1.7 times as fast.
 
-The 30B column was measured before the last round of changes to decoding and prompts and will be repeated.
+The benchmark repeats the same random tokens, so much of what the 80B model needs is already in memory. With real text a prompt of 1,024 tokens ran at 357 tok/s right after starting and at 416 to 480 later.
 
 Small models against llama.cpp on Metal (five files from 0.6B to 3B, measured after those changes): prompts `1.04–1.99×`, decoding `1.06–1.28×`. [All figures](docs/MODEL_PERFORMANCE.md#small-models).
 
@@ -758,7 +760,7 @@ ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|
 ## 🗺️ Planned Roadmap (Not Yet Implemented)
 
 - **At least 1.5 times llama.cpp** for prompts and decoding, on more models. The focus is on large models: Qwen3-30B-A3B, Qwen3-Coder-Next 80B and others of that size. For Qwen3-30B-A3B, memory limits decoding to about 147 tok/s with one pass per token, `1.57×` llama.cpp.
-- **Matrix units for Qwen3-Next** and for the remaining quantizations.
+- **Matrix units** for the remaining quantizations.
 - **Native AMD ROCm & Multi-GPU tensor parallelism:** Beyond current Vulkan/CPU AMD routing and single-GPU selection.
 
 ## 🗂️ Repository Layout
