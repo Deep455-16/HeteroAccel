@@ -68,6 +68,21 @@ void GatedDeltaGraph::reset() {
     next_pos_ = 0;
 }
 
+void GatedDeltaGraph::save() {
+    saved_conv_ = conv_state_;
+    saved_memory_ = memory_;
+    saved_pos_ = next_pos_;
+}
+
+bool GatedDeltaGraph::restore() {
+    if (saved_pos_ == UINT32_MAX) return false;
+    conv_state_.swap(saved_conv_);
+    memory_.swap(saved_memory_);
+    next_pos_ = saved_pos_;
+    saved_pos_ = UINT32_MAX;
+    return true;
+}
+
 size_t GatedDeltaGraph::stateBytes() const {
     size_t n = 0;
     for (const auto& v : conv_state_) n += v.size() * sizeof(float);
@@ -196,7 +211,7 @@ bool GatedDeltaGraph::attentionLayer(uint32_t l, const float* x, uint32_t count,
 }
 
 bool GatedDeltaGraph::run(const uint32_t* tokens, uint32_t count, uint32_t pos_start,
-                          std::vector<float>& logits, bool compute_logits, std::string& error) {
+                          std::vector<float>& logits, bool compute_logits, std::string& error, bool every) {
     const auto& hp = model_->hparams();
     if (pos_start == 0) reset();
     if (pos_start != next_pos_) {
@@ -241,11 +256,14 @@ bool GatedDeltaGraph::run(const uint32_t* tokens, uint32_t count, uint32_t pos_s
     next_pos_ = pos_start + count;
     if (!compute_logits) return true;
 
-    std::vector<float> last(E);
-    rms_norm(hidden.data() + static_cast<size_t>(count - 1) * E, model_->outputNorm().data(), last.data(), E,
-             hp.rms_norm_eps);
-    logits.resize(hp.vocab_size);
-    if (!matvec_auto(model_->lmHead(), model_->lmHeadView(), 0, last.data(), logits.data(), hp.vocab_size, E)) {
+    const uint32_t rows = every ? count : 1;
+    std::vector<float> last(static_cast<size_t>(rows) * E);
+    for (uint32_t t = 0; t < rows; ++t) {
+        rms_norm(hidden.data() + static_cast<size_t>(count - rows + t) * E, model_->outputNorm().data(),
+                 last.data() + static_cast<size_t>(t) * E, E, hp.rms_norm_eps);
+    }
+    logits.resize(static_cast<size_t>(rows) * hp.vocab_size);
+    if (!matmul_auto(model_->lmHead(), model_->lmHeadView(), 0, last.data(), logits.data(), rows, hp.vocab_size, E)) {
         error = "LM head projection failed";
         return false;
     }

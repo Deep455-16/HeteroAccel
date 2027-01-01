@@ -630,6 +630,11 @@ void ExpertCache::tick(uint32_t tokens) {
     std::lock_guard<std::mutex> lk(m_);
     token_ += tokens;
     s_.tokens += tokens;
+    if (tokens > 1 && prefetch_helps_) {
+        // A batch selects too much at once to be fetched ahead. That says nothing about single tokens.
+        review_blocked_ = review_shadow_ = 0;
+        prefetch_review_ = token_ + kPrefetchReviewTokens;
+    }
     if (token_ >= prefetch_review_) {
         // The shadow cache tells how often layers would have waited without prefetching;
         // it has to save at least a tenth of that. How many guesses are right says nothing about this.

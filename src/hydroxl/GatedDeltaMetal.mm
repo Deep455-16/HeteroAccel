@@ -701,11 +701,11 @@ struct GatedDeltaMetal::Impl {
     void encodeAttention(Pass& p, const Layer& L, uint32_t T, uint32_t pos);
     void encodeFront(Pass& p, uint32_t l, uint32_t T, uint32_t pos);
     void encodeBack(Pass& p, uint32_t l, uint32_t T);
-    void encodeHead(Pass& p, uint32_t T);
-    void shareLogits(Pass& p, const char* kernel) {
+    void encodeHead(Pass& p, uint32_t T, uint32_t rows = 1);
+    void shareLogits(Pass& p, const char* kernel, uint32_t rows = 1) {
         [p.enc setComputePipelineState:pipe(kernel)];
         bind(p, {W(w_logits), S(s_logits)}, 0);
-        threads(p, hp.vocab_size, 1, 1, 256);
+        threads(p, NSUInteger(rows) * hp.vocab_size, 1, 1, 256);
         ++p.dispatches;
     }
 
@@ -730,7 +730,8 @@ struct GatedDeltaMetal::Impl {
         error = std::string("The GPU reported an error: ") + (p.cb.error ? p.cb.error.localizedDescription.UTF8String : "unknown");
         return false;
     }
-    bool runSplit(uint32_t T, uint32_t pos, bool logits, std::string& error);
+    bool runSplit(uint32_t T, uint32_t pos, uint32_t logits, std::string& error);  ///< logits: for how many of the last tokens
+    bool copyState(bool back, std::string& error);
     bool runSignalled(uint32_t pos, bool logits, std::string& error);
     /// A token's command buffer, encoded before the token is known.
     struct Token {
@@ -743,9 +744,14 @@ struct GatedDeltaMetal::Impl {
     bool await(const Pass& p, uint32_t value);
     void settle();
     Token token;
+    id<MTLBuffer> saved = nil;            ///< Copy of the recurrent state, made on first use
+    std::vector<std::pair<NSUInteger, NSUInteger>> recurrent;  ///< Where it is in `state`: offset, size
+    uint32_t saved_pos = UINT32_MAX;
+    id<MTLCommandBuffer> copying = nil;
     Pass running;                         ///< Committed and answered, perhaps not yet completed
     std::future<Token> ahead;             ///< Encoding the next token while this one runs
-    bool run(const uint32_t* tokens, uint32_t count, uint32_t pos, std::vector<float>& logits, bool want, std::string& error);
+    bool run(const uint32_t* tokens, uint32_t count, uint32_t pos, std::vector<float>& logits, bool want, std::string& error,
+             bool every);
     uint32_t tile() const {
         // Experts of one layer are pinned together.
         return std::max(1u, std::min(kTile, cache->capacity() / std::max(1u, 2 * hp.n_experts_used)));
@@ -828,6 +834,11 @@ bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget,
         s2[l] = take(state_bytes, rec ? size_t(vd) * D * 4 : size_t(max_seq) * kvd * 2);
     }
     state = [dev newBufferWithLength:std::max<NSUInteger>(state_bytes, 256) options:MTLResourceStorageModeShared];
+    for (uint32_t l = 0; l < hp.n_layers; ++l) {
+        if (!hp.isRecurrentLayer(l)) continue;
+        recurrent.push_back({s1[l], NSUInteger(hp.gdn_conv - 1) * channels * 4});
+        recurrent.push_back({s2[l], NSUInteger(vd) * D * 4});
+    }
 
     NSUInteger n = 0;
     const size_t F = sizeof(float);
@@ -840,10 +851,10 @@ bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget,
     w_hidden = take(n, size_t(T) * K * hp.n_ff_exp * F); w_moe = take(n, T * E * F);
     w_shh = take(n, T * std::max(1u, hp.n_ff_shexp) * F); w_sh = take(n, T * E * F);
     w_score = take(n, size_t(T) * hp.n_heads * max_seq * F);
-    w_logits = take(n, size_t(hp.vocab_size) * F);
+    w_logits = take(n, size_t(kMaxEvery) * hp.vocab_size * F);
     work = [dev newBufferWithLength:n options:MTLResourceStorageModePrivate];
     n = 0;
-    s_in = take(n, T * E * F); s_rot = take(n, size_t(T) * hp.n_rope_dim * F); s_logits = take(n, size_t(hp.vocab_size) * F);
+    s_in = take(n, T * E * F); s_rot = take(n, size_t(T) * hp.n_rope_dim * F); s_logits = take(n, size_t(kMaxEvery) * hp.vocab_size * F);
     scores_stride = size_t(T) * N * (1 + kAhead) * F;
     pairs_stride = (size_t(T) * K * sizeof(Pair) + 255) / 256 * 256;
     s_scores = take(n, scores_stride * hp.n_layers); s_pairs = take(n, pairs_stride * hp.n_layers);
@@ -1137,8 +1148,8 @@ void GatedDeltaMetal::Impl::encodeBack(Pass& p, uint32_t l, uint32_t T) {
     barrier(p);
 }
 
-void GatedDeltaMetal::Impl::encodeHead(Pass& p, uint32_t T) {
-    mul(p, head, W(w_x + size_t(T - 1) * hp.n_embd * sizeof(float)), W(w_logits), 1);  // ffn_add normalised it
+void GatedDeltaMetal::Impl::encodeHead(Pass& p, uint32_t T, uint32_t rows) {
+    mul(p, head, W(w_x + size_t(T - rows) * hp.n_embd * sizeof(float)), W(w_logits), rows);  // ffn_add normalised it
     barrier(p);
 }
 
@@ -1220,7 +1231,7 @@ bool GatedDeltaMetal::Impl::serve(uint32_t l, uint32_t T, std::string& error) {
 }
 
 /// A command buffer per layer.
-bool GatedDeltaMetal::Impl::runSplit(uint32_t T, uint32_t pos, bool logits, std::string& error) {
+bool GatedDeltaMetal::Impl::runSplit(uint32_t T, uint32_t pos, uint32_t logits, std::string& error) {
     cache->allowGrowth(true);
     const uint32_t N = hp.n_experts;
     Pass p;
@@ -1240,8 +1251,8 @@ bool GatedDeltaMetal::Impl::runSplit(uint32_t T, uint32_t pos, bool logits, std:
                 ++p.dispatches;
             }
         } else if (logits) {
-            encodeHead(p, T);
-            shareLogits(p, "copy");
+            encodeHead(p, T, logits);
+            shareLogits(p, "copy", logits);
         }
         [p.enc endEncoding];
         st.encode_ms += msSince(t0);
@@ -1372,14 +1383,55 @@ bool GatedDeltaMetal::Impl::runSignalled(uint32_t pos, bool logits, std::string&
 
 /// Waits for the last signalled token to leave the GPU entirely.
 void GatedDeltaMetal::Impl::settle() {
+    if (copying) {
+        [copying waitUntilCompleted];
+        copying = nil;
+    }
     if (!running.cb) return;
     [running.cb waitUntilCompleted];
     st.gpu_ms += (running.cb.GPUEndTime - running.cb.GPUStartTime) * 1000.0;
     running = Pass{};
 }
 
+/// Copies the recurrent layers' state to or from `saved`. The queue runs it between the passes around it.
+bool GatedDeltaMetal::Impl::copyState(bool back, std::string& error) {
+    if (back && saved_pos == UINT32_MAX) {
+        error = "No recurrent state was saved";
+        return false;
+    }
+    if (!saved) {
+        NSUInteger bytes = 0;
+        for (const auto& [at, size] : recurrent) bytes += size;
+        saved = [dev newBufferWithLength:std::max<NSUInteger>(bytes, 256) options:MTLResourceStorageModePrivate];
+        if (!saved) {
+            error = "Not enough GPU memory to save the recurrent state";
+            return false;
+        }
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    NSUInteger o = 0;
+    for (const auto& [at, size] : recurrent) {
+        if (back) [blit copyFromBuffer:saved sourceOffset:o toBuffer:state destinationOffset:at size:size];
+        else      [blit copyFromBuffer:state sourceOffset:at toBuffer:saved destinationOffset:o size:size];
+        o += size;
+    }
+    [blit endEncoding];
+    [cb commit];
+    ++st.command_buffers;
+    copying = cb;
+    if (back) {
+        next_pos = saved_pos;
+        fed.resize(saved_pos);
+        saved_pos = UINT32_MAX;
+    } else {
+        saved_pos = next_pos;
+    }
+    return true;
+}
+
 bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t pos, std::vector<float>& logits, bool want,
-                                std::string& error) {
+                                std::string& error, bool every) {
     if (pos == 0) {
         settle();
         std::memset(state.contents, 0, state.length);
@@ -1427,7 +1479,7 @@ bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t
                 if (ahead.valid()) token = ahead.get();  // kept: it may still fit the next token
                 settle();
             }
-            if (!(whole ? runSignalled(pos + done, want && last, error) : runSplit(T, pos + done, want && last, error))) {
+            if (!(whole ? runSignalled(pos + done, want && last, error) : runSplit(T, pos + done, !want || !last ? 0 : every ? T : 1, error))) {
                 releaseHeld();
                 if (!whole || !signal_failed) return false;
                 // The recurrent state is half updated. Rebuild it the slower, documented way and go on like that.
@@ -1436,7 +1488,7 @@ bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t
                 signalling = false;
                 std::vector<uint32_t> all = fed;
                 all.insert(all.end(), tokens, tokens + count);
-                return run(all.data(), static_cast<uint32_t>(all.size()), 0, logits, want, error);
+                return run(all.data(), static_cast<uint32_t>(all.size()), 0, logits, want, error, false);
             }
         }
         cache->tick(T);
@@ -1447,7 +1499,7 @@ bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t
     fed.insert(fed.end(), tokens, tokens + count);
     if (want) {
         const float* l = reinterpret_cast<const float*>(base + s_logits);
-        logits.assign(l, l + hp.vocab_size);
+        logits.assign(l, l + size_t(every ? count : 1) * hp.vocab_size);
     }
     return true;
 }
@@ -1463,11 +1515,17 @@ bool GatedDeltaMetal::init(HydroXLModel& model, uint32_t max_seq, uint64_t exper
     }
 }
 bool GatedDeltaMetal::run(const uint32_t* tokens, uint32_t count, uint32_t pos_start, std::vector<float>& logits,
-                          bool compute_logits, std::string& error) {
+                          bool compute_logits, std::string& error, bool every) {
     @autoreleasepool {
-        return impl_->run(tokens, count, pos_start, logits, compute_logits, error);
+        if (every && count > std::min(kMaxEvery, impl_->tile())) {
+            error = "Too many tokens to score each of them";
+            return false;
+        }
+        return impl_->run(tokens, count, pos_start, logits, compute_logits, error, every);
     }
 }
+bool GatedDeltaMetal::save(std::string& error) { @autoreleasepool { return impl_->copyState(false, error); } }
+bool GatedDeltaMetal::restore(std::string& error) { @autoreleasepool { return impl_->copyState(true, error); } }
 uint32_t GatedDeltaMetal::nextPosition() const { return impl_->next_pos; }
 uint32_t GatedDeltaMetal::maxBatch() const { return impl_->cache ? impl_->tile() : 1; }
 std::string GatedDeltaMetal::deviceName() const { return impl_->dev ? impl_->dev.name.UTF8String : ""; }

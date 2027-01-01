@@ -123,6 +123,8 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
         } else if (cmd.command == "update" && a == "--channel") {
             if (auto* v = needVal("--channel")) cmd.channel = *v;
             else return cmd;
+        } else if (a == "--speculate") {
+            cmd.speculate = true;
         } else if (a == "--backend") {
             if (auto* v = needVal("--backend")) cmd.backend = *v;
             else return cmd;
@@ -211,6 +213,7 @@ void printCliHelp(const std::string& topic) {
                   << "  --n-ctx <N>                                  Context length (default: 2048)\n"
                   << "  --max-tokens <N>                             Output token limit (default: 256)\n"
                   << "  --warmup <N>                                 Warmup runs (default: 1)\n"
+                  << "  --speculate                                  Guess repeated text and check several tokens at once\n"
                   << "  --new-prompts                                A different built-in prompt in every run, as in real use\n"
                   << "  --runs <N>                                   Measured runs (default: 5)\n"
                   << "  --json                                       Emit machine-readable JSON\n"
@@ -267,7 +270,7 @@ void printCliHelp(const std::string& topic) {
               << "  ./hydroxl [command] [options]\n"
               << "  ./hydroxl                          Launch interactive chat (default)\n\n"
               << term::bold() << "Core Commands:" << term::reset() << "\n"
-              << "  chat [--model P] [--backend B] [--verbose]   Start interactive chat session\n"
+              << "  chat [--model P] [--backend B] [--speculate]  Start interactive chat session\n"
               << "  bench [--backend B|--all] [--json]           Run normalized benchmark suite\n"
               << "  update [--check|--rollback] [--yes]          Update HydroXL or undo the last update\n"
               << "  calc \"<expression>\"                          Exact calculator (no model needed)\n"

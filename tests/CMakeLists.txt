@@ -482,6 +482,10 @@ target_compile_definitions(test_hydroxl_cli PRIVATE
 agr_add_test(test_expert_cache test_expert_cache.cpp)
 target_link_libraries(test_expert_cache PRIVATE agr_hydroxl)
 
+# M23 - Checking guessed tokens several at a time
+agr_add_test(test_speculative_decoder test_speculative_decoder.cpp)
+target_link_libraries(test_speculative_decoder PRIVATE agr_hydroxl)
+
 # M15 - Calculator, formula rendering and loop detection
 agr_add_test(test_math_assist test_math_assist.cpp)
 target_link_libraries(test_math_assist PRIVATE agr_generation)

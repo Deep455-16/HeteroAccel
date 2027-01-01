@@ -12,6 +12,7 @@
 #include "hydroxl/GGUFLoader.h"
 #include "hydroxl/HydroXLOps.h"
 #include "hydroxl/KernelSelector.h"
+#include "hydroxl/SpeculativeDecoder.h"
 
 #include <algorithm>
 #include <chrono>
@@ -21,6 +22,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 
 namespace agr {
 namespace orchestration {
@@ -414,6 +416,29 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     bool recorded_first_token = false;
     bool cancelled = false;
     int cpu_decode_steps = 0;
+    std::unique_ptr<hydroxl::SpeculativeDecoder> speculation;
+    if (req.speculate) {
+        hydroxl::SpeculativeDecoder::Model m;
+        m.vocab = model_->hparams().vocab_size;
+        m.max_seq = kv_cache_->maxSeqLen();
+        m.run = [this](const uint32_t* toks, uint32_t n, uint32_t p, bool every, std::vector<float>& out, std::string& e) {
+            const bool fine = n == 1 ? forward_pass_->forward(toks[0], p, out, true)
+                                     : forward_pass_->forwardBatch(toks, n, p, out, true, every);
+            if (!fine) e = forward_pass_->lastError();
+            return fine;
+        };
+        m.truncate = [this](uint32_t p) { kv_cache_->truncate(p); };
+        if (model_->hparams().hasRecurrentState()) {
+            m.save = [this](std::string&) { forward_pass_->saveState(); return true; };
+            m.restore = [this](std::string& e) {
+                if (forward_pass_->restoreState()) return true;
+                e = "No recurrent state was saved";
+                return false;
+            };
+        }
+        speculation = std::make_unique<hydroxl::SpeculativeDecoder>(
+            std::move(m), std::vector<uint32_t>(prompt_tokens.begin(), prompt_tokens.end()));
+    }
     for (int i = 0; i < max_new; ++i) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
             cancelled = true;
@@ -466,10 +491,14 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
         }
 
         if (i + 1 < max_new) {
-            if (!forward_pass_->forward(static_cast<uint32_t>(next_tok), pos, logits, true)) {
+            std::string step_err;
+            const bool stepped = speculation
+                ? speculation->step(static_cast<uint32_t>(next_tok), pos, static_cast<uint32_t>(max_new - i - 2), logits, step_err)
+                : forward_pass_->forward(static_cast<uint32_t>(next_tok), pos, logits, true);
+            if (!stepped) {
                 kv_prefix_tokens_.clear();
                 res.success = false;
-                res.error = "Forward pass failed during generation: " + forward_pass_->lastError();
+                res.error = "Forward pass failed during generation: " + (speculation ? step_err : forward_pass_->lastError());
                 res.output_token_ids = out_ids;
                 res.output_text = out_text;
                 res.output_tokens = static_cast<int>(out_ids.size());
@@ -491,6 +520,11 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     }
     utf8_pending.clear();
     auto t_gen_end = std::chrono::steady_clock::now();
+    if (speculation) {
+        std::string settle_err;
+        if (!speculation->settle(settle_err)) kv_prefix_tokens_.clear();
+        res.transparency.speculation = speculation->stats();
+    }
     if (experts) res.transparency.expert_decode = experts->stats();
 
     res.output_token_ids = out_ids;
@@ -1437,7 +1471,8 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
                             ForwardBatchFn&& fwd_batch,
                             std::vector<hydroxl::TokenID>* kv_prefix_tokens = nullptr,
                             hydroxl::GpuSampleFilter* sample_filter = nullptr,
-                            const std::function<bool(uint32_t)>& can_resume = nullptr) {
+                            const std::function<bool(uint32_t)>& can_resume = nullptr,
+                            const hydroxl::SpeculativeDecoder::Model* checker = nullptr) {
     res = InferenceResult();
     res.backend_used = backend_id;
     res.gpu_used = gpu_used;
@@ -1606,6 +1641,11 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
     std::vector<uint32_t> recent_u32;
     recent_u32.reserve(64);
     static const std::vector<hydroxl::TokenID> kEmptyPast;
+    std::unique_ptr<hydroxl::SpeculativeDecoder> speculation;
+    if (req.speculate && checker && !use_gpu_greedy && !use_gpu_filter) {
+        speculation = std::make_unique<hydroxl::SpeculativeDecoder>(
+            *checker, std::vector<uint32_t>(prompt_tokens.begin(), prompt_tokens.end()));
+    }
     for (int i = 0; i < max_new; ++i) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
             cancelled = true;
@@ -1689,7 +1729,9 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
                 sample_filter->n_recent = 0;
             }
             uint32_t* gptr = use_gpu_greedy ? &gpu_next_tok : nullptr;
-            if (!fwd_tok(static_cast<uint32_t>(next_tok), pos, logits, err, true, gptr, "decode")) {
+            if (!(speculation ? speculation->step(static_cast<uint32_t>(next_tok), pos,
+                                                  static_cast<uint32_t>(max_new - i - 2), logits, err)
+                              : fwd_tok(static_cast<uint32_t>(next_tok), pos, logits, err, true, gptr, "decode"))) {
                 if (kv_prefix_tokens) kv_prefix_tokens->clear();
                 res.success = false;
                 res.error = "Forward pass failed during generation: " + err;
@@ -1715,6 +1757,11 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
     }
     utf8_pending.clear();
     auto t_gen_end = std::chrono::steady_clock::now();
+    if (speculation) {
+        std::string settle_err;
+        if (!speculation->settle(settle_err) && kv_prefix_tokens) kv_prefix_tokens->clear();
+        res.transparency.speculation = speculation->stats();
+    }
 
     res.transparency.cpu_sampling_detok_ms = cpu_sample_detok_ms;
     recordAuditOp(&res.transparency, "sample_and_detokenize_cpu", "postprocess", backend_id, "cpu",
@@ -2109,6 +2156,17 @@ bool HydroXLMetalEngineAdapter::run_delta(const InferenceRequest& req, StreamCal
         delta_->resetStats();
         experts.resetStats();
     };
+    hydroxl::SpeculativeDecoder::Model checker;
+    checker.vocab = model_->hparams().vocab_size;
+    checker.max_seq = kv_cache_->maxSeqLen();
+    checker.max_pass = std::min(hydroxl::GatedDeltaMetal::kMaxEvery, delta_->maxBatch());
+    checker.run = [&](const uint32_t* toks, uint32_t n, uint32_t p, bool every, std::vector<float>& lg, std::string& e) {
+        startDecoding();
+        return delta_->run(toks, n, p, lg, true, e, every);
+    };
+    checker.truncate = [this](uint32_t p) { kv_cache_->truncate(p); };
+    checker.save = [this](std::string& e) { return delta_->save(e); };
+    checker.restore = [this](std::string& e) { return delta_->restore(e); };
     const bool ok = runHydroXLStreamLoopEx(
         "hydroxl_metal", true, /*use_batch_prefill=*/true, /*can_gpu_greedy_argmax=*/false,
         *tokenizer_, *kv_cache_, req, std::move(cb), res,
@@ -2128,7 +2186,7 @@ bool HydroXLMetalEngineAdapter::run_delta(const InferenceRequest& req, StreamCal
             }
             return true;
         },
-        &kv_prefix_tokens_, nullptr, [this](uint32_t pos) { return delta_->nextPosition() == pos; });
+        &kv_prefix_tokens_, nullptr, [this](uint32_t pos) { return delta_->nextPosition() == pos; }, &checker);
     startDecoding();
 
     const auto decode = delta_->stats();

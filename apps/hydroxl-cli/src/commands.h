@@ -37,6 +37,7 @@ struct ParsedCommand {
     float temperature = -1.0f;
     int warmup = -1;
     int runs = -1;
+    bool speculate = false;       ///< Check guessed tokens several at a time where that is faster
     bool new_prompts = false;  // bench: a different prompt in every run
     std::string error;
 };

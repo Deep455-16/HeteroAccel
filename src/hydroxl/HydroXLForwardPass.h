@@ -55,10 +55,15 @@ public:
     /// Phase 39: Batched prefill forward pass for `count` consecutive tokens
     /// starting at `pos_start`. Uses matmul_quant / matmul, parallel batched
     /// attention, and expert-grouped MoE dispatch. When `compute_logits` is true,
-    /// writes final-token logits into `logits[0..vocab_size-1]`.
+    /// writes final-token logits into `logits[0..vocab_size-1]`, or with `every` the logits after
+    /// each token [count * vocab_size].
     bool forwardBatch(const uint32_t* tokens, uint32_t count, uint32_t pos_start,
                       std::vector<float>& logits,
-                      bool compute_logits = true);
+                      bool compute_logits = true, bool every = false);
+
+    /// Recurrent state only: keep a copy, and go back to it.
+    void saveState() { delta_graph_.save(); }
+    bool restoreState() { return delta_graph_.restore(); }
 
     /// Whether the next token may be fed at `pos`. Always true without recurrent state.
     bool canResumeAt(uint32_t pos) const {

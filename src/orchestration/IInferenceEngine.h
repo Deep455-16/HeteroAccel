@@ -34,6 +34,9 @@ struct InferenceRequest {
     int  top_k = 0;                            ///< 0 = engine default (40)
     uint32_t seed = 42;                        ///< RNG seed for stochastic sampling
     bool reuse_kv_prefix = false;              ///< Opt-in multi-turn KV prefix reuse (default OFF)
+    /// Check guessed tokens several at a time when that is expected to be faster (SpeculativeDecoder).
+    /// Every token is still sampled from the model's own scores.
+    bool speculate = false;
 
     // Phase 38 telemetry & tracing controls
     bool collect_op_trace = false;             ///< Record per-op hardware GPU timestamps (diagnostic mode)

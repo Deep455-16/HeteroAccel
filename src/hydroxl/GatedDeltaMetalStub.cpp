@@ -12,10 +12,12 @@ bool GatedDeltaMetal::init(HydroXLModel&, uint32_t, uint64_t, std::string& error
     error = "This build has no Apple Metal support";
     return false;
 }
-bool GatedDeltaMetal::run(const uint32_t*, uint32_t, uint32_t, std::vector<float>&, bool, std::string& error) {
+bool GatedDeltaMetal::run(const uint32_t*, uint32_t, uint32_t, std::vector<float>&, bool, std::string& error, bool) {
     error = "This build has no Apple Metal support";
     return false;
 }
+bool GatedDeltaMetal::save(std::string&) { return false; }
+bool GatedDeltaMetal::restore(std::string&) { return false; }
 uint32_t GatedDeltaMetal::nextPosition() const { return UINT32_MAX; }
 uint32_t GatedDeltaMetal::maxBatch() const { return 1; }
 std::string GatedDeltaMetal::deviceName() const { return std::string(); }

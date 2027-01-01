@@ -3,6 +3,7 @@
 // CPU/GPU split auditing, fallback tracking, and unified memory breakdown.
 #pragma once
 
+#include "hydroxl/SpeculativeDecoder.h"
 #include "hydroxl/ExpertStats.h"
 #include "hardware/MemoryTelemetry.h"
 
@@ -62,6 +63,7 @@ struct ExecutionTransparencyReport {
     double prefill_gpu_hardware_ms = 0.0;
     double decode_gpu_hardware_ms = 0.0;
     double host_encode_and_sync_overhead_ms = 0.0;
+    SpeculativeDecoder::Stats speculation;  ///< All zero unless the request asked for it
     double cpu_expert_selection_ms = 0.0;  ///< Part of decoding: choosing and loading experts for the GPU
     double cpu_tokenize_ms = 0.0;
     double cpu_logits_transfer_ms = 0.0;

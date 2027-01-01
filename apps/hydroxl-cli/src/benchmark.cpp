@@ -284,6 +284,7 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         std::string last_pressure = "UNKNOWN";
         bool gpu_used_flag = false;
         agr::hydroxl::ExpertCacheStats experts;
+        agr::hydroxl::SpeculativeDecoder::Stats guesses;
 
         for (int r = 0; r < warmup + runs; ++r) {
             agr::orchestration::InferenceRequest ireq;
@@ -294,6 +295,7 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
             ireq.repeat_penalty = 1.0f;
             ireq.parse_special = false;
             ireq.collect_op_trace = false;
+            ireq.speculate = cmd.speculate;
 
             auto res = engine->run(ireq);
             const bool is_warm = (r >= warmup);
@@ -341,6 +343,12 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
             }
             if (is_warm) {
                 if (res.transparency.expert_decode.active) accumulate(experts, res.transparency.expert_decode);
+                const auto& g = res.transparency.speculation;
+                guesses.steps += g.steps;
+                guesses.passes += g.passes;
+                guesses.guessed += g.guessed;
+                guesses.accepted += g.accepted;
+                guesses.rewinds += g.rewinds;
                 pp_tps.push_back(res.prompt_tokens_per_second);
                 tg_tps.push_back(res.tokens_per_second);
                 ttfts.push_back(res.ttft_ms);
@@ -393,6 +401,9 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
                  << "      \"memory_pressure\": \"" << last_pressure << "\",\n"
                  << "      \"swap_delta_bytes\": " << max_swap_delta << ",\n"
                  << (experts.active ? "      \"experts\": " + expertsJson(experts) + ",\n" : std::string())
+                 << "      \"speculation\": {\"enabled\": " << (guesses.steps > 0 ? "true" : "false") << ", \"tokens\": " << guesses.steps
+                 << ", \"passes\": " << guesses.passes << ", \"guessed\": " << guesses.guessed << ", \"accepted\": " << guesses.accepted
+                 << ", \"rewinds\": " << guesses.rewinds << "},\n"
                  << "      \"raw_log\": \"" << term::jsonEscape(raw_log.string()) << "\"\n"
                  << "    }";
 
@@ -410,6 +421,12 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
                       << " | swap_d=" << (static_cast<double>(max_swap_delta) / (1024.0 * 1024.0)) << " MiB"
                       << term::reset() << "\n";
             if (experts.active) printExperts(experts);
+            if (cmd.speculate && guesses.steps == 0) {
+                std::cout << "  Guessing  : not available for this model on this backend\n";
+            } else if (cmd.speculate) {
+                std::cout << "  Guessing  : " << guesses.accepted << " of " << guesses.steps << " tokens came from "
+                          << guesses.passes << " checking passes (" << guesses.guessed << " guessed, " << guesses.rewinds << " passes undone in part)\n";
+            }
             std::cout << "  Raw log: " << raw_log.string() << "\n";
         }
     }

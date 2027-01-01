@@ -291,7 +291,7 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
 
 bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, uint32_t pos_start,
                                        std::vector<float>& logits,
-                                       bool compute_logits) {
+                                       bool compute_logits, bool every) {
     if (!tokens || count == 0) {
         last_error_ = "forwardBatch called with empty token list";
         return false;
@@ -311,7 +311,7 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
     if (ExpertCache* c = model_->expertCache()) c->tick(count);
     const Qwen2HParams& hp = model_->hparams();
     if (hp.graph == GraphKind::GATED_DELTA_HYBRID) {
-        return delta_graph_.run(tokens, count, pos_start, logits, compute_logits, last_error_);
+        return delta_graph_.run(tokens, count, pos_start, logits, compute_logits, last_error_, every);
     }
     const uint32_t n_embd     = hp.n_embd;
     const uint32_t n_heads    = hp.n_heads;
@@ -496,6 +496,22 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
 
     if (!compute_logits) return true;
 
+    if (every) {
+        const size_t E = n_embd, V = vocab;
+        for (uint32_t t = 0; t < count; ++t) {
+            rms_norm(hidden_b.data() + t * E, model_->outputNorm().data(), normed_b.data() + t * E, n_embd, hp.rms_norm_eps);
+        }
+        logits.resize(count * V);
+        if (!matmul_auto(model_->lmHead(), model_->lmHeadView(), 0, normed_b.data(), logits.data(), count, vocab, n_embd)) {
+            last_error_ = "LM head projection failed";
+            return false;
+        }
+        scale_inplace(logits, hp.logit_scale);
+        for (uint32_t t = 0; t < count && hp.final_logit_softcap > 0.0f; ++t) {
+            softcap_inplace(logits.data() + t * V, vocab, hp.final_logit_softcap);
+        }
+        return true;
+    }
     logits.resize(vocab);
     normed_.resize(n_embd);
     const float* last_h = hidden_b.data() + static_cast<size_t>(count - 1u) * n_embd;

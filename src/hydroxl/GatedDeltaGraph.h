@@ -32,9 +32,14 @@ class GatedDeltaGraph {
 public:
     void attach(const HydroXLModel* model, HydroXLKVCache* kv);
 
-    /// Run `count` consecutive tokens from pos_start; optionally produce the last token's logits.
+    /// Run `count` consecutive tokens from pos_start; optionally produce the last token's logits,
+    /// or with `every` those after each token [count * vocab].
     bool run(const uint32_t* tokens, uint32_t count, uint32_t pos_start,
-             std::vector<float>& logits, bool compute_logits, std::string& error);
+             std::vector<float>& logits, bool compute_logits, std::string& error, bool every = false);
+
+    /// Keep a copy of the recurrent state, and go back to it. The KV cache needs no copy.
+    void save();
+    bool restore();
 
     /// Position the recurrent state expects next (UINT32_MAX after a failed run).
     uint32_t nextPosition() const { return next_pos_; }
@@ -50,10 +55,11 @@ private:
 
     const HydroXLModel* model_ = nullptr;
     HydroXLKVCache*     kv_    = nullptr;
-    uint32_t next_pos_ = 0;
+    uint32_t next_pos_ = 0, saved_pos_ = UINT32_MAX;
 
     std::vector<std::vector<float>> conv_state_;  ///< per layer [(conv-1) * conv_channels], oldest first
     std::vector<std::vector<float>> memory_;      ///< per layer [v_heads * dim * dim]
+    std::vector<std::vector<float>> saved_conv_, saved_memory_;
 };
 
 } // namespace hydroxl

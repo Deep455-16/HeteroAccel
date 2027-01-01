@@ -231,6 +231,21 @@ void testInaccuratePrefetchingStaysWhenItHelps(const Fixture& f) {
     AGR_CHECK(s.prefetch_used * 2 < s.prefetch_issued && s.prefetch_hits > 200);
 }
 
+/// Reading a prompt in batches, where nothing can be fetched in time, must not disable it for the answer.
+void testBatchesDoNotJudgePrefetching(const Fixture& f) {
+    ExpertCache c;
+    std::string err;
+    AGR_CHECK(c.open(f.layout, config(f, 32), err));
+    bool ok = true;
+    for (uint32_t step = 0; step < 40; ++step) {
+        std::vector<uint32_t> ids;
+        for (uint32_t i = 0; i < 8; ++i) ids.push_back((step * 8 + i) % EXPERTS);
+        ok &= use(c, f, step % LAYERS, ids);
+        c.tick(32);
+    }
+    AGR_CHECK(ok && c.prefetchWorthwhile());
+}
+
 /// Once everything selected fits, guesses must stop displacing it; when it no longer fits, they resume.
 void testPrefetchingFollowsNeed(const Fixture& f) {
     ExpertCache c;
@@ -360,6 +375,7 @@ int main() {
     testPrefetch(f);
     testUselessPrefetchingStops(f);
     testInaccuratePrefetchingStaysWhenItHelps(f);
+    testBatchesDoNotJudgePrefetching(f);
     testPrefetchingFollowsNeed(f);
     std::printf("=== Memory pressure ===\n");
     testMemoryPressure(f);

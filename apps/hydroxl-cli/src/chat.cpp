@@ -653,6 +653,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
         req.parse_special = turn.parse_special;
         req.stop_sequences = turn.stop_sequences;
         req.reuse_kv_prefix = cfg.reuse_kv_prefix;
+        req.speculate = cmd.speculate;
         g_cancel_active.store(false, std::memory_order_release);
         req.cancel_flag = &g_cancel_active;
 

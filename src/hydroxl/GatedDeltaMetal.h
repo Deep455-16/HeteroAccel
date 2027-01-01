@@ -43,9 +43,15 @@ public:
     /// `expert_budget` bytes. `model` must outlive this object.
     bool init(HydroXLModel& model, uint32_t max_seq, uint64_t expert_budget, std::string& error);
 
-    /// Same contract as GatedDeltaGraph::run.
+    /// Same contract as GatedDeltaGraph::run. `every` allows at most kMaxEvery tokens.
+    static constexpr uint32_t kMaxEvery = 8;
     bool run(const uint32_t* tokens, uint32_t count, uint32_t pos_start, std::vector<float>& logits,
-             bool compute_logits, std::string& error);
+             bool compute_logits, std::string& error, bool every = false);
+
+    /// Keep a copy of the recurrent state, and go back to it. The copy is made by the GPU, in order
+    /// with the work before and after.
+    bool save(std::string& error);
+    bool restore(std::string& error);
 
     uint32_t nextPosition() const;        ///< UINT32_MAX after a failed run
     uint32_t maxBatch() const;

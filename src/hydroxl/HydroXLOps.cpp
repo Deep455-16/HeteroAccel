@@ -457,7 +457,9 @@ bool matmul(const float* A, const float* X, float* out,
 
 #if (defined(__APPLE__) && defined(AGR_HAVE_ACCELERATE) && AGR_HAVE_ACCELERATE) || \
     (defined(AGR_HAVE_CBLAS) && AGR_HAVE_CBLAS)
-    if (batch >= 4) {
+    // BLAS rounds differently from matvec. Small batches stay exact, so that checking guessed tokens
+    // (at most SpeculativeDecoder's max_pass) gives the very scores that single steps would.
+    if (batch >= 16) {
         // out[batch, m_rows] = X[batch, k_cols] * A^T[k_cols, m_rows]
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                     static_cast<int>(batch), static_cast<int>(m_rows), static_cast<int>(k_cols),

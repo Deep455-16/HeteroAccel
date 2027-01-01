@@ -15,6 +15,7 @@
 #include "hydroxl/ArchRegistry.h"
 #include "hydroxl/ExpertCache.h"
 #include "hydroxl/GatedDeltaMetal.h"
+#include "hydroxl/SpeculativeDecoder.h"
 #include "hydroxl/HydroXLDequant.h"
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLKVCache.h"
@@ -621,6 +622,33 @@ void testGatedDeltaMetal() {
         AGR_CHECK(ok && worst < 1e-3);
     }
 
+    // Single tokens after a batch, as in every conversation: positions must not come from before the batch.
+    {
+        build(findCase("qwen3next")).write(path);
+        HydroXLModel m;
+        std::string err;
+        GatedDeltaMetal gpu;
+        AGR_CHECK(m.load(path) && gpu.init(m, CTX, 64u << 20, err));
+        std::vector<std::vector<float>> ref(n);
+        bool ok = true;
+        for (uint32_t p = 0; p < n; ++p) ok = ok && gpu.run(&toks[p], 1, p, ref[p], true, err);
+        double worst = 0;
+        std::vector<float> got;
+        for (uint32_t single = 1; single < 5; ++single) {
+            for (uint32_t p = 0; ok && p < n;) {
+                for (uint32_t i = 0; ok && i < single && p < n; ++i, ++p) {
+                    ok = gpu.run(&toks[p], 1, p, got, true, err);
+                    worst = std::max(worst, maxDiff(got, ref[p]) / spread(ref[p]));
+                }
+                const uint32_t k = std::min(3u, n - p);
+                if (k > 0) ok = ok && gpu.run(&toks[p], k, p, got, true, err);
+                p += k;
+            }
+        }
+        std::cout << "  single tokens and batches in turn: relative max diff " << worst << "\n";
+        AGR_CHECK(ok && worst < 1e-4);
+    }
+
     // If the GPU gives up waiting in the middle of a sequence, the state is rebuilt and the answer is the same.
     {
         const Case c = findCase("qwen3next");
@@ -658,6 +686,87 @@ void testGatedDeltaMetal() {
     }
     std::remove(path.c_str());
     std::remove(exact.c_str());
+}
+
+/// Feeds a text that repeats itself, with a surprise now and then, with and without checking guesses. The
+/// scores after every token must be the same. Guessing is forced even where it does not pay.
+void testSpeculationOnGraphs() {
+    const std::string path = "test_arch_parity_guess.gguf";
+    const auto toks = prompt();
+    const uint32_t n = static_cast<uint32_t>(toks.size()), count = CTX - n;
+    std::vector<uint32_t> text;
+    for (uint32_t i = 0; i < count; ++i) text.push_back(i % 17 == 16 ? toks[i % 5] + 1 : toks[i % 11]);
+    for (const char* label : {"internlm2", "granitemoe_shared_q8_0", "mixtral_q4_0", "gemma3_window_f16", "qwen3next", "qwen3next_q4_0"}) {
+        const Case c = findCase(label);
+        build(c).write(path);
+        for (const bool on_gpu : {false, true}) {
+            if (on_gpu && (!c.hybrid || GatedDeltaMetal::workingSetLimit() == 0)) continue;
+            std::vector<std::vector<float>> answers[2];
+            SpeculativeDecoder::Stats stats;
+            for (const bool guess : {false, true}) {
+                HydroXLModel m;
+                HydroXLKVCache kv;
+                HydroXLForwardPass cpu;
+                GatedDeltaMetal gpu;
+                std::string err;
+                AGR_CHECK(m.load(path));
+                const auto& hp = m.hparams();
+                SpeculativeDecoder::Model d;
+                d.vocab = hp.vocab_size;
+                d.max_seq = CTX;
+                d.min_gain = 0.0;
+                if (on_gpu) {
+                    AGR_CHECK(gpu.init(m, CTX, 64u << 20, err));
+                    d.run = [&](const uint32_t* t, uint32_t k, uint32_t p, bool every, std::vector<float>& out, std::string& e) {
+                        return gpu.run(t, k, p, out, true, e, every);
+                    };
+                    d.truncate = [](uint32_t) {};
+                    d.save = [&](std::string& e) { return gpu.save(e); };
+                    d.restore = [&](std::string& e) { return gpu.restore(e); };
+                } else {
+                    AGR_CHECK(kv.allocate(hp.kvLayers(), hp.n_kv_heads, CTX, hp.n_head_dim));
+                    cpu.attach(&m, &kv);
+                    d.run = [&](const uint32_t* t, uint32_t k, uint32_t p, bool every, std::vector<float>& out, std::string&) {
+                        return cpu.forwardBatch(t, k, p, out, true, every);
+                    };
+                    d.truncate = [&](uint32_t p) { kv.truncate(p); };
+                    if (hp.hasRecurrentState()) {
+                        d.save = [&](std::string&) { cpu.saveState(); return true; };
+                        d.restore = [&](std::string&) { return cpu.restoreState(); };
+                    }
+                }
+                std::vector<float> scores;
+                bool ok = d.run(toks.data(), n, 0, false, scores, err);
+                SpeculativeDecoder decoder(d, toks);
+                for (uint32_t i = 0; i + 1 < count && ok; ++i) {
+                    ok = guess ? decoder.step(text[i], n + i, count - i - 2, scores, err)
+                               : d.run(&text[i], 1, n + i, false, scores, err);
+                    answers[guess].push_back(scores);
+                }
+                // The conversation goes on after the last answer.
+                ok = ok && (!guess || decoder.settle(err)) && d.run(&text.back(), 1, n + count - 1, false, scores, err);
+                answers[guess].push_back(scores);
+                if (!ok) std::cerr << "  [" << label << "] " << err << "\n";
+                AGR_CHECK(ok);
+                if (guess) stats = decoder.stats();
+            }
+            std::cout << "  [" << label << (on_gpu ? ", GPU" : "") << "] " << stats.passes << " passes, " << stats.accepted << " of "
+                      << stats.guessed << " guesses right, " << stats.rewinds << " rewinds\n";
+            double worst = 0;
+            for (size_t i = 0; i < answers[0].size() && answers[1].size() == answers[0].size(); ++i) {
+                worst = std::max(worst, maxDiff(answers[1][i], answers[0][i]) / spread(answers[0][i]));
+            }
+            std::cout << "    largest relative difference " << worst << "\n";
+            AGR_CHECK(answers[0].size() == count && answers[1].size() == count);
+#if defined(__APPLE__) && defined(__aarch64__)
+            AGR_CHECK(worst == 0.0);
+#else  // other BLAS libraries and x86 kernels may round single tokens and small batches differently
+            AGR_CHECK(worst < 0.05);
+#endif
+            AGR_CHECK(stats.passes > 0 && stats.accepted > 0 && stats.rewinds > 0);
+        }
+    }
+    std::remove(path.c_str());
 }
 
 void testMetal() {
@@ -822,6 +931,8 @@ int main(int argc, char** argv) {
     testPagedExperts();
     std::cout << "=== Gated DeltaNet on the GPU ===\n";
     testGatedDeltaMetal();
+    std::cout << "=== Checking guesses ===\n";
+    testSpeculationOnGraphs();
     std::cout << "=== Metal vs CPU ===\n";
     testMetal();
     llama_backend_free();
