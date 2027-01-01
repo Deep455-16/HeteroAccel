@@ -1,0 +1,17 @@
+{
+  "about": "llama-bench -ngl 99 -p 32,128,512,1024 -n 128 -r 3, tokens per second",
+  "references": [
+    {
+      "model": "Qwen_Qwen3-30B-A3B-IQ4_XS.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, Metal",
+      "tests": {
+        "pp32": 360.2,
+        "pp128": 950.34,
+        "pp512": 1551.8,
+        "pp1024": 1469.9,
+        "tg128": 93.35
+      }
+    }
+  ]
+}

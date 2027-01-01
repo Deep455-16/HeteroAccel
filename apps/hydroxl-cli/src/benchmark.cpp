@@ -8,6 +8,7 @@
 
 #include "compat/ModelValidator.h"
 #include "hardware/MemoryTelemetry.h"
+#include "hydroxl/GGUFLoader.h"
 #include "orchestration/EngineOrchestrator.h"
 #include "orchestration/HardwareDetector.h"
 #include "orchestration/OrchestratorInit.h"
@@ -21,6 +22,7 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
+#include <random>
 #include <sstream>
 #include <vector>
 
@@ -517,6 +519,99 @@ int runBench(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
     return any_ok ? 0 : 1;
 }
 
+/// Prompt speed and decode speed as llama-bench measures them: random tokens, an empty context for decoding, and no
+/// early end. Compared with llama-bench itself where that was measured on this machine.
+int runStandardBench(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
+    const std::string model_path = cfg.resolvePath(cmd.model.empty() ? cfg.default_model : cmd.model);
+    agr::hydroxl::GGUFLoader gguf;
+    if (!gguf.open(model_path)) {
+        std::cerr << term::red() << model_path << ": " << gguf.lastError() << term::reset() << "\n";
+        return 1;
+    }
+    const size_t vocab = std::max<size_t>(1, gguf.kvStringArray("tokenizer.ggml.tokens").size());
+    const std::string backend = normalizeBackendName(cmd.backend.empty() ? cfg.default_backend : cmd.backend);
+    auto& hw = agr::orchestration::HardwareDetector::instance();
+    hw.detect();
+    auto& orch = agr::orchestration::EngineOrchestrator::instance();
+    orch.reset();
+    agr::orchestration::register_default_backends(orch, hw);
+    agr::orchestration::EngineOrchestrator::SelectionRequest req;
+    req.model_path = model_path;
+    req.forced_backend = backend;
+    req.allow_cpu_fallback = false;
+    req.n_ctx = 2048;
+    req.context_size_override = 2048;
+    const auto sel = orch.select_backend(req);
+    std::string err = sel.reason;
+    auto engine = sel.selected_backend == backend && !backend.empty() ? orch.create_engine(sel, req, err) : nullptr;
+    if (!engine) {
+        std::cerr << term::red() << "Cannot run on '" << backend << "': " << err << term::reset() << "\n";
+        return 1;
+    }
+
+    const std::string machine = machineName(), name = fs::path(model_path).filename().string(), tag = timestampTag();
+    Reference ref;
+    {
+        std::ifstream f(fs::path(cfg.resolvePath(cfg.bench_output_dir)) / "llama_cpp_reference.json");
+        std::stringstream text;
+        text << f.rdbuf();
+        std::string error;
+        if (f) {
+            for (const auto& r : parseReferences(text.str(), error)) {
+                if (r.model == name && r.machine == machine) ref = r;
+            }
+            if (!error.empty()) std::cerr << "llama_cpp_reference.json: " << error << "\n";
+        }
+    }
+    const int runs = cmd.runs > 0 ? cmd.runs : 3;
+    std::ostringstream json;
+    json << std::fixed << std::setprecision(3) << "{\n  \"timestamp\": \"" << tag << "\",\n  \"kind\": \"standard\",\n  \"model_name\": \""
+         << term::jsonEscape(name) << "\",\n  \"machine\": \"" << term::jsonEscape(machine) << "\",\n  \"backend\": \"" << backend
+         << "\",\n  \"runs\": " << runs << ",\n  \"tests\": [";
+    std::ostringstream table;
+    table << std::fixed << std::setprecision(1);
+    std::mt19937 rng(1);
+    bool first = true;
+    for (const auto& [prompt, decode] : std::vector<std::pair<int, int>>{{32, 0}, {128, 0}, {512, 0}, {1024, 0}, {0, 128}}) {
+        const std::string test = decode ? "tg" + std::to_string(decode) : "pp" + std::to_string(prompt);
+        std::vector<double> tps;
+        for (int r = -1; r < runs; ++r) {  // the first one warms up, as in llama-bench
+            agr::orchestration::InferenceRequest ireq;
+            for (int i = 0; i < std::max(1, prompt); ++i) ireq.prompt_token_ids.push_back(static_cast<int>(rng() % vocab));
+            ireq.max_new_tokens = std::max(1, decode);
+            ireq.ignore_eos = true;
+            const auto res = engine->run(ireq);
+            if (!res.success || res.backend_used != backend || (decode && res.output_tokens != decode) ||
+                (prompt && res.prompt_tokens != prompt)) {
+                std::cerr << term::red() << test << " failed: " << res.error << term::reset() << "\n";
+                engine->shutdown();
+                return 1;
+            }
+            if (r >= 0) tps.push_back(decode ? res.tokens_per_second : res.prompt_tokens_per_second);
+        }
+        const Stats s = calcStats(tps);
+        const auto other = ref.tests.find(test);
+        table << "  " << std::left << std::setw(8) << test << std::right << std::setw(9) << s.mean << " ± " << std::setw(5) << s.stddev;
+        if (other != ref.tests.end()) table << std::setw(12) << other->second << std::setw(9) << std::setprecision(2) << s.mean / other->second << "x" << std::setprecision(1);
+        else table << std::setw(12) << "-";
+        table << "\n";
+        json << (first ? "" : ",") << "\n    {\"test\": \"" << test << "\", \"tps_mean\": " << s.mean << ", \"tps_stddev\": " << s.stddev;
+        if (other != ref.tests.end()) json << ", \"llama_cpp_tps\": " << other->second << ", \"ratio\": " << s.mean / other->second;
+        json << "}";
+        first = false;
+    }
+    engine->shutdown();
+    json << "\n  ]\n}\n";
+    std::error_code ec;
+    const fs::path dir(cfg.resolvePath(cfg.bench_output_dir));
+    fs::create_directories(dir, ec);
+    std::ofstream(dir / ("hydroxl_standard_" + tag + ".json")) << json.str();
+    if (cmd.json) std::cout << json.str();
+    else std::cout << term::bold() << name << " on " << backend << term::reset() << " (" << machine << ")\n"
+                   << "  test    HydroXL tok/s    llama.cpp" << (ref.version.empty() ? " (not measured here)" : " (" + ref.version + ")") << "\n" << table.str();
+    return 0;
+}
+
 /// Repeats the measurements in `baselines.json` that were made on this machine. Returns 3 on a regression.
 int runRegressionCheck(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetry& tel) {
     const fs::path file = fs::path(cfg.resolvePath(cfg.bench_output_dir)) / "baselines.json";
@@ -578,6 +673,7 @@ int runRegressionCheck(const HydroXLConfig& cfg, const ParsedCommand& cmd, Sessi
 
 int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetry& tel) {
     if (cmd.report) return runPerformanceReport(cfg, cmd.json, std::cout);
+    if (cmd.standard) return runStandardBench(cfg, cmd);
     if (cmd.check) return runRegressionCheck(cfg, cmd, tel);
     return runBench(cfg, cmd, tel);
 }

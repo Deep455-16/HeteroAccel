@@ -151,6 +151,26 @@ std::vector<Baseline> parseBaselines(const std::string& text, std::string& error
     return out;
 }
 
+std::vector<Reference> parseReferences(const std::string& text, std::string& error) {
+    std::vector<Reference> out;
+    const auto j = nlohmann::json::parse(text, nullptr, false);
+    if (!j.is_object() || !j.contains("references") || !j["references"].is_array()) {
+        error = "no \"references\" list";
+        return out;
+    }
+    try {
+        for (const auto& e : j["references"]) {
+            Reference r{e.at("model").get<std::string>(), e.at("machine").get<std::string>(), e.at("version").get<std::string>(), {}};
+            for (const auto& t : e.at("tests").items()) r.tests[t.key()] = t.value().get<double>();
+            out.push_back(r);
+        }
+    } catch (const nlohmann::json::exception& e) {
+        error = e.what();
+        return {};
+    }
+    return out;
+}
+
 int runPerformanceReport(const HydroXLConfig& cfg, bool as_json, std::ostream& out) {
     agr::orchestration::HardwareDetector::instance().detect();
     const std::string machine = machineName();

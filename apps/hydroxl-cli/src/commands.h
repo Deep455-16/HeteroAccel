@@ -15,6 +15,7 @@ struct ParsedCommand {
     bool help = false;
     bool all = false;
     bool check = false;
+    bool standard = false;     ///< bench: prompt and decode speed as llama-bench measures them
     bool report = false;       ///< bench: models against their performance objectives
     bool verbose = false;
     bool detail = false;

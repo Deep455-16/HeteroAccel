@@ -95,6 +95,13 @@ public:
                          bool batched = true,
                          uint32_t* greedy_token_out = nullptr,
                          GpuSampleFilter* sample_filter = nullptr);
+    /// Prompt tokens per pass for the uploaded model: as many as this GPU gains from, but not so many that one pass
+    /// keeps it from drawing the screen for long.
+    uint32_t preferredBatch(const Qwen2HParams& hp) const;
+    /// Working memory for passes of that size.
+    static uint64_t batchScratchBytes(const Qwen2HParams& hp, uint32_t batch);
+    /// "in use", or why prompts do not run on the GPU's matrix units.
+    const std::string& matrixUnits() const;
     bool forwardBatchGpu(const HydroXLModel& model,
                          const uint32_t* token_ids, uint32_t n_tokens, uint32_t start_pos,
                          float* last_logits_out, bool compute_last_logits,

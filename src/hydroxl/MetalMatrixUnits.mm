@@ -1,0 +1,583 @@
+#include "hydroxl/MetalMatrixUnits.h"
+
+#include "hydroxl/HydroXLTypes.h"
+
+#include <algorithm>
+#include <cstdlib>
+
+namespace agr {
+namespace hydroxl {
+namespace {
+
+// Written after Apple's "Metal Performance Primitives Programming Guide" and measured on an M5 Pro. What mattered most:
+// operands that come from memory are read directly rather than through threadgroup memory, and the accumulators of a
+// SIMD group stay small (32 x 32 or 64 x 32), because more registers mean fewer threads in flight.
+const char* const kSource = R"MSL(
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+constant uint TYPE_A [[function_constant(0)]];
+constant uint TYPE_B [[function_constant(1)]];
+
+constant half kIQ4[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+
+// ---------------------------------------------------------------- packed weights
+
+// A cooperative tensor of 32 rows x 32 columns gives every thread four rows, and in each of them the columns
+// c..c+3 and c+16..c+19. probe() checks that.
+//
+// A thread walks along its four rows in steps of 32 weights. `head` holds the scales of 256 weights, so that only the
+// codes are read at every step.
+struct Rows {
+    device const uchar* at[4];
+    uint  column[4];
+    uint4 head[4];
+    half  factor[4];
+    uint  lo[4], hi[4];
+};
+
+inline uint word(device const uchar* p) { return as_type<uint>(uchar4(*(device const packed_uchar4*)p)); }
+inline half half_at(device const uchar* p) { return *(device const half*)p; }
+inline uint byte_of(uint4 h, uint i) { return (h[i >> 2] >> (8u * (i & 3u))) & 255u; }
+
+inline uint block_bytes(uint type) { return type == 23 ? 136u : type == 12 ? 144u : type == 13 ? 176u : type == 14 ? 210u : 272u; }
+
+/// The scales of the next 256 weights.
+inline void read_head(uint type, thread Rows& v) {
+    #pragma unroll
+    for (ushort r = 0; r < 4; ++r) {
+        device const uchar* b = v.at[r];
+        if (type == 23) v.head[r].xy = *(device const uint2*)b;
+        else if (type == 12 || type == 13) v.head[r] = *(device const uint4*)b;
+        else if (type == 14) {
+            v.head[r] = uint4(word(b + 192), word(b + 196), word(b + 200), word(b + 204));
+            v.factor[r] = half_at(b + 208);
+        }
+    }
+}
+
+/// The codes of step s (32 weights) of the current 256.
+inline void read_codes(uint type, thread Rows& v, uint s) {
+    #pragma unroll
+    for (ushort r = 0; r < 4; ++r) {
+        device const uchar* b = v.at[r];
+        const uint c = v.column[r];
+        if (type == 23) {         // IQ4_XS: 256 weights in 136 bytes
+            v.lo[r] = *(device const uint*)(b + 8u + s * 16u + c);
+        } else if (type == 12) {  // Q4_K: in 144 bytes
+            device const uchar* q = b + 16u + (s >> 1) * 32u + c;
+            v.lo[r] = (*(device const uint*)q >> (4u * (s & 1u))) & 0x0f0f0f0fu;
+            v.hi[r] = (*(device const uint*)(q + 16) >> (4u * (s & 1u))) & 0x0f0f0f0fu;
+        } else if (type == 13) {  // Q5_K: in 176 bytes
+            device const uchar* q = b + 48u + (s >> 1) * 32u + c;
+            device const uchar* h = b + 16u + c;
+            v.lo[r] = ((*(device const uint*)q >> (4u * (s & 1u))) & 0x0f0f0f0fu) |
+                      (((*(device const uint*)h >> s) & 0x01010101u) << 4);
+            v.hi[r] = ((*(device const uint*)(q + 16) >> (4u * (s & 1u))) & 0x0f0f0f0fu) |
+                      (((*(device const uint*)(h + 16) >> s) & 0x01010101u) << 4);
+        } else if (type == 14) {  // Q6_K: in 210 bytes
+            const uint part = s >> 2, sub = s & 3u;
+            device const uchar* q = b + part * 64u + (sub & 1u) * 32u + c;
+            device const uchar* h = b + 128u + part * 32u + c;
+            v.lo[r] = ((word(q) >> (4u * (sub >> 1))) & 0x0f0f0f0fu) | (((word(h) >> (2u * sub)) & 0x03030303u) << 4);
+            v.hi[r] = ((word(q + 16) >> (4u * (sub >> 1))) & 0x0f0f0f0fu) |
+                      (((word(h + 16) >> (2u * sub)) & 0x03030303u) << 4);
+        } else {                  // Q8_0: 32 weights in 34 bytes
+            v.factor[r] = half_at(b + s * 34u);
+            v.lo[r] = word(b + s * 34u + 2u + c);
+            v.hi[r] = word(b + s * 34u + 18u + c);
+        }
+    }
+}
+
+inline half4 table(uint q) {
+    const uchar4 n = as_type<uchar4>(q & 0x0f0f0f0fu);
+    return half4(kIQ4[n.x], kIQ4[n.y], kIQ4[n.z], kIQ4[n.w]);
+}
+
+template<class T> inline void unpack(uint type, thread T& w, thread const Rows& v, uint s) {
+    #pragma unroll
+    for (ushort r = 0; r < 4; ++r) {
+        half4 lo, hi;
+        const uint4 h = v.head[r];
+        if (type == 23) {
+            const int level = int(((h.y >> (4u * s)) & 15u) | (((h.x >> (16u + 2u * s)) & 3u) << 4)) - 32;
+            const half scale = half(float(as_type<half>(ushort(h.x))) * float(level));
+            lo = table(v.lo[r]) * scale;
+            hi = table(v.lo[r] >> 4) * scale;
+        } else if (type == 12 || type == 13) {  // d, dmin, then twelve bytes with eight scales and eight minima
+            uint up, down;
+            if (s < 4) { up = byte_of(h, 4u + s) & 63u; down = byte_of(h, 8u + s) & 63u; }
+            else {
+                const uint last = byte_of(h, 8u + s);
+                up = (last & 15u) | ((byte_of(h, s) & 0xC0u) >> 2);
+                down = (last >> 4) | ((byte_of(h, 4u + s) & 0xC0u) >> 2);
+            }
+            const float2 d = float2(as_type<half2>(h.x));
+            const half4 scale = half4(half(d.x * float(up))), low = half4(half(-d.y * float(down)));
+            lo = fma(half4(as_type<uchar4>(v.lo[r])), scale, low);
+            hi = fma(half4(as_type<uchar4>(v.hi[r])), scale, low);
+        } else if (type == 14) {
+            const float d = float(v.factor[r]);
+            lo = (half4(as_type<uchar4>(v.lo[r])) - 32.0h) * half(d * float(char(byte_of(h, 2u * s))));
+            hi = (half4(as_type<uchar4>(v.hi[r])) - 32.0h) * half(d * float(char(byte_of(h, 2u * s + 1u))));
+        } else {
+            lo = half4(as_type<char4>(v.lo[r])) * v.factor[r];
+            hi = half4(as_type<char4>(v.hi[r])) * v.factor[r];
+        }
+        #pragma unroll
+        for (ushort j = 0; j < 4; ++j) {
+            w[r * 4 + j] = lo[j];
+            w[16 + r * 4 + j] = hi[j];
+        }
+    }
+}
+
+// ---------------------------------------------------------------- products with packed weights
+
+constexpr constant auto kAdd = matmul2d_descriptor::mode::multiply_accumulate;
+template<class X, int N> using Rows32 = tensor<device X, extents<int, 32, N>, tensor_inline>;
+template<int N> using Product = matmul2d<matmul2d_descriptor(N, 32, 32, false, true, true, kAdd), execution_simdgroup>;
+
+/// c[token][row] = 32 rows of weights * x[token], for N tokens. The next codes are read while multiplying.
+template<int N, class X, class O, class C>
+inline void product(uint type, thread const O& op, thread C& c, device const uchar* rows, ulong row_bytes,
+                    device X* x, uint cols) {
+    auto w = op.template get_right_input_cooperative_tensor<X, half, float>();
+    #pragma unroll
+    for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0;
+    Rows v;
+    #pragma unroll
+    for (ushort r = 0; r < 4; ++r) {
+        const auto first = w.get_multidimensional_index(ushort(r * 4));
+        v.at[r] = rows + ulong(first[1]) * row_bytes;
+        v.column[r] = uint(first[0]);
+    }
+    read_head(type, v);
+    read_codes(type, v, 0);
+    for (uint k = 0; k < cols; k += 256) {
+        #pragma unroll
+        for (ushort s = 0; s < 8; ++s) {
+            unpack(type, w, v, s);
+            if (s < 7) read_codes(type, v, s + 1);
+            else if (k + 256 < cols) {
+                #pragma unroll
+                for (ushort r = 0; r < 4; ++r) v.at[r] += block_bytes(type);
+                read_head(type, v);
+                read_codes(type, v, 0);
+            }
+            Rows32<X, N> b(x + k + s * 32, extents<int, 32, N>(), array<int, 2>{1, int(cols)});
+            op.run(b, w, c);
+        }
+    }
+}
+
+struct MultiplyArgs { ulong offset, row_bytes; uint rows, cols, batch; };
+
+template<int N> inline void multiply_tile(device const uchar* W, device float* X, device float* Y,
+                                          constant MultiplyArgs& p, uint row, uint token) {
+    const Product<N> op;
+    using W32 = decltype(op.template get_right_input_cooperative_tensor<float, half, float>());
+    auto c = op.template get_destination_cooperative_tensor<Rows32<float, N>, W32, float>();
+    product<N>(TYPE_A, op, c, W + p.offset + row * p.row_bytes, p.row_bytes, X + ulong(token) * p.cols, p.cols);
+    auto d = tensor<device float, dextents<int, 2>, tensor_inline>(Y + ulong(token) * p.rows + row,
+        dextents<int, 2>(32, min(N, int(p.batch - token))), array<int, 2>{1, int(p.rows)});
+    c.store(d);
+}
+
+kernel void multiply(device const uchar* W [[buffer(0)]], device float* X [[buffer(1)]], device float* Y [[buffer(2)]],
+                     constant MultiplyArgs& p [[buffer(3)]], uint2 g [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+    const uint row = (g.x * sgs + sg) * 32, token = g.y * 64;
+    if (row >= p.rows) return;
+    const uint left = p.batch - token;
+    if (left > 32) multiply_tile<64>(W, X, Y, p, row, token);
+    else if (left > 16) multiply_tile<32>(W, X, Y, p, row, token);
+    else multiply_tile<16>(W, X, Y, p, row, token);
+}
+
+/// Weights that are stored as float need no unpacking.
+kernel void multiply_f32(device float* W [[buffer(0)]], device float* X [[buffer(1)]], device float* Y [[buffer(2)]],
+                         constant MultiplyArgs& p [[buffer(3)]], uint2 g [[threadgroup_position_in_grid]]) {
+    const int row = int(g.x * 32), token = int(g.y * 32);
+    auto A = tensor(W + p.offset / 4, dextents<int, 2>(p.cols, p.rows));
+    auto B = tensor(X, dextents<int, 2>(p.cols, p.batch));
+    auto Y2 = tensor(Y, dextents<int, 2>(p.rows, p.batch));
+    matmul2d<matmul2d_descriptor(32, 32, static_cast<int>(dynamic_extent), false, true, true), execution_simdgroup> op;
+    auto a = A.slice(0, row);
+    auto b = B.slice(0, token);
+    auto d = Y2.slice(row, token);
+    op.run(b, a, d);
+}
+
+// ---------------------------------------------------------------- experts
+
+struct GroupArgs { ulong offset_a, offset_b, slice_a, slice_b, row_a, row_b; uint rows, cols; };
+
+kernel void gather(device const float4* x [[buffer(0)]], device const uint* tokens [[buffer(1)]], device half4* y [[buffer(2)]],
+                   constant uint& dim4 [[buffer(3)]], uint2 at [[thread_position_in_grid]]) {
+    y[ulong(at.y) * dim4 + at.x] = half4(x[ulong(tokens[at.y]) * dim4 + at.x]);
+}
+
+/// Copies one row to the front.
+kernel void move_row(device float4* x [[buffer(0)]], constant uint2& p [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    x[i] = x[ulong(p.x) * p.y + i];
+}
+
+template<int N> inline void gate_up_tile(device const uchar* A, device const uchar* B, device half* X, device half* Y,
+                                         constant GroupArgs& p, uint expert, uint row, uint pair, uint count) {
+    const Product<N> op;
+    using W32 = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
+    auto c = op.template get_destination_cooperative_tensor<Rows32<half, N>, W32, float>();
+    auto y = op.template get_destination_cooperative_tensor<Rows32<half, N>, W32, half>();
+    device half* x = X + ulong(pair) * p.cols;
+    product<N>(TYPE_A, op, c, A + p.offset_a + expert * p.slice_a + row * p.row_a, p.row_a, x, p.cols);
+    #pragma unroll
+    for (ushort i = 0; i < c.get_capacity(); ++i) { const float a = c[i]; y[i] = half(min(a / (1.0f + exp(-a)), 65504.0f)); }
+    product<N>(TYPE_B, op, c, B + p.offset_b + expert * p.slice_b + row * p.row_b, p.row_b, x, p.cols);
+    #pragma unroll
+    for (ushort i = 0; i < c.get_capacity(); ++i) y[i] = half(clamp(float(y[i]) * c[i], -65504.0f, 65504.0f));
+    auto d = tensor<device half, dextents<int, 2>, tensor_inline>(Y + ulong(pair) * p.rows + row,
+        dextents<int, 2>(32, min(N, int(count))), array<int, 2>{1, int(p.rows)});
+    y.store(d);
+}
+
+template<int N> inline void down_tile(device const uchar* A, device half* X, device float* Y, constant GroupArgs& p,
+                                      uint expert, uint row, uint pair, uint count) {
+    const Product<N> op;
+    using W32 = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
+    auto c = op.template get_destination_cooperative_tensor<Rows32<half, N>, W32, float>();
+    product<N>(TYPE_A, op, c, A + p.offset_a + expert * p.slice_a + row * p.row_a, p.row_a, X + ulong(pair) * p.cols, p.cols);
+    auto d = tensor<device float, dextents<int, 2>, tensor_inline>(Y + ulong(pair) * p.rows + row,
+        dextents<int, 2>(32, min(N, int(count))), array<int, 2>{1, int(p.rows)});
+    c.store(d);
+}
+
+// x = 32 rows per SIMD group, y = active expert, z = 128 tokens of it
+#define FOR_TOKENS(CALL)                                                                    \
+    const uint expert = active[g.y];                                                        \
+    if (expert == 0xFFFFFFFFu) return;                                                      \
+    const uint count = counts[expert], row = (g.x * sgs + sg) * 32, end = min(count, (g.z + 1) * 128); \
+    if (row >= p.rows) return;                                                              \
+    for (uint t = g.z * 128; t < end;) {                                                    \
+        const uint left = count - t, pair = offsets[expert] + t;                            \
+        if (left > 48) { CALL(64); t += 64; }                                               \
+        else if (left > 32) { CALL(48); t += 48; }                                          \
+        else if (left > 16) { CALL(32); t += 32; }                                          \
+        else if (left > 8) { CALL(16); t += 16; }                                           \
+        else { CALL(8); t += 8; }                                                           \
+    }
+
+kernel void gate_up(device const uchar* A [[buffer(0)]], device const uchar* B [[buffer(1)]], device half* X [[buffer(2)]],
+                    device half* Y [[buffer(3)]], constant GroupArgs& p [[buffer(4)]], device const uint* counts [[buffer(5)]],
+                    device const uint* offsets [[buffer(6)]], device const uint* active [[buffer(7)]],
+                    uint3 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+#define CALL(N) gate_up_tile<N>(A, B, X, Y, p, expert, row, pair, left)
+    FOR_TOKENS(CALL)
+#undef CALL
+}
+
+kernel void down(device const uchar* A [[buffer(0)]], device half* X [[buffer(2)]], device float* Y [[buffer(3)]],
+                 constant GroupArgs& p [[buffer(4)]], device const uint* counts [[buffer(5)]],
+                 device const uint* offsets [[buffer(6)]], device const uint* active [[buffer(7)]],
+                 uint3 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
+#define CALL(N) down_tile<N>(A, X, Y, p, expert, row, pair, left)
+    FOR_TOKENS(CALL)
+#undef CALL
+}
+
+// ---------------------------------------------------------------- attention
+
+struct AttendArgs { uint start_pos, batch, window, n_heads, n_kv_heads, dim, max_seq, layer; float scale; };
+
+/// One head for 32 tokens. Four SIMD groups take 32 keys each and share the weights of these 128 keys; then each
+/// multiplies them with 32 dimensions of the values. The softmax is kept exact with a running maximum per token.
+kernel void attend(device float* Q [[buffer(0)]], device half* K [[buffer(1)]], device half* V [[buffer(2)]],
+                   device float* Y [[buffer(3)]], constant AttendArgs& p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float score[4][32 * 32];
+    threadgroup half  weight[32 * 128];
+    threadgroup float highest[4][32], total[4][32], fade[32];
+    const uint head = g.x, first = g.y * 32;
+    const int  tokens = min(32, int(p.batch - first));
+    const uint stride = p.n_heads * p.dim;
+    const ulong base = (ulong(p.layer) * p.n_kv_heads + head / (p.n_heads / p.n_kv_heads)) * p.max_seq * p.dim;
+    const int  keys = int(p.start_pos + first) + tokens;   // those the last of these tokens may see
+    const int  own = int(p.start_pos + first + lane);      // the position of the token this thread looks after
+    const int  oldest = p.window > 0 ? own + 1 - int(p.window) : 0;
+    const int  start = p.window > 0 ? max(0, int(p.start_pos + first) + 1 - int(p.window)) / 128 * 128 : 0;
+
+    auto q = tensor<device float, dextents<int, 2>, tensor_inline>(Q + ulong(first) * stride + head * p.dim,
+        dextents<int, 2>(int(p.dim), tokens), array<int, 2>{1, int(stride)});
+    auto k = tensor<device half, dextents<int, 2>, tensor_inline>(K + base, dextents<int, 2>(int(p.dim), keys), array<int, 2>{1, int(p.dim)});
+    auto v = tensor<device half, dextents<int, 2>, tensor_inline>(V + base, dextents<int, 2>(int(p.dim), keys), array<int, 2>{1, int(p.dim)});
+    auto s = tensor<threadgroup float, extents<int, 32, 32>, tensor_inline>(score[sg], extents<int, 32, 32>());
+    auto w = tensor<threadgroup half, extents<int, 128, 32>, tensor_inline>(weight, extents<int, 128, 32>());
+    matmul2d<matmul2d_descriptor(32, 32, static_cast<int>(dynamic_extent), false, true, true), execution_simdgroup> match;
+    matmul2d<matmul2d_descriptor(32, 32, 128, false, false, true, kAdd), execution_simdgroup> mix;
+    auto v0 = v.slice(0, 0);
+    auto y = mix.get_destination_cooperative_tensor<decltype(w), decltype(v0), float>();
+    #pragma unroll
+    for (ushort i = 0; i < y.get_capacity(); ++i) y[i] = 0;
+
+    float top = -INFINITY, sum = 0;
+    for (int block = start; block < keys; block += 128) {
+        const int mine = block + int(sg) * 32;
+        float best = -INFINITY;
+        if (mine < keys) {
+            auto ks = k.slice(0, mine);
+            auto c = match.get_destination_cooperative_tensor<decltype(q), decltype(ks), float>();
+            match.run(q, ks, c);
+            c.store(s);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = 0; i < 32; ++i) {
+                const int key = mine + i;
+                const float x = key <= own && key >= oldest && key < keys ? score[sg][lane * 32 + i] * p.scale : -INFINITY;
+                score[sg][lane * 32 + i] = x;
+                best = max(best, x);
+            }
+        }
+        highest[sg][lane] = best;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float now = max(top, max(max(highest[0][lane], highest[1][lane]), max(highest[2][lane], highest[3][lane])));
+        const float f = top == -INFINITY ? 0.0f : exp(top - now);
+        if (sg == 0) fade[lane] = f;
+        float part = 0;
+        for (int i = 0; i < 32; ++i) {
+            const float x = mine < keys ? score[sg][lane * 32 + i] : -INFINITY;
+            const half e = x == -INFINITY ? 0.0h : half(exp(x - now));
+            weight[lane * 128 + sg * 32 + i] = e;
+            part += float(e);
+        }
+        total[sg][lane] = part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sum = sum * f + total[0][lane] + total[1][lane] + total[2][lane] + total[3][lane];
+        top = now;
+        if (sg * 32 < p.dim) {
+            #pragma unroll
+            for (ushort i = 0; i < y.get_capacity(); ++i) y[i] *= fade[y.get_multidimensional_index(i)[1]];
+            auto vs = v.slice(int(sg) * 32, block);
+            mix.run(w, vs, y);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg == 0) fade[lane] = sum > 0 ? 1.0f / sum : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg * 32 >= p.dim) return;
+    #pragma unroll
+    for (ushort i = 0; i < y.get_capacity(); ++i) y[i] *= fade[y.get_multidimensional_index(i)[1]];
+    auto d = tensor<device float, dextents<int, 2>, tensor_inline>(Y + ulong(first) * stride + head * p.dim + sg * 32,
+        dextents<int, 2>(32, tokens), array<int, 2>{1, int(stride)});
+    y.store(d);
+}
+
+// ---------------------------------------------------------------- what the hardware does
+
+/// Writes which weight every thread holds, for the tile sizes used above.
+template<int N> inline void describe(device int* o, uint t) {
+    const Product<N> op;
+    auto w = op.template get_right_input_cooperative_tensor<half, half, float>();
+    o[0] = int(w.get_capacity());
+    for (ushort i = 0; i < 32 && i < w.get_capacity(); ++i) {
+        const auto at = w.get_multidimensional_index(i);
+        o[1 + i] = at[0] * 32 + at[1];
+    }
+}
+kernel void probe(device int* o [[buffer(0)]], uint t [[thread_index_in_simdgroup]]) {
+    describe<8>(o + t * 160, t);
+    describe<16>(o + t * 160 + 40, t);
+    describe<32>(o + t * 160 + 80, t);
+    describe<64>(o + t * 160 + 120, t);
+}
+)MSL";
+
+struct MultiplyArgs { uint64_t offset, row_bytes; uint32_t rows, cols, batch; };
+struct GroupArgs { uint64_t offset_a, offset_b, slice_a, slice_b, row_a, row_b; uint32_t rows, cols; };
+struct AttendArgs { uint32_t start_pos, batch, window, n_heads, n_kv_heads, dim, max_seq, layer; float scale; };
+
+bool packed(uint32_t type) {
+    return type == static_cast<uint32_t>(GGMLType::IQ4_XS) || type == static_cast<uint32_t>(GGMLType::Q4_K) ||
+           type == static_cast<uint32_t>(GGMLType::Q5_K) || type == static_cast<uint32_t>(GGMLType::Q6_K) ||
+           type == static_cast<uint32_t>(GGMLType::Q8_0);
+}
+
+} // namespace
+
+bool MetalMatrixUnits::prepare(const std::vector<Weights>& dense, const std::vector<std::pair<Weights, Weights>>& gate_up,
+                               const std::vector<Weights>& down) {
+    bool ok = pipeline("attend") && pipeline("gather") && pipeline("move_row") && pipeline("multiply_f32");
+    for (const auto& w : dense) ok &= !packed(w.type) || pipeline("multiply", w.type);
+    for (const auto& w : gate_up) ok &= !packed(w.first.type) || !packed(w.second.type) || pipeline("gate_up", w.first.type, w.second.type);
+    for (const auto& w : down) ok &= !packed(w.type) || pipeline("down", w.type);
+    if (!ok) {
+        available_ = false;
+        reason_ = "a kernel could not be prepared";
+    }
+    return ok;
+}
+
+id<MTLComputePipelineState> MetalMatrixUnits::pipeline(const char* name, uint32_t a, uint32_t b) {
+    const auto key = std::make_tuple(std::string(name), a, b);
+    const auto it = pipelines_.find(key);
+    if (it != pipelines_.end()) return it->second;
+    MTLFunctionConstantValues* values = [MTLFunctionConstantValues new];
+    [values setConstantValue:&a type:MTLDataTypeUInt atIndex:0];
+    [values setConstantValue:&b type:MTLDataTypeUInt atIndex:1];
+    NSError* error = nil;
+    id<MTLFunction> f = [library_ newFunctionWithName:@(name) constantValues:values error:&error];
+    id<MTLComputePipelineState> p = f ? [device_ newComputePipelineStateWithFunction:f error:&error] : nil;
+    // Every kernel here relies on SIMD groups of 32 threads, four to a threadgroup.
+    if (p && (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128)) p = nil;
+    return pipelines_[key] = p;
+}
+
+bool MetalMatrixUnits::probe(id<MTLCommandQueue> queue) {
+    id<MTLComputePipelineState> p = pipeline("probe");
+    id<MTLBuffer> out = [device_ newBufferWithLength:32 * 160 * sizeof(int) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!p || !out || !enc) return false;
+    [enc setComputePipelineState:p];
+    [enc setBuffer:out offset:0 atIndex:0];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.error) return false;
+    const int* o = static_cast<const int*>(out.contents);
+    for (int size = 0; size < 4; ++size) {
+        bool seen[32 * 32] = {};
+        for (int t = 0; t < 32; ++t) {
+            const int* w = o + t * 160 + size * 40;
+            if (w[0] != 32) return false;
+            for (int i = 0; i < 32; ++i) {
+                const int col = w[1 + i] / 32, row = w[1 + i] % 32;
+                const int lead = w[1 + (i & 15) / 4 * 4], lead_col = lead / 32;
+                if (w[1 + i] < 0 || w[1 + i] >= 32 * 32 || seen[w[1 + i]]) return false;
+                seen[w[1 + i]] = true;
+                if (row != lead % 32 || lead_col % 4 != 0 || lead_col >= 16 || col != lead_col + i % 4 + (i >= 16 ? 16 : 0)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+void MetalMatrixUnits::init(id<MTLDevice> device) {
+    *this = MetalMatrixUnits();
+    if (const char* off = std::getenv("HYDROXL_MATRIX_UNITS"); off && std::string(off) == "0") {
+        reason_ = "switched off by HYDROXL_MATRIX_UNITS=0";
+        return;
+    }
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+        if (![device supportsFamily:static_cast<MTLGPUFamily>(1010)]) {  // MTLGPUFamilyApple10: M5, A19
+            reason_ = "this GPU has no matrix units";
+            return;
+        }
+        device_ = device;
+        MTLCompileOptions* options = [MTLCompileOptions new];
+        options.languageVersion = static_cast<MTLLanguageVersion>(4u << 16);  // Metal 4.0; older SDKs have no name for it
+        NSError* error = nil;
+        library_ = [device newLibraryWithSource:@(kSource) options:options error:&error];
+        if (!library_) {
+            reason_ = std::string("the kernels do not compile: ") + (error ? error.localizedDescription.UTF8String : "unknown error");
+            return;
+        }
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        if (!queue || !probe(queue)) {
+            reason_ = "the matrix units spread weights over threads differently than expected";
+            return;
+        }
+        available_ = true;
+        reason_ = "in use";
+    } else {
+        reason_ = "needs macOS 26";
+    }
+}
+
+bool MetalMatrixUnits::supports(const Weights& w) const {
+    if (!available_ || !w.buf || w.rows % 32 != 0 || w.cols % 256 != 0 || w.rows == 0 || w.cols == 0) return false;
+    if (w.offset % 16 != 0 || w.slice_bytes % 16 != 0) return false;  // the headers are read as wide words
+    return packed(w.type) || (w.type == static_cast<uint32_t>(GGMLType::F32) && w.offset % 4 == 0 && w.row_bytes == uint64_t(w.cols) * 4);
+}
+
+bool MetalMatrixUnits::supports(const Attention& a) const {
+    return available_ && a.head_dim % 32 == 0 && a.head_dim <= 128 && a.n_kv_heads > 0 && a.n_heads % a.n_kv_heads == 0;
+}
+
+void MetalMatrixUnits::multiply(id<MTLComputeCommandEncoder> enc, const Weights& w, id<MTLBuffer> x, id<MTLBuffer> out, uint32_t batch) {
+    const bool plain = !packed(w.type);
+    const MultiplyArgs args{w.offset, w.row_bytes, w.rows, w.cols, batch};
+    [enc setComputePipelineState:plain ? pipeline("multiply_f32") : pipeline("multiply", w.type)];
+    [enc setBuffer:w.buf offset:0 atIndex:0];
+    [enc setBuffer:x offset:0 atIndex:1];
+    [enc setBuffer:out offset:0 atIndex:2];
+    [enc setBytes:&args length:sizeof(args) atIndex:3];
+    if (plain) [enc dispatchThreadgroups:MTLSizeMake(w.rows / 32, (batch + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    else [enc dispatchThreadgroups:MTLSizeMake((w.rows + 127) / 128, (batch + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void MetalMatrixUnits::gather(id<MTLComputeCommandEncoder> enc, const Groups& g, id<MTLBuffer> x, id<MTLBuffer> gathered, uint32_t dim) {
+    const uint32_t dim4 = dim / 4;
+    [enc setComputePipelineState:pipeline("gather")];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBuffer:g.tokens offset:0 atIndex:1];
+    [enc setBuffer:gathered offset:0 atIndex:2];
+    [enc setBytes:&dim4 length:sizeof(dim4) atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(dim4, g.n_pairs, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void MetalMatrixUnits::moveRow(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, uint32_t row, uint32_t dim) {
+    const uint32_t args[2] = {row, dim / 4};
+    [enc setComputePipelineState:pipeline("move_row")];
+    [enc setBuffer:x offset:0 atIndex:0];
+    [enc setBytes:args length:sizeof(args) atIndex:1];
+    [enc dispatchThreads:MTLSizeMake(dim / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void MetalMatrixUnits::gateUp(id<MTLComputeCommandEncoder> enc, const Weights& gate, const Weights& up, const Groups& g,
+                              id<MTLBuffer> gathered, id<MTLBuffer> act) {
+    const GroupArgs args{gate.offset, up.offset, gate.slice_bytes, up.slice_bytes, gate.row_bytes, up.row_bytes, gate.rows, gate.cols};
+    [enc setComputePipelineState:pipeline("gate_up", gate.type, up.type)];
+    [enc setBuffer:gate.buf offset:0 atIndex:0];
+    [enc setBuffer:up.buf offset:0 atIndex:1];
+    [enc setBuffer:gathered offset:0 atIndex:2];
+    [enc setBuffer:act offset:0 atIndex:3];
+    [enc setBytes:&args length:sizeof(args) atIndex:4];
+    [enc setBuffer:g.counts offset:0 atIndex:5];
+    [enc setBuffer:g.offsets offset:0 atIndex:6];
+    [enc setBuffer:g.active offset:0 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake((gate.rows + 127) / 128, std::min(g.n_experts, g.n_pairs), (g.batch + 127) / 128)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void MetalMatrixUnits::down(id<MTLComputeCommandEncoder> enc, const Weights& w, const Groups& g, id<MTLBuffer> act, id<MTLBuffer> out) {
+    const GroupArgs args{w.offset, 0, w.slice_bytes, 0, w.row_bytes, 0, w.rows, w.cols};
+    [enc setComputePipelineState:pipeline("down", w.type)];
+    [enc setBuffer:w.buf offset:0 atIndex:0];
+    [enc setBuffer:act offset:0 atIndex:2];
+    [enc setBuffer:out offset:0 atIndex:3];
+    [enc setBytes:&args length:sizeof(args) atIndex:4];
+    [enc setBuffer:g.counts offset:0 atIndex:5];
+    [enc setBuffer:g.offsets offset:0 atIndex:6];
+    [enc setBuffer:g.active offset:0 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake((w.rows + 127) / 128, std::min(g.n_experts, g.n_pairs), (g.batch + 127) / 128)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void MetalMatrixUnits::attend(id<MTLComputeCommandEncoder> enc, const Attention& a, id<MTLBuffer> q, id<MTLBuffer> keys,
+                              id<MTLBuffer> values, id<MTLBuffer> out) {
+    const AttendArgs args{a.start_pos, a.batch, a.sliding_window, a.n_heads, a.n_kv_heads, a.head_dim, a.max_seq, a.layer, a.scale};
+    [enc setComputePipelineState:pipeline("attend")];
+    [enc setBuffer:q offset:0 atIndex:0];
+    [enc setBuffer:keys offset:0 atIndex:1];
+    [enc setBuffer:values offset:0 atIndex:2];
+    [enc setBuffer:out offset:0 atIndex:3];
+    [enc setBytes:&args length:sizeof(args) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(a.n_heads, (a.batch + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+} // namespace hydroxl
+} // namespace agr

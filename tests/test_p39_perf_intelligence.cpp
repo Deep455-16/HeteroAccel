@@ -299,8 +299,11 @@ void testVulkanSoftwareClassifier() {
 }
 
 #if defined(AGR_HAVE_METAL) && AGR_HAVE_METAL
-void testMetalPhase39ParityAndStability(const std::string& moe_path, const std::string& q8_path) {
-    std::cout << "[Test 6] Metal Phase 39 (MMA 64x32, Q8_0, NR0=2/4, Warp32, Online GQA, Residual+RMS) Parity & Stability...\n";
+/// Runs twice: with the GPU's matrix units switched off (the kernels every Apple GPU has), and with them where present.
+void testMetalPhase39ParityAndStability(const std::string& moe_path, const std::string& q8_path, bool allow_units) {
+    if (allow_units) unsetenv("HYDROXL_MATRIX_UNITS");
+    else setenv("HYDROXL_MATRIX_UNITS", "0", 1);
+    std::cout << "[Test 6, matrix units " << (allow_units ? "allowed" : "off") << "] Metal Phase 39 (MMA 64x32, Q8_0, NR0=2/4, Warp32, Online GQA, Residual+RMS) Parity & Stability...\n";
 
     // 6A. Qwen3-MoE IQ4_XS: CPU vs Metal (batch=32 MMA + tail=3 + decode)
     for (const std::string& path : {moe_path, q8_path}) {
@@ -365,15 +368,20 @@ void testMetalPhase39ParityAndStability(const std::string& moe_path, const std::
         ExecutionTransparencyReport rep;
         mtl.consumeTelemetry(rep);
         CHECK(rep.fallback_count == 0, "Metal Phase 39 zero fallbacks");
-        bool saw_kernel_name = false, saw_mma = false, saw_warp32 = false, saw_online = false;
+        bool saw_kernel_name = false, saw_mma = false, saw_warp32 = false, saw_online = false, saw_units = false;
         for (const auto& r : rep.op_records) {
             if (!r.selected_kernel.empty() && !r.kernel_reason.empty()) saw_kernel_name = true;
             if (r.selected_kernel == "hydroxl_qmatmul_mma_64x32") saw_mma = true;
+            if (r.selected_kernel == "matrix_units_multiply") saw_units = true;
             if (r.selected_kernel == "hydroxl_moe_route_topk_warp32") saw_warp32 = true;
             if (r.selected_kernel == "hydroxl_gqa_attention_f16kv_online") saw_online = true;
         }
         CHECK(saw_kernel_name, "Telemetry records selected_kernel and kernel_reason");
-        CHECK(saw_mma, "Telemetry confirms hydroxl_qmatmul_mma_64x32 dispatched for batch=32");
+        const bool on_units = mtl.matrixUnits() == "in use";
+        CHECK(allow_units || !on_units, "matrix units can be switched off");
+        CHECK(!mtl.matrixUnits().empty(), "the reason for (not) using the matrix units is reported");
+        if (on_units) CHECK(saw_units, "Telemetry confirms the matrix units were used for batch=35");
+        else CHECK(saw_mma, "Telemetry confirms hydroxl_qmatmul_mma_64x32 dispatched for batch=32");
         CHECK(saw_warp32, "Telemetry confirms hydroxl_moe_route_topk_warp32 dispatched");
         CHECK(saw_online, "Telemetry confirms hydroxl_gqa_attention_f16kv_online dispatched");
 
@@ -612,7 +620,7 @@ int main() {
     testCrossPlatformKernelSelectorMatrix();
     testVulkanShaderContracts();
 #if defined(AGR_HAVE_METAL) && AGR_HAVE_METAL
-    testMetalPhase39ParityAndStability(moe_path, q8_path);
+    for (bool allow_units : {false, true}) testMetalPhase39ParityAndStability(moe_path, q8_path, allow_units);
 #endif
 
     { std::error_code ec; std::filesystem::remove(moe_path, ec); }

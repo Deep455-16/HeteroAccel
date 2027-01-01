@@ -467,7 +467,7 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
             recorded_first_token = true;
         }
 
-        if (tokenizer_->isEndOfGeneration(next_tok) || next_tok == hydroxl::TOKEN_INVALID) {
+        if ((!req.ignore_eos && tokenizer_->isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
             finish_reason = generation::finish::kEos;
             break;
         }
@@ -1116,7 +1116,7 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
             recorded_first_token = true;
         }
 
-        if (tokenizer_->isEndOfGeneration(next_tok) || next_tok == hydroxl::TOKEN_INVALID) {
+        if ((!req.ignore_eos && tokenizer_->isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
             finish_reason = generation::finish::kEos;
             break;
         }
@@ -1688,7 +1688,7 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
             recorded_first_token = true;
         }
 
-        if (tokenizer.isEndOfGeneration(next_tok) || next_tok == hydroxl::TOKEN_INVALID) {
+        if ((!req.ignore_eos && tokenizer.isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
             cpu_sample_detok_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - ts0).count();
             finish_reason = generation::finish::kEos;
@@ -2035,11 +2035,18 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
         }
 
         uint32_t batch_cap = unbatched_ ? 1u : std::max<uint32_t>(1u, feasibility_.recommended_prefill_batch);
-        // Phase 39: allow batch_cap=64 under NORMAL pressure with >= 2 GiB headroom
-        // so hardware simdgroup_matrix 64x32 MMA stays saturated and MoE scratch fits in SLC.
+        // With normal memory pressure and everything resident, prompts run in passes as large as the GPU gains from.
         if (!unbatched_ && feasibility_.recommended_prefill_batch >= 32u &&
             feasibility_.full_residency_feasible) {
             batch_cap = 64u;
+            // Larger passes need more working memory. They must not cost the model its place in memory.
+            const uint32_t larger = metal_ops_.preferredBatch(hp);
+            mem_in.scratch_bytes += hydroxl::MetalTensorOps::batchScratchBytes(hp, larger);
+            const auto with_larger = agr::MemoryTelemetry::assessFeasibility(mem_in);
+            if (larger > batch_cap && with_larger.full_residency_feasible) {
+                batch_cap = larger;
+                feasibility_ = with_larger;
+            }
         }
         if (!metal_ops_.prepareTransformerState(hp, max_seq, batch_cap, feasibility_.full_residency_feasible)) {
             error = "Failed to prepare Metal transformer state: " + metal_ops_.lastError();

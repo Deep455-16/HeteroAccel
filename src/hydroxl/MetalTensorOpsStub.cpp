@@ -48,6 +48,9 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel&, uint32_t, uint32_t, fl
 bool MetalTensorOps::forwardBatchGpu(const HydroXLModel&, const uint32_t*, uint32_t, uint32_t, float*, bool, uint32_t*, GpuSampleFilter*) { return false; }
 size_t MetalTensorOps::kvCacheMemoryBytes() const { return 0; }
 uint32_t MetalTensorOps::maxBatchLen() const { return 1; }
+uint32_t MetalTensorOps::preferredBatch(const Qwen2HParams&) const { return 1; }
+uint64_t MetalTensorOps::batchScratchBytes(const Qwen2HParams&, uint32_t) { return 0; }
+const std::string& MetalTensorOps::matrixUnits() const { return impl_->lastError; }
 void MetalTensorOps::setOpTraceEnabled(bool) {}
 void MetalTensorOps::resetTelemetry() {}
 void MetalTensorOps::consumeTelemetry(ExecutionTransparencyReport&) {}

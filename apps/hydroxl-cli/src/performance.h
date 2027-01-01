@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <iosfwd>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,13 @@ struct Baseline {
 std::vector<Baseline> parseBaselines(const std::string& json, std::string& error);
 /// More than this much slower is a regression. Repeated measurements differ by up to about 5%.
 inline constexpr double kRegressionTolerance = 0.10;
+
+/// Speeds of llama.cpp's own llama-bench (`llama_cpp_reference.json` in the benchmark directory), measured here.
+struct Reference {
+    std::string model, machine, version;
+    std::map<std::string, double> tests;  ///< "pp512" or "tg128" -> tokens per second
+};
+std::vector<Reference> parseReferences(const std::string& json, std::string& error);
 
 /// `bench --report`: every local model on every HydroXL backend of this build, from stored results.
 int runPerformanceReport(const HydroXLConfig& cfg, bool as_json, std::ostream& out);

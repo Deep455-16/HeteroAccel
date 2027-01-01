@@ -3,6 +3,7 @@
 // residency binding, batched prefill, parallel fused MoE decode, GPU argmax,
 // and trustworthy operation-level execution telemetry.
 #include "hydroxl/MetalTensorOps.h"
+#include "hydroxl/MetalMatrixUnits.h"
 #include "hydroxl/HydroXLDequant.h"
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLOps.h"
@@ -5957,6 +5958,8 @@ struct MetalTensorOps::Impl {
     Qwen2HParams stateHp;
     uint32_t     stateMaxSeq = 0;
     uint32_t     stateBatchCap = 1;
+    MetalMatrixUnits units;                  ///< Prompt batches, where the GPU has matrix units
+    id<MTLBuffer> stateMoeGathered = nil;    ///< Inputs of the experts, sorted by expert (units only)
 
     F32Binding              bindOutputNorm;
     QuantBinding            bindTokenEmbd;
@@ -6124,7 +6127,7 @@ struct MetalTensorOps::Impl {
         stateBatchRouterLogits = stateBatchTopExperts = stateBatchTopWeights = nil;
         stateBatchExpertCounts = stateBatchExpertOffsets = stateBatchActiveExperts = nil;
         stateBatchGroupedTok = stateBatchTokPairOff = nil;
-        stateMoeAct = stateMoeOut = nil;
+        stateMoeAct = stateMoeOut = stateMoeGathered = nil;
 
         kvCacheBytes = 0;
         stateAllocBytes = 0;
@@ -6522,11 +6525,27 @@ struct MetalTensorOps::Impl {
         telemetryDispatches += 1;
     }
 
+    static MetalMatrixUnits::Weights unitWeights(const QuantBinding& q) {
+        return {q.buf, q.byte_offset, q.row_bytes, q.slice_bytes, q.rows, q.cols, static_cast<uint32_t>(q.type)};
+    }
+
+    /// Multiplies on the matrix units if they can take these weights and there are enough tokens to gain from it.
+    bool encodeOnUnits(id<MTLComputeCommandEncoder> enc, const MetalMatrixUnits::Weights& w, id<MTLBuffer> x_buf,
+                       id<MTLBuffer> out_buf, uint32_t batch_n) {
+        if (batch_n < MetalMatrixUnits::kMinBatch || !units.supports(w)) return false;
+        lastSelectedKernel = "matrix_units_multiply";
+        lastKernelReason   = "batch on the GPU's matrix units";
+        units.multiply(enc, w, x_buf, out_buf, batch_n);
+        telemetryDispatches += 1;
+        return true;
+    }
+
     void encodeQMatmul(id<MTLComputeCommandEncoder> enc,
                        const QuantBinding& qb,
                        id<MTLBuffer> x_buf,
                        id<MTLBuffer> out_buf,
                        uint32_t batch_n) {
+        if (encodeOnUnits(enc, unitWeights(qb), x_buf, out_buf, batch_n)) return;
         KernelContext kctx;
         kctx.backend = KernelBackend::METAL;
         kctx.op = KernelOpKind::MATMUL_QUANT;
@@ -6577,6 +6596,7 @@ struct MetalTensorOps::Impl {
                           id<MTLBuffer> x_buf, id<MTLBuffer> out_buf, uint32_t batch_n) {
         QMatmulPC pc{0ULL, static_cast<uint64_t>(k_cols) * sizeof(float),
                      m_rows, k_cols, static_cast<uint32_t>(GGMLType::F32), batch_n};
+        if (encodeOnUnits(enc, {fb.buf, 0, pc.row_bytes, 0, m_rows, k_cols, pc.qtype}, x_buf, out_buf, batch_n)) return;
         if (hasSimdgroupMatrix && psoQMatmulMma64x32 && batch_n >= 16u && m_rows >= 32u && (k_cols % 32u) == 0u) {
             lastSelectedKernel = "hydroxl_qmatmul_mma_64x32";
             lastKernelReason   = "batch>=16 F32 with simdgroup_matrix MMA";
@@ -6700,6 +6720,7 @@ bool MetalTensorOps::initialize(std::string& error_out) {
         impl_->queue   = q;
         impl_->library = lib;
         impl_->unifiedMemory = [chosen hasUnifiedMemory];
+        impl_->units.init(chosen);
         impl_->deviceNameStr = [[chosen name] UTF8String] ? [[chosen name] UTF8String] : "Apple GPU";
         impl_->recommendedMaxWorkingSet = static_cast<uint64_t>([chosen recommendedMaxWorkingSetSize]);
 
@@ -7196,8 +7217,7 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
             (impl_->psoAttnF16Online != nil && impl_->psoAttnF16OnlineB != nil &&
              hd <= 256u && (hd % 4u) == 0u);
 
-        // Cap batch size at 64 so MMA hits full_tile stores and MoE scratch stays SLC-resident.
-        uint32_t batch_cap = std::max<uint32_t>(1u, std::min<uint32_t>(64u, max_batch_len));
+        uint32_t batch_cap = std::max<uint32_t>(1u, std::min(preferredBatch(hp), max_batch_len));
         const size_t per_tok_scores_bytes = online_gqa_active
                                                 ? 64u
                                                 : (static_cast<size_t>(hp.n_heads) * max_seq_len * sizeof(float));
@@ -7207,6 +7227,7 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
             }
         }
         impl_->stateBatchCap = batch_cap;
+        const size_t rows = (static_cast<size_t>(batch_cap) + 63u) / 64u * 64u;  // the matrix units read whole tiles
 
         // M1.2 / M1.3 / M2 / M2.5 runtime toggles (MUST be loaded BEFORE resolving matvec plans!)
         impl_->usePrivateState = true;
@@ -7324,6 +7345,21 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
             lb.plan_out = impl_->resolveMatvecPlan(lb.attn_output);
         }
 
+        if (impl_->units.available() && batch_cap >= MetalMatrixUnits::kMinBatch) {
+            std::vector<MetalMatrixUnits::Weights> dense, down;
+            std::vector<std::pair<MetalMatrixUnits::Weights, MetalMatrixUnits::Weights>> gate_up;
+            for (const auto& lb : impl_->layerBindings) {
+                for (const QuantBinding* q : {&lb.attn_q, &lb.attn_k, &lb.attn_v, &lb.attn_output, &lb.ffn_gate, &lb.ffn_up, &lb.ffn_down}) {
+                    if (q->valid) dense.push_back(Impl::unitWeights(*q));
+                }
+                if (lb.ffn_gate_exps.valid && lb.ffn_up_exps.valid && lb.ffn_down_exps.valid) {
+                    gate_up.emplace_back(Impl::unitWeights(lb.ffn_gate_exps), Impl::unitWeights(lb.ffn_up_exps));
+                    down.push_back(Impl::unitWeights(lb.ffn_down_exps));
+                }
+            }
+            (void)impl_->units.prepare(dense, gate_up, down);
+        }
+
         // Allocate workspace + KV cache buffers (M1.2: GPU-only intermediates use Private storage)
         impl_->dummyF32 = impl_->allocStateBuf(64);
         impl_->stateHidden       = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
@@ -7357,13 +7393,13 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
 
         // Batched prefill scratch buffers
         impl_->stateBatchTokens   = impl_->allocStateBuf(static_cast<size_t>(batch_cap) * sizeof(uint32_t));
-        impl_->stateBatchHidden   = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
-        impl_->stateBatchNormed   = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
-        impl_->stateBatchQ        = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * q_dim * sizeof(float));
-        impl_->stateBatchK        = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * kv_dim * sizeof(float));
-        impl_->stateBatchV        = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * kv_dim * sizeof(float));
-        impl_->stateBatchAttnOut  = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * q_dim * sizeof(float));
-        impl_->stateBatchAttnProj = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
+        impl_->stateBatchHidden   = impl_->allocPrivateStateBuf(rows * hp.n_embd * sizeof(float));
+        impl_->stateBatchNormed   = impl_->allocPrivateStateBuf(rows * hp.n_embd * sizeof(float));
+        impl_->stateBatchQ        = impl_->allocPrivateStateBuf(rows * q_dim * sizeof(float));
+        impl_->stateBatchK        = impl_->allocPrivateStateBuf(rows * kv_dim * sizeof(float));
+        impl_->stateBatchV        = impl_->allocPrivateStateBuf(rows * kv_dim * sizeof(float));
+        impl_->stateBatchAttnOut  = impl_->allocPrivateStateBuf(rows * q_dim * sizeof(float));
+        impl_->stateBatchAttnProj = impl_->allocPrivateStateBuf(rows * hp.n_embd * sizeof(float));
         impl_->stateBatchScores   = impl_->allocPrivateStateBuf(online_gqa_active ? 64u : (static_cast<size_t>(batch_cap) * per_tok_scores_bytes));
 
         if (hp.is_moe) {
@@ -7384,15 +7420,18 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
             impl_->stateBatchActiveExperts = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_experts + 1u) * sizeof(uint32_t));
             impl_->stateBatchGroupedTok    = impl_->allocPrivateStateBuf(total_pairs * sizeof(uint32_t));
             impl_->stateBatchTokPairOff    = impl_->allocPrivateStateBuf(total_pairs * sizeof(uint32_t));
-            impl_->stateMoeAct             = impl_->allocPrivateStateBuf(total_pairs * ff_dim * sizeof(float));
-            impl_->stateMoeOut             = impl_->allocPrivateStateBuf(total_pairs * hp.n_embd * sizeof(float));
+            impl_->stateMoeAct             = impl_->allocPrivateStateBuf((total_pairs + 64u) * ff_dim * sizeof(float));
+            impl_->stateMoeOut             = impl_->allocPrivateStateBuf((total_pairs + 64u) * hp.n_embd * sizeof(float));
+            if (impl_->units.available()) {
+                impl_->stateMoeGathered    = impl_->allocPrivateStateBuf((total_pairs + 64u) * hp.n_embd * sizeof(float) / 2u);
+            }
         } else {
             impl_->stateFfnGate      = impl_->allocPrivateStateBuf(static_cast<size_t>(ff_dim) * sizeof(float));
             impl_->stateFfnUp        = impl_->allocPrivateStateBuf(static_cast<size_t>(ff_dim) * sizeof(float));
             impl_->stateFfnDown      = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_embd) * sizeof(float));
-            impl_->stateBatchFfnGate = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * ff_dim * sizeof(float));
-            impl_->stateBatchFfnUp   = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * ff_dim * sizeof(float));
-            impl_->stateBatchFfnDown = impl_->allocPrivateStateBuf(static_cast<size_t>(batch_cap) * hp.n_embd * sizeof(float));
+            impl_->stateBatchFfnGate = impl_->allocPrivateStateBuf(rows * ff_dim * sizeof(float));
+            impl_->stateBatchFfnUp   = impl_->allocPrivateStateBuf(rows * ff_dim * sizeof(float));
+            impl_->stateBatchFfnDown = impl_->allocPrivateStateBuf(rows * hp.n_embd * sizeof(float));
         }
 
         if (!impl_->stateKCache || !impl_->stateVCache || !impl_->stateLogits || !impl_->stateBatchScores) {
@@ -8479,6 +8518,35 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
     }
 }
 
+uint32_t MetalTensorOps::preferredBatch(const Qwen2HParams& hp) const {
+    constexpr uint32_t kSmall = 64u, kLarge = 1024u;
+    if (!impl_->units.available()) return kSmall;  // the ordinary kernels gain nothing beyond that
+    // Products per second of an M5 Pro, measured: on the matrix units, and with ordinary kernels for other formats.
+    constexpr double kUnits = 7.5e12, kOrdinary = 1.0e12, kSecondsPerPass = 0.5;
+    double seconds = 0.0;  // for one token
+    for (const auto& [name, entry] : impl_->quantTensors) {
+        if (name.rfind("blk.", 0) != 0) continue;
+        const auto& v = entry.view;
+        const bool expert = name.find("_exps") != std::string::npos;
+        const double used = expert ? hp.n_experts_used : 1.0;
+        const MetalMatrixUnits::Weights w{entry.buf, entry.buf_offset, v.row_bytes, v.slice_bytes, v.rows, v.cols, static_cast<uint32_t>(v.type)};
+        seconds += used * v.rows * v.cols / (impl_->units.supports(w) ? kUnits : kOrdinary);
+    }
+    if (seconds <= 0.0) return kSmall;
+    const double tokens = std::min<double>(kLarge, kSecondsPerPass / seconds);
+    return std::max(kSmall, static_cast<uint32_t>(tokens) / kSmall * kSmall);
+}
+
+uint64_t MetalTensorOps::batchScratchBytes(const Qwen2HParams& hp, uint32_t batch) {
+    const uint64_t hd = hp.n_head_dim > 0 ? hp.n_head_dim : hp.n_embd / std::max(1u, hp.n_heads);
+    const uint64_t per_token = 4ULL * hp.n_embd + 2ULL * hp.n_heads * hd + 2ULL * hp.n_kv_heads * hd +
+                               (hp.is_moe ? 3ULL * hp.n_experts + static_cast<uint64_t>(hp.n_experts_used) * (hp.n_ff_exp + 2ULL * hp.n_embd)
+                                          : 2ULL * hp.n_ff + hp.n_embd);
+    return per_token * (batch + 64ULL) * sizeof(float);
+}
+
+const std::string& MetalTensorOps::matrixUnits() const { return impl_->units.reason(); }
+
 bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                      const uint32_t* token_ids, uint32_t n_tokens, uint32_t start_pos,
                                      float* last_logits_out, bool compute_last_logits,
@@ -8514,10 +8582,11 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
 
         // Process in chunks of up to stateBatchCap tokens
         for (uint32_t offset = 0; offset < n_tokens; ) {
-            const uint32_t B = std::min(impl_->stateBatchCap, n_tokens - offset);
-            const uint32_t chunk_pos = start_pos + offset;
+            const uint32_t chunk = std::min(impl_->stateBatchCap, n_tokens - offset);
+            uint32_t B = chunk;                       // only the last token from some point of the last layer on
+            uint32_t chunk_pos = start_pos + offset;
             const bool is_last_chunk = (offset + B == n_tokens);
-            const std::string batch_tag = std::to_string(B);
+            std::string batch_tag = std::to_string(B);
 
             if (B == 1u) {
                 if (!forwardTokenGpu(/*model=*/{}, token_ids[offset], chunk_pos,
@@ -8552,7 +8621,10 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
 
             const bool per_op_trace = impl_->opTraceEnabled;
             id<MTLCommandBuffer> cb = per_op_trace ? nil : [impl_->queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = per_op_trace ? nil : [cb computeCommandEncoder];
+            // Operations wait for each other through a barrier, except those marked as running alongside the previous one.
+            const auto newEncoder = [](id<MTLCommandBuffer> b) { return [b computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; };
+            id<MTLComputeCommandEncoder> enc = per_op_trace ? nil : newEncoder(cb);
+            bool alongside = false;
             auto t_enc0 = std::chrono::steady_clock::now();
 
             auto runPrefillOp = [&](const std::string& op_name, const std::string& dtype,
@@ -8562,6 +8634,8 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                 impl_->lastSelectedKernel.clear();
                 impl_->lastKernelReason.clear();
                 if (!per_op_trace) {
+                    if (!alongside && enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    alongside = false;
                     encode_fn(enc);
                     impl_->recordOp(op_name, "prefill", in_sh, out_sh, dtype,
                                     impl_->telemetryDispatches - d0, 0.0, 0.0,
@@ -8623,11 +8697,13 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                   [&](id<MTLComputeCommandEncoder> e) {
                     impl_->encodeQMatmul(e, lb.attn_q, impl_->stateBatchNormed, impl_->stateBatchQ, B);
                 })) return false;
+                alongside = true;
                 if (!runPrefillOp("attn_k_matmul_batch", ggmlTypeShortName(lb.attn_k.type),
                                   bh, "[" + batch_tag + "," + std::to_string(kv_dim) + "]",
                                   [&](id<MTLComputeCommandEncoder> e) {
                     impl_->encodeQMatmul(e, lb.attn_k, impl_->stateBatchNormed, impl_->stateBatchK, B);
                 })) return false;
+                alongside = true;
                 if (!runPrefillOp("attn_v_matmul_batch", ggmlTypeShortName(lb.attn_v.type),
                                   bh, "[" + batch_tag + "," + std::to_string(kv_dim) + "]",
                                   [&](id<MTLComputeCommandEncoder> e) {
@@ -8664,13 +8740,33 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                     impl_->telemetryDispatches += 1;
                 })) return false;
 
+                // What follows in the last layer matters for the scores of the last token only.
+                if (l + 1u == hp.n_layers && impl_->units.available()) {
+                    if (!want_head) break;
+                    const uint32_t last = B - 1u;
+                    if (!runPrefillOp("keep_last_token", "F32", bh, "[1," + std::to_string(hp.n_embd) + "]", [&](id<MTLComputeCommandEncoder> e) {
+                        impl_->units.moveRow(e, impl_->stateBatchQ, last, q_dim);
+                        impl_->units.moveRow(e, impl_->stateBatchHidden, last, hp.n_embd);
+                        impl_->telemetryDispatches += 2;
+                    })) return false;
+                    B = 1u;
+                    chunk_pos += last;
+                    batch_tag = "1";
+                }
+
                 if (!runPrefillOp("gqa_attention_f16kv_batch", "F16",
                                   "[" + batch_tag + "," + std::to_string(q_dim) + "]",
                                   "[" + batch_tag + "," + std::to_string(q_dim) + "]",
                                   [&](id<MTLComputeCommandEncoder> e) {
                     AttnF16BatchPC apc{chunk_pos, B, hp.sliding_window, hp.n_heads, hp.n_kv_heads,
                                        hd, impl_->stateMaxSeq, l, attn_scale, hp.attn_logit_softcap};
-                    if (impl_->psoAttnF16OnlineB && hd <= 256u && (hd % 4u) == 0u) {
+                    const MetalMatrixUnits::Attention ua{chunk_pos, B, hp.sliding_window, hp.n_heads, hp.n_kv_heads,
+                                                         hd, impl_->stateMaxSeq, l, attn_scale};
+                    if (B >= MetalMatrixUnits::kMinBatch && hp.attn_logit_softcap <= 0.0f && impl_->units.supports(ua)) {
+                        impl_->lastSelectedKernel = "matrix_units_attend";
+                        impl_->lastKernelReason   = "batch on the GPU's matrix units";
+                        impl_->units.attend(e, ua, impl_->stateBatchQ, impl_->stateKCache, impl_->stateVCache, impl_->stateBatchAttnOut);
+                    } else if (impl_->psoAttnF16OnlineB && hd <= 256u && (hd % 4u) == 0u) {
                         impl_->lastSelectedKernel = "hydroxl_gqa_attention_f16kv_online_batch";
                         impl_->lastKernelReason   = "Coalesced half4 online-softmax GQA batch without global scores";
                         [e setComputePipelineState:impl_->psoAttnF16OnlineB];
@@ -8803,7 +8899,41 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                         impl_->telemetryDispatches += 1;
                     })) return false;
 
-                    if (!runPrefillOp("moe_grouped_gate_up_swiglu", ggmlTypeShortName(lb.ffn_gate_exps.type),
+                    const auto u_gate = Impl::unitWeights(lb.ffn_gate_exps), u_up = Impl::unitWeights(lb.ffn_up_exps),
+                               u_down = Impl::unitWeights(lb.ffn_down_exps);
+                    const MetalMatrixUnits::Groups groups{impl_->stateBatchExpertCounts, impl_->stateBatchExpertOffsets,
+                                                          impl_->stateBatchGroupedTok, impl_->stateBatchActiveExperts,
+                                                          hp.n_experts, B * hp.n_experts_used, B};
+                    const auto isPacked = [](GGMLType t) { return t != GGMLType::F32; };
+                    const bool experts_on_units = B >= MetalMatrixUnits::kMinBatch && act_op == 2u && impl_->stateMoeGathered &&
+                                                  impl_->psoMoeBuildGroupsPar && hp.n_experts <= 512u &&
+                                                  impl_->units.supports(u_gate) && impl_->units.supports(u_up) &&
+                                                  impl_->units.supports(u_down) && isPacked(lb.ffn_gate_exps.type) &&
+                                                  isPacked(lb.ffn_up_exps.type) && isPacked(lb.ffn_down_exps.type);
+                    if (experts_on_units) {
+                        const std::string pairs = "[pairs:" + std::to_string(groups.n_pairs) + ",";
+                        const auto picked = [&](const char* kernel) {
+                            impl_->lastSelectedKernel = kernel;
+                            impl_->lastKernelReason   = "batch on the GPU's matrix units";
+                            impl_->telemetryDispatches += 1;
+                        };
+                        if (!runPrefillOp("moe_gather", "F16", bh, pairs + std::to_string(hp.n_embd) + "]", [&](id<MTLComputeCommandEncoder> e) {
+                            picked("matrix_units_gather");
+                            impl_->units.gather(e, groups, impl_->stateBatchNormed, impl_->stateMoeGathered, hp.n_embd);
+                        })) return false;
+                        if (!runPrefillOp("moe_grouped_gate_up_swiglu", ggmlTypeShortName(lb.ffn_gate_exps.type), bh,
+                                          pairs + std::to_string(hp.n_ff_exp) + "]", [&](id<MTLComputeCommandEncoder> e) {
+                            picked("matrix_units_gate_up");
+                            impl_->units.gateUp(e, u_gate, u_up, groups, impl_->stateMoeGathered, impl_->stateMoeAct);
+                        })) return false;
+                        if (!runPrefillOp("moe_grouped_down", ggmlTypeShortName(lb.ffn_down_exps.type),
+                                          pairs + std::to_string(hp.n_ff_exp) + "]", bh, [&](id<MTLComputeCommandEncoder> e) {
+                            picked("matrix_units_down");
+                            impl_->units.down(e, u_down, groups, impl_->stateMoeAct, impl_->stateMoeOut);
+                        })) return false;
+                    }
+
+                    if (!experts_on_units && !runPrefillOp("moe_grouped_gate_up_swiglu", ggmlTypeShortName(lb.ffn_gate_exps.type),
                                       bh, "[pairs:" + std::to_string(B * hp.n_experts_used) + "," + std::to_string(hp.n_ff_exp) + "]",
                                       [&](id<MTLComputeCommandEncoder> e) {
                         MoeGroupedFusedPC mpc{
@@ -8871,7 +9001,7 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                         impl_->telemetryDispatches += 1;
                     })) return false;
 
-                    if (!runPrefillOp("moe_grouped_down", ggmlTypeShortName(lb.ffn_down_exps.type),
+                    if (!experts_on_units && !runPrefillOp("moe_grouped_down", ggmlTypeShortName(lb.ffn_down_exps.type),
                                       "[pairs," + std::to_string(hp.n_ff_exp) + "]", bh,
                                       [&](id<MTLComputeCommandEncoder> e) {
                         MoeGroupedDownPC dpc{
@@ -9004,7 +9134,7 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                     double enc_ms = std::chrono::duration<double, std::milli>(t_enc1 - t_enc0).count();
                     if (!impl_->commitAndWait(cb, true, enc_ms)) return false;
                     cb = [impl_->queue commandBuffer];
-                    enc = [cb computeCommandEncoder];
+                    enc = newEncoder(cb);
                     t_enc0 = std::chrono::steady_clock::now();
                 }
             }
@@ -9012,6 +9142,10 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
             bool b_sf_filter = false;
             bool b_sf_greedy = false;
             if (want_head) {
+                if (!per_op_trace) {  // what follows relies on operations running one after another
+                    [enc endEncoding];
+                    enc = [cb computeCommandEncoder];
+                }
                 const uint64_t last_tok_byte_off = static_cast<uint64_t>(B - 1u) * hp.n_embd * sizeof(float);
                 if (output_norm_done) {
                     if (!runPrefillOp("lm_head", ggmlTypeShortName(impl_->bindLmHead.type),
@@ -9183,7 +9317,7 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                 }
             }
 
-            offset += B;
+            offset += chunk;
         }
         return true;
     }

@@ -107,6 +107,7 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
         else if (a == "--all") cmd.all = true;
         else if (a == "--check") cmd.check = true;
         else if (a == "--report") cmd.report = true;
+        else if (a == "--standard") cmd.standard = true;
         else if (a == "--verbose" || a == "-V") cmd.verbose = true;
         else if (a == "--detail" || a == "--details") cmd.detail = true;
         else if (a == "--memory") cmd.memory = true;
@@ -217,6 +218,7 @@ void printCliHelp(const std::string& topic) {
                   << "  --speculate                                  Guess repeated text and check several tokens at once\n"
                   << "  --new-prompts                                A different built-in prompt in every run, as in real use\n"
                   << "  --runs <N>                                   Measured runs (default: 5)\n"
+                  << "  --standard                                   Prompt (pp) and decode (tg) speed as llama-bench measures them\n"
                   << "  --report                                     Every local model against its speed objective, from stored results\n"
                   << "  --check                                      Repeat the stored baselines; exit code 3 if 10% slower\n"
                   << "  --json                                       Emit machine-readable JSON\n"

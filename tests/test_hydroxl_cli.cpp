@@ -241,6 +241,16 @@ void testPerformanceObjectives() {
         CHECK(parseBaselines(bad, err).empty() && !err.empty(), "Broken baselines are rejected");
     }
     CHECK(parseCliArgs({"bench", "--report"}).report && parseCliArgs({"bench", "--check"}).check, "bench --report and --check");
+    CHECK(parseCliArgs({"bench", "--standard"}).standard && !parseCliArgs({"bench"}).standard, "bench --standard");
+
+    err.clear();
+    const auto refs = parseReferences(R"({"references":[{"model":"a.gguf","machine":"m","version":"v1, Metal","tests":{"pp512":1551.8,"tg128":93.35}}]})", err);
+    CHECK(err.empty() && refs.size() == 1 && refs[0].tests.size() == 2 && refs[0].tests.at("pp512") == 1551.8 && refs[0].version == "v1, Metal",
+          "llama.cpp reference speeds are read");
+    for (const char* bad : {"{", "{}", R"({"references":[{"model":"a"}]})", R"({"references":[{"model":"a","machine":"m","version":"v","tests":{"pp512":"fast"}}]})"}) {
+        err.clear();
+        CHECK(parseReferences(bad, err).empty() && !err.empty(), "Broken references are rejected");
+    }
 }
 
 } // namespace
