@@ -15,6 +15,7 @@ struct ParsedCommand {
     bool help = false;
     bool all = false;
     bool check = false;
+    bool report = false;       ///< bench: models against their performance objectives
     bool verbose = false;
     bool detail = false;
     bool memory = false;

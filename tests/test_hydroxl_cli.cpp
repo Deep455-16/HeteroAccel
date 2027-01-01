@@ -7,6 +7,7 @@
 #include "hub.h"
 #include "config.h"
 #include "monitor.h"
+#include "performance.h"
 #include "terminal.h"
 
 #include "hardware/MemoryBandwidthBench.h"
@@ -194,6 +195,54 @@ void testTelemetryAndBandwidthStubBehavior() {
 #endif
 }
 
+void testPerformanceObjectives() {
+    const uint64_t GiB = 1ull << 30;
+    ModelFacts small, moe80, moe120;
+    small.size_bytes = 2 * GiB;
+    small.parameters = 3000000000ull;
+    moe80.size_bytes = 47 * GiB;
+    moe80.parameters = 80000000000ull;
+    moe80.experts = 512;
+    moe120.size_bytes = 60 * GiB;
+    moe120.parameters = 117000000000ull;
+    moe120.experts = 128;
+    CHECK(objectiveFor(small, 24 * GiB).target_tps == 50 && objectiveFor(moe80, 24 * GiB).target_tps == 50, "Standard objective is 50 tok/s");
+    CHECK(objectiveFor(moe120, 24 * GiB).target_tps == 35, "A 120B model that exceeds memory aims for 35 tok/s");
+    CHECK(objectiveFor(moe120, 128 * GiB).target_tps == 50, "The same model in enough memory aims for 50 tok/s");
+
+    Measured r;
+    r.sustained_tps = 60;
+    r.runs = 1;
+    r.fewest_tokens = 128;
+    r.memory_bytes = 24 * GiB;
+    CHECK(judge(small, r).status == kNotBenchmarked, "One run achieves nothing");
+    r.runs = 5;
+    CHECK(judge(small, r).status == kAchieved, "Five runs above the target achieve it");
+    r.fewest_tokens = 8;
+    CHECK(judge(small, r).status == kNotBenchmarked, "Runs of eight tokens achieve nothing");
+    r.fewest_tokens = 128;
+    r.experts_paged = true;
+    CHECK(judge(moe80, r).status == kNotBenchmarked, "A repeated prompt says nothing about a model read from disk");
+    r.new_prompts = true;
+    CHECK(judge(moe80, r).status == kAchieved, "New prompts do");
+    r.sustained_tps = 40;  // 25 ms per token
+    r.waiting_ms_per_token = 2;
+    CHECK(judge(moe80, r).status == kBelow, "Below target when waiting for the disk is not the reason");
+    r.waiting_ms_per_token = 10;
+    CHECK(judge(moe80, r).status == kHardwareLimited, "Hardware limited when it is");
+
+    std::string err;
+    const auto b = parseBaselines(R"({"baselines":[{"model":"a.gguf","backend":"hydroxl_cpu","machine":"m","prompt_mode":"new",
+        "max_tokens":128,"runs":5,"decode_tps":30.5}]})", err);
+    CHECK(err.empty() && b.size() == 1 && b[0].runs == 5 && b[0].decode_tps == 30.5, "Baselines are read");
+    for (const char* bad : {"", "[]", R"({"baselines":[{"model":"a"}]})",
+                            R"({"baselines":[{"model":"a","backend":"b","machine":"m","prompt_mode":"x","max_tokens":1,"runs":1,"decode_tps":1}]})"}) {
+        err.clear();
+        CHECK(parseBaselines(bad, err).empty() && !err.empty(), "Broken baselines are rejected");
+    }
+    CHECK(parseCliArgs({"bench", "--report"}).report && parseCliArgs({"bench", "--check"}).check, "bench --report and --check");
+}
+
 } // namespace
 
 int main() {
@@ -203,6 +252,7 @@ int main() {
     testBackendNormalization();
     testConfigAndModelDiscovery();
     testTelemetryAndBandwidthStubBehavior();
+    testPerformanceObjectives();
     std::cout << "Passed: " << g_pass << ", Failed: " << g_fail << "\n";
     return g_fail == 0 ? 0 : 1;
 }

@@ -464,6 +464,7 @@ target_sources(test_hydroxl_cli PRIVATE
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/config.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/hub.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/monitor.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/performance.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/subprocess.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/terminal.cpp
 )

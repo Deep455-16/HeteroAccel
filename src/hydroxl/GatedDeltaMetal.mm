@@ -1534,6 +1534,9 @@ uint64_t GatedDeltaMetal::gpuBytes() const {
 }
 bool GatedDeltaMetal::sharedSignalling() const { return impl_->signalling; }
 void GatedDeltaMetal::setSharedSignalling(bool on, uint32_t gpu_wait_polls) {
+    // The next token may be being encoded with the old limit right now.
+    if (impl_->ahead.valid()) impl_->ahead.get();
+    impl_->token = Impl::Token{};
     impl_->signalling = on && impl_->can_signal && impl_->residency;
     impl_->wait_loops = gpu_wait_polls;
 }

@@ -12,6 +12,7 @@ set(HYDROXL_CLI_SOURCES
     src/commands.cpp
     src/backend_choice.cpp
     src/benchmark.cpp
+    src/performance.cpp
     src/crypto.cpp
     src/hub.cpp
     src/subprocess.cpp

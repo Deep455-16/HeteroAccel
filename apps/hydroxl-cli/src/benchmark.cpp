@@ -1,14 +1,18 @@
 // apps/hydroxl-cli/src/benchmark.cpp
 #include "backend_choice.h"
 #include "benchmark.h"
+#include "monitor.h"
+#include "performance.h"
 #include "terminal.h"
 #include "update.h"
 
+#include "compat/ModelValidator.h"
 #include "hardware/MemoryTelemetry.h"
 #include "orchestration/EngineOrchestrator.h"
 #include "orchestration/HardwareDetector.h"
 #include "orchestration/OrchestratorInit.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -164,9 +168,8 @@ std::string expertsJson(const agr::hydroxl::ExpertCacheStats& s) {
     return o.str();
 }
 
-} // namespace
-
-int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetry& tel) {
+/// Runs the benchmark. `measured` receives the sustained decode speed of the last backend that ran.
+int runBench(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetry& tel, double* measured = nullptr) {
     const std::string model_path = cfg.resolvePath(cmd.model.empty() ? cfg.default_model : cmd.model);
     if (!fs::exists(model_path)) {
         std::cerr << term::red() << "Model file not found: " << model_path << term::reset() << "\n";
@@ -209,6 +212,24 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         targets.push_back(canonical);
     }
 
+    const std::string machine = machineName();
+    const ModelFacts facts = modelFacts(model_path);
+    bool any_ok = false;
+    bool first_json = true;
+    std::ostringstream json_out;
+    // For a backend that did not run: says whether the model is unsupported there or something else went wrong.
+    const auto notRun = [&](const std::string& bid, const std::string& why) {
+        const auto report = agr::compat::validateModelFile(model_path);
+        const auto* v = report.verdict(bid);
+        const bool unsupported = v && !v->usable;
+        const char* status = unsupported ? kUnsupported : kNotBenchmarked;
+        std::cerr << "  " << status << ": " << (unsupported ? v->reason : why) << "\n";
+        json_out << (first_json ? "" : ",\n") << "    {\"model_name\": \"" << term::jsonEscape(facts.name) << "\", \"machine\": \""
+                 << term::jsonEscape(machine) << "\", \"backend\": \"" << bid << "\", \"status\": \"" << status
+                 << "\", \"reason\": \"" << term::jsonEscape(unsupported ? v->reason : why) << "\"}";
+        first_json = false;
+    };
+
     const std::string tag = timestampTag();
     fs::path out_dir(cfg.resolvePath(cfg.bench_output_dir));
     fs::path log_dir(cfg.resolvePath(cfg.bench_log_dir));
@@ -216,7 +237,6 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
     fs::create_directories(out_dir, ec);
     fs::create_directories(log_dir, ec);
 
-    std::ostringstream json_out;
     json_out << std::fixed << std::setprecision(4)
              << "{\n"
              << "  \"timestamp\": \"" << tag << "\",\n"
@@ -229,8 +249,6 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
              << "  \"measured_runs\": " << runs << ",\n"
              << "  \"results\": [\n";
 
-    bool any_ok = false;
-    bool first_json = true;
     for (const auto& bid : targets) {
         agr::orchestration::EngineOrchestrator::SelectionRequest sreq;
         sreq.model_path = model_path;
@@ -242,6 +260,7 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         if (sel.selected_backend != bid) {
             std::cerr << term::red() << "Backend '" << bid << "' is unavailable (" << sel.reason << ").\n"
                       << term::reset();
+            notRun(bid, sel.reason);
             if (!cmd.all) return 1;
             continue;
         }
@@ -251,6 +270,7 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         if (!engine) {
             std::cerr << term::red() << "Failed to initialize backend '" << bid << "': " << err << term::reset() << "\n";
             if (err.find("ARCH_UNSUPPORTED") != std::string::npos) explainOutdatedBuild(cfg);
+            notRun(bid, err);
             if (!cmd.all) return 1;
             continue;
         }
@@ -279,7 +299,10 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         fs::path raw_log = log_dir / ("bench_" + bid + "_" + tag + ".log");
         std::ofstream logf(raw_log);
         std::vector<double> pp_tps, tg_tps, ttfts, ms_tok;
-        uint64_t peak_rss = 0;
+        uint64_t peak_rss = 0, peak_footprint = 0;
+        double duration_s = 0, decode_ms = 0, decode_gpu_ms = 0;
+        uint64_t gpu_ops = 0, cpu_ops = 0, fallbacks = 0;
+        int fewest_tokens = 0;
         int64_t max_swap_delta = 0;
         std::string last_pressure = "UNKNOWN";
         bool gpu_used_flag = false;
@@ -297,7 +320,9 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
             ireq.collect_op_trace = false;
             ireq.speculate = cmd.speculate;
 
+            const auto run_start = std::chrono::steady_clock::now();
             auto res = engine->run(ireq);
+            const double run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - run_start).count();
             const bool is_warm = (r >= warmup);
             if (!res.success) {
                 std::cerr << term::red() << "Run failed on '" << bid << "': " << res.error << term::reset() << "\n";
@@ -319,6 +344,7 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
                                  static_cast<int64_t>(sys_before.swap_used_bytes);
             std::string pressure = agr::memoryPressureToString(sys_after.pressure);
             peak_rss = std::max(peak_rss, proc.peak_resident_rss_bytes);
+            peak_footprint = std::max(peak_footprint, proc.peak_phys_footprint_bytes);
             if (logf) {
                 logf << (is_warm ? "MEASURED" : "WARMUP") << " run=" << r
                      << " backend=" << res.backend_used
@@ -343,6 +369,13 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
             }
             if (is_warm) {
                 if (res.transparency.expert_decode.active) accumulate(experts, res.transparency.expert_decode);
+                duration_s += run_s;
+                decode_ms += res.generation_ms;
+                decode_gpu_ms += res.transparency.decode_gpu_hardware_ms;
+                gpu_ops += res.transparency.gpu_op_calls;
+                cpu_ops += res.transparency.cpu_op_calls;
+                fallbacks += res.transparency.fallback_count;
+                fewest_tokens = tg_tps.empty() ? res.output_tokens : std::min(fewest_tokens, res.output_tokens);
                 const auto& g = res.transparency.speculation;
                 guesses.steps += g.steps;
                 guesses.passes += g.passes;
@@ -379,12 +412,42 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         auto tg_s = calcStats(tg_tps);
         auto tt_s = calcStats(ttfts);
         auto mp_s = calcStats(ms_tok);
+        Measured m;
+        m.sustained_tps = harmonicMean(tg_tps);
+        m.peak_tps = tg_s.max;
+        m.runs = static_cast<int>(tg_tps.size());
+        m.fewest_tokens = fewest_tokens;
+        m.new_prompts = cmd.new_prompts;
+        m.experts_paged = experts.active;
+        m.waiting_ms_per_token = experts.active ? experts.perTokenMs(experts.stall_ns) : 0.0;
+        m.memory_bytes = sys_before.total_physical_bytes;
+        const Verdict verdict = judge(facts, m);
+        if (measured) *measured = m.sustained_tps;
+        // Share of the decoding time in which the GPU was at work, from its own clock. The CPU may be working then, too.
+        const double gpu_share = decode_ms > 0 ? std::min(1.0, decode_gpu_ms / decode_ms) : 0.0;
         if (max_tokens >= 32) rememberSpeed(cfg, bid, model_path, tg_s.median);
 
         if (!first_json) json_out << ",\n";
         first_json = false;
         json_out << "    {\n"
                  << "      \"backend\": \"" << bid << "\",\n"
+                 << "      \"status\": \"" << verdict.status << "\",\n"
+                 << "      \"reason\": \"" << term::jsonEscape(verdict.reason) << "\",\n"
+                 << "      \"tier\": \"" << verdict.objective.tier << "\",\n"
+                 << "      \"target_tps\": " << verdict.objective.target_tps << ",\n"
+                 << "      \"peak_above_90_tps\": " << (m.peak_tps > 90.0 ? "true" : "false") << ",\n"
+                 << "      \"model_name\": \"" << term::jsonEscape(facts.name) << "\",\n"
+                 << "      \"architecture\": \"" << term::jsonEscape(facts.architecture) << "\",\n"
+                 << "      \"quantization\": \"" << term::jsonEscape(facts.quantization) << "\",\n"
+                 << "      \"parameters\": " << facts.parameters << ",\n"
+                 << "      \"model_bytes\": " << facts.size_bytes << ",\n"
+                 << "      \"machine\": \"" << term::jsonEscape(machine) << "\",\n"
+                 << "      \"decode_gpu_time_share\": " << gpu_share << ",\n"
+                 << "      \"gpu_operations\": " << gpu_ops << ",\n"
+                 << "      \"cpu_operations\": " << cpu_ops << ",\n"
+                 << "      \"fallbacks\": " << fallbacks << ",\n"
+                 << "      \"duration_s\": " << duration_s << ",\n"
+                 << "      \"peak_footprint_bytes\": " << peak_footprint << ",\n"
                  << "      \"device_name\": \"" << term::jsonEscape(device_name) << "\",\n"
                  << "      \"gpu_used\": " << (gpu_used_flag ? "true" : "false") << ",\n"
                  << "      \"prefill_tps_median\": " << pp_s.median << ",\n"
@@ -420,6 +483,15 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
                       << " | pressure=" << last_pressure
                       << " | swap_d=" << (static_cast<double>(max_swap_delta) / (1024.0 * 1024.0)) << " MiB"
                       << term::reset() << "\n";
+            std::cout << std::setprecision(1) << "  Model     : " << facts.architecture << ", " << facts.quantization << ", "
+                      << static_cast<double>(facts.parameters) / 1e9 << "B parameters, " << term::formatBytes(facts.size_bytes) << "\n"
+                      << "  Ran on    : " << (gpu_used_flag ? "GPU at work " + std::to_string(static_cast<int>(100.0 * gpu_share + 0.5)) + "% of decoding" +
+                                                                  (experts.active ? " (waiting for experts included)" : "")
+                                                            : std::string("CPU only"));
+            if (fallbacks) std::cout << ", " << fallbacks << " fallbacks";
+            std::cout << "; " << duration_s << " s in total\n"
+                      << "  Objective : " << verdict.status << " - " << verdict.objective.tier << ", at least "
+                      << std::setprecision(0) << verdict.objective.target_tps << " tok/s: " << verdict.reason << "\n" << std::setprecision(2);
             if (experts.active) printExperts(experts);
             if (cmd.speculate && guesses.steps == 0) {
                 std::cout << "  Guessing  : not available for this model on this backend\n";
@@ -443,6 +515,71 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         std::cout << "\nSaved JSON: " << json_file.string() << "\n";
     }
     return any_ok ? 0 : 1;
+}
+
+/// Repeats the measurements in `baselines.json` that were made on this machine. Returns 3 on a regression.
+int runRegressionCheck(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetry& tel) {
+    const fs::path file = fs::path(cfg.resolvePath(cfg.bench_output_dir)) / "baselines.json";
+    std::ifstream f(file);
+    std::stringstream text;
+    text << f.rdbuf();
+    std::string error = f ? "" : "cannot be read";
+    const auto baselines = f ? parseBaselines(text.str(), error) : std::vector<Baseline>{};
+    if (!error.empty()) {
+        std::cerr << term::red() << file.string() << ": " << error << term::reset() << "\n";
+        return 1;
+    }
+    agr::orchestration::HardwareDetector::instance().detect();
+    const std::string machine = machineName();
+    const auto models = scanModels(cfg);
+    std::ostringstream summary;
+    summary << std::fixed << std::setprecision(1);
+    int regressions = 0, failures = 0, compared = 0;
+    for (const auto& b : baselines) {
+        if (!cmd.model.empty() && fs::path(cmd.model).filename().string() != b.model) continue;
+        if (!cmd.backend.empty() && normalizeBackendName(cmd.backend) != b.backend) continue;
+        summary << "  " << b.model << ", " << b.backend << ", " << b.prompt_mode << " prompts, " << b.max_tokens << " tokens: ";
+        const auto model = std::find_if(models.begin(), models.end(), [&](const DiscoveredModel& m) { return m.filename == b.model; });
+        if (b.machine != machine || model == models.end()) {
+            summary << kNotBenchmarked << " (" << (b.machine != machine ? "measured on " + b.machine : std::string("model not found")) << ")\n";
+            continue;
+        }
+        ParsedCommand one = cmd;
+        one.all = one.json = one.speculate = false;
+        one.model = model->path;
+        one.backend = b.backend;
+        one.new_prompts = b.prompt_mode == "new";
+        one.prompt = "";
+        one.max_tokens = b.max_tokens;
+        one.runs = b.runs;
+        one.warmup = 1;
+        one.n_ctx = 2048;
+        double tps = 0;
+        if (runBench(cfg, one, tel, &tps) != 0 || tps <= 0) {
+            ++failures;
+            summary << "FAILED\n";
+            continue;
+        }
+        ++compared;
+        const double change = tps / b.decode_tps - 1.0;
+        const bool worse = change < -kRegressionTolerance;
+        regressions += worse;
+        summary << tps << " tok/s, baseline " << b.decode_tps << " (" << std::showpos << 100.0 * change << std::noshowpos << "%) "
+                << (worse ? "REGRESSION" : "ok") << "\n";
+    }
+    std::cout << "\nRegression check (" << machine << ", tolerance " << static_cast<int>(100 * kRegressionTolerance) << "%)\n" << summary.str();
+    if (failures) return 1;
+    if (regressions) return 3;
+    if (compared == 0) std::cout << "  Nothing was compared.\n";
+    return compared ? 0 : 1;
+}
+
+} // namespace
+
+int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetry& tel) {
+    if (cmd.report) return runPerformanceReport(cfg, cmd.json, std::cout);
+    if (cmd.check) return runRegressionCheck(cfg, cmd, tel);
+    return runBench(cfg, cmd, tel);
 }
 
 } // namespace hydroxl_cli
