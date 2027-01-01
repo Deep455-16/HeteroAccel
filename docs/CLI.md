@@ -47,10 +47,13 @@ Every command below is verified against `apps/hydroxl-cli/src/commands.cpp`.
 | `--speculate` | off | Guess repeated text and check several tokens at once; also for `chat`. See [SPECULATION.md](SPECULATION.md) |
 | `--new-prompts` | off | Use a different built-in prompt in every run. Repeating one prompt flatters models that page experts from disk, because everything it needs is already in memory |
 | `--runs <N>` | `5` | Measured runs for median/mean/stddev/min/max |
+| `--standard` | off | Measure prompts (`pp32` to `pp1024`) and decoding (`tg128`) the way `llama-bench` does, and compare with `docs/benchmarks/llama_cpp_reference.json`. Saved as `hydroxl_standard_<timestamp>.json` |
+| `--report` | off | Measure nothing: list every local model with its target, status and distance to llama.cpp from stored results |
+| `--check` | off | Repeat the baselines of this machine from `docs/benchmarks/baselines.json`. Exit code 3 if one is more than 10% slower |
 | `--json` | off | Emit machine-readable JSON |
 | `--help` | — | Show benchmark help |
 
-`./hydroxl bench` forces the requested backend with `allow_cpu_fallback = false` and aborts if `res.backend_used != requested` — it never silently substitutes CPU for GPU. Raw logs are written to `.hydroxl/logs/bench_<backend>_<timestamp>.log` and JSON reports to `docs/benchmarks/hydroxl_bench_<timestamp>.json`.
+`./hydroxl bench` forces the requested backend with `allow_cpu_fallback = false` and aborts if `res.backend_used != requested` — it never silently substitutes CPU for GPU. Every result gets a status (`TARGET ACHIEVED`, `BELOW TARGET`, `HARDWARE LIMITED`, `UNSUPPORTED`, `NOT BENCHMARKED`) against the target of its model; see [MODEL_PERFORMANCE.md](MODEL_PERFORMANCE.md#targets). Raw logs are written to `.hydroxl/logs/bench_<backend>_<timestamp>.log` and JSON reports to `docs/benchmarks/hydroxl_bench_<timestamp>.json`.
 
 ### Model discovery and compatibility
 

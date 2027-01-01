@@ -54,6 +54,8 @@ HydroXL parses GGUF v2/v3 files directly and executes full transformer and spars
 | `KernelSelector.h/.cpp` | Phase 39 deterministic kernel selector (backend, ISA, `SystemMemoryPressure`, dims, quant type, batch size, EMA measured bandwidth) with human-readable selection reason |
 | `MetalExecutionTelemetry.h` | Per-op GPU/CPU execution audit (`OpExecutionRecord` incl. `selected_kernel`, `kernel_reason`, GPU HW timestamps, fallback count, unified memory breakdown) |
 | `MetalTensorOps.mm` | Native Metal backend (M0–M2.5): zero-copy quantized mmap views (`384 MiB` overlap), `ResolvedMatvecPlan` zero-alloc hot decode loop, `MTLResourceStorageModePrivate` state/KV/MoE scratch, `MTLDispatchTypeConcurrent` encoder + `MTLBarrierScopeBuffers`, `commandBufferWithUnretainedReferences` + 2-CB early-commit pipelining (`SPLIT_LAYER=6`), 2-stage parallel `argmax_f32`, Split-K `F32` router (`NSG=4, NR0=2`), Split-K `Q8_0` (`packed_char4`), `NSG=2` `Q5_K` 4-blk / `Q6_K` 2-blk (`packed_uchar4`) / `IQ4_XS` 2-blk kernels, concurrent specialized Q/K/V dispatches, M2 MoE `IQ4_XS` 2-blk kernels, `simdgroup_matrix` `64×32` MMA (`batch >= 16`), and full PSO cleanup in `shutdown()` |
+| `MetalMatrixUnits.h/.mm` | Prompts on the matrix units of M5 GPUs (Metal 4): [MATRIX_UNITS.md](MATRIX_UNITS.md) |
+| `ExpertCache.h/.cpp` | Bounded cache for the experts of models larger than memory, with reading ahead: [EXPERT_CACHE.md](EXPERT_CACHE.md) |
 | `VulkanTensorOps.h/.cpp` | Vulkan compute ops: `VkPipelineCache`, persistent `VkFence` & primary `VkCommandBuffer` (`beginBatch`/`endBatchAndSubmit`), `isSoftwareDevice()`, optional loading of 6 Phase 39 `.spv` pipelines |
 | `HydroXLEngine.h/.cpp` | `IExecutionEngine` adapter registered as `"hydroxl"` in `ExecutionEngineRegistry` |
 
@@ -115,8 +117,10 @@ HeteroAccel separates **orchestration** (`src/orchestration/`) from **execution 
 | HydroXL native engine (`hydroxl_cpu`, `hydroxl_metal`, `hydroxl_vulkan`), M0–M2.5 Metal optimizations (`95.87 tok/s` verified on M5 Pro) | **Implemented & Validated** |
 | Native `./hydroxl` CLI, interactive chat, `bench`, safe `update`, monitoring (`docs/CLI.md`) | **Implemented & Validated** |
 | `llama.cpp` backends (`metal`, `llamacpp_vulkan`, `cuda` compile/CI) & Colibri deterministic analyzer | **Implemented** (physical NVIDIA GPU pending) |
-| M3 SpareCore-inspired packed MoE expert cache & SSD/RAM tiering (for models exceeding RAM) | **Planned (Not Started)** |
-| Lossless speculative decoding / batched target verification (path toward 100–150 tok/s) | **Planned (Not Started)** |
+| Expert cache for models larger than memory, CPU and Metal ([EXPERT_CACHE.md](EXPERT_CACHE.md)) | **Implemented & Validated** on macOS |
+| Checking several guessed tokens at once, without a draft model ([SPECULATION.md](SPECULATION.md)) | **Implemented & Validated**, off by default |
+| Measured choice of backend ([SCHEDULING.md](SCHEDULING.md)) | **Implemented & Validated** |
+| Prompts on GPU matrix units ([MATRIX_UNITS.md](MATRIX_UNITS.md)) | **Implemented & Validated** on an M5 Pro |
 | Native AMD ROCm backend & multi-GPU tensor parallelism | **Planned (Not Started)** |
 
 ## Build System (Cross-Platform CMake + C++17)

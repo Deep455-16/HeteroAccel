@@ -25,7 +25,7 @@ HeteroAccel is a unified, hardware-adaptive, collaborative multi-engine inferenc
 > [!IMPORTANT]
 > **M2.5 Release Status (HEAD `bf6c48a`):** On **Apple M5 Pro (`24 GiB` unified memory, Metal)** running **`Qwen3-30B-A3B-IQ4_XS.gguf`** (`15.33 GiB`, `n_ctx=2048`, greedy), native **HydroXL Metal (`hydroxl_metal`)** achieves **`100.97 tok/s` median** at 256 tokens (`mean 100.94 ± 0.07`, `NORMAL` pressure, `0 MiB` additional swap, **`+31.54%`** above M0 `76.76 tok/s`) and **`95.37 tok/s` median** at 1024 tokens (`mean 95.22 ± 0.28`, `NORMAL` pressure, `0 MiB` additional swap) — paired with universal multi-model conversational intelligence (`ModelChatAdapter`, `ReasoningStreamParser`, `ConversationManager`). All **`155/155`** CTest suites pass at `b1c4b12` on both `HETEROACCEL_ENABLE_METAL=ON` and `HETEROACCEL_ENABLE_METAL=OFF`. See [M2.5 90+ tok/s Throughput Report](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md), [M2.5 Conversational Intelligence Report](docs/phases/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md), [M2.5 Memory Pressure Audit](docs/phases/M2_5_MEMORY_PRESSURE_AUDIT.md), and raw JSON artifacts ([256-tok](docs/benchmarks/hydroxl_bench_20261231_120932.json), [1024-tok](docs/benchmarks/hydroxl_bench_20261231_121026.json)).
 >
-> **Large models on the CPU (`b1c4b12`):** **`Qwen3-Coder-Next` 80B `Q4_1`** (`46.8 GiB`, larger than the Mac's memory) went from `3.40` to **`19.3–19.6 tok/s`** on new prompts with `hydroxl_cpu`. It does not run on Metal yet. See [the results](#2-qwen3-coder-next-80b-on-the-cpu) and [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md).
+> **M18–M24 (1 January 2027):** **`Qwen3-Coder-Next` 80B `Q4_1`** (`46.8 GiB`, twice the Mac's memory) now runs natively on Metal at **`51–54 tok/s`** on new prompts, from `19.3–19.6` on the CPU before. Prompts of 512 tokens on **`Qwen3-30B-A3B`** went from `210` to **`2,169 tok/s`**, with decoding unchanged at `100 tok/s`. Against llama.cpp on the same Mac, the 30B model is `1.25–1.6×` as fast for prompts and `1.09×` for decoding. See [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md).
 >
 > **Hardware validation scope (`Physically validated` vs. `Compile/Runtime-tested` vs. `Planned`).** Physical hardware validation spans **(a)** **Apple M5 Pro (15C arm64, 24 GiB Unified Memory, Metal)** running `Qwen3-30B-A3B-IQ4_XS.gguf` (M0–M2.5 + Phases 36–39.1) and **(b)** Windows 11 **Intel Core i5-1235U (10C/12T) + Intel Iris Xe Graphics (Vulkan 1.3.250, 16 GB RAM)** running `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` (Phases 29–35). CUDA (`GGML_CUDA`, Linux CUDA 12.6 CI) is compile- and fallback-tested; physical NVIDIA GPU, native AMD ROCm, and multi-node execution remain **Planned / Pending Hardware**.
 
@@ -56,7 +56,7 @@ Calling a single inference engine directly assumes the model fits, the backend w
 |---|---|---|---|
 | **HydroXL** *(Native Engine)* | CPU (`hydroxl_cpu`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Multi-threaded row-parallel `matvec` across 8 architectures (`15` quantized decoders incl. `IQ4_XS` / `IQ4_NL`, `qwen3` / `qwen3moe`); zero-copy quantized `mmap` for large/MoE models; UTF-8 byte-level BPE streaming verified on Intel Core i5-1235U and Apple M5 Pro. |
 | **HydroXL** *(Native Engine)* | Vulkan (`hydroxl_vulkan`) | **`PHYSICALLY HARDWARE-VALIDATED`** | SPIR-V compute shaders (`matvec`, `rmsnorm`, `swiglu`) verified on Intel Iris Xe Graphics (Vulkan 1.3.250); 100% greedy token match with `hydroxl_cpu` (`test_p22_vulkan_engine`). Supports `F32`, `F16`, `Q5_1`, `Q8_0` (`test_p32_release_validation`). |
-| **HydroXL** *(Native Engine)* | Metal (`hydroxl_metal`) | **`PHYSICALLY HARDWARE-VALIDATED`** *(M2.5 / Apple M5 Pro)* | Zero-copy `MAP_SHARED` `mmap` + M0–M2.5 MSL kernels (concurrent encoder, 2-CB pipelining, parallel argmax, Split-K F32 router & Q8_0, `NSG=2` Q5_K/Q6_K/IQ4_XS, concurrent Q/K/V, MoE `IQ4_XS` 2-blk, **GQA-grouped Split-KV FlashDecoding**, **GPU sample pre-filtering**, zero CPU fallback) + universal conversational intelligence: **`100.97 tok/s` median (256-tok)** / **`95.37 tok/s` median (1024-tok)** (`NORMAL` pressure, `0 MiB` additional swap) on real **`Qwen3-30B-A3B-IQ4_XS.gguf`** (`15.33 GiB`). Exact `1325/1325` greedy parity M0→M2.5 ([M2_5_90PLUS_THROUGHPUT_REPORT.md](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md)). |
+| **HydroXL** *(Native Engine)* | Metal (`hydroxl_metal`) | **`PHYSICALLY HARDWARE-VALIDATED`** *(M2.5 / Apple M5 Pro)* | Zero-copy `MAP_SHARED` `mmap` + M0–M2.5 MSL kernels (concurrent encoder, 2-CB pipelining, parallel argmax, Split-K F32 router & Q8_0, `NSG=2` Q5_K/Q6_K/IQ4_XS, concurrent Q/K/V, MoE `IQ4_XS` 2-blk, **GQA-grouped Split-KV FlashDecoding**, **GPU sample pre-filtering**, zero CPU fallback) + universal conversational intelligence: **`100.97 tok/s` median (256-tok)** / **`95.37 tok/s` median (1024-tok)** (`NORMAL` pressure, `0 MiB` additional swap) on real **`Qwen3-30B-A3B-IQ4_XS.gguf`** (`15.33 GiB`). Exact `1325/1325` greedy parity M0→M2.5 ([M2_5_90PLUS_THROUGHPUT_REPORT.md](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md)). Since M18: prompts on the M5 [matrix units](docs/MATRIX_UNITS.md), and Qwen3-Next with an [expert cache](docs/EXPERT_CACHE.md) for models larger than memory. |
 | **llama.cpp** *(Compatibility Engine)* | CPU (`llamacpp_cpu`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Verified via `LlamaCppEngineAdapter`, `llm --cpu`, `run`, `chat`, and collaborative execution on Intel Core i5-1235U (`21.00–27.01 tok/s`) and Apple M5 Pro (`3792.95 tok/s` synthetic). |
 | **llama.cpp** *(Compatibility Engine)* | Vulkan (`llamacpp_vulkan`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Built with `HETEROACCEL_ENABLE_VULKAN=ON` (`GGML_VULKAN=ON`). Verified on Intel Iris Xe (`31.34 tok/s` standalone decode; concurrent GPU offload in Wave 0 alongside `HydroXL` on CPU). |
 | **llama.cpp** *(Compatibility Engine)* | Metal (`metal` / `llama_metal`) | **`PHYSICALLY HARDWARE-VALIDATED`** *(Real 30B-A3B / Apple M5 Pro)* | Built with `HETEROACCEL_ENABLE_METAL=ON` (`GGML_METAL=ON`) + `llama_synchronize(ctx_)` accurate timing. Verified on **`Qwen3-30B-A3B-IQ4_XS.gguf`** (**`285.34 ± 14.23 tok/s`** prefill, **`84.45 ± 3.51 tok/s`** decode, `0.0 MiB` swap delta) and synthetic `Qwen2 Q8_0` ([PHASE_38_COMPLETION_REPORT.md](docs/PHASE_38_COMPLETION_REPORT.md)). |
@@ -102,7 +102,8 @@ flowchart TB
 
 1. **HydroXL Native Path (`hydroxl_metal`, `hydroxl_cpu`, `hydroxl_vulkan`)**:
    - Dependency-free GGUF v2/v3 parser, reference-validated dequantizers and direct quantized dot-product kernels for **15 GGML tensor types** (including `IQ4_XS` and `IQ4_NL`), zero-copy `MAP_SHARED` GGUF `mmap` (`QuantTensorView`), GPT-2 byte-level BPE and SentencePiece tokenizer with UTF-8 streaming sequence buffering (`decodeTokenStreaming`), FP16/F32 GQA KV-cache, and configurable architecture forward pass across **8 model families** (including `qwen3` QK-Norm and `qwen3moe` top-k expert routing).
-   - **Metal (`hydroxl_metal`)**: Zero-copy unified-memory sliding `newBufferWithBytesNoCopy` windows (`384 MiB` overlap), `TILE_T=8` batched prefill (`hydroxl_qmatmul_*`), expert-grouped batched MoE prefill, parallel 3-dispatch MoE decode, deterministic GPU `hydroxl_argmax_f32`, and per-op `MTLCommandBuffer` hardware timestamps (`--trace-ops`).
+   - **Metal (`hydroxl_metal`)**: Zero-copy unified-memory sliding `newBufferWithBytesNoCopy` windows (`384 MiB` overlap), `TILE_T=8` batched prefill (`hydroxl_qmatmul_*`), expert-grouped batched MoE prefill, parallel 3-dispatch MoE decode, deterministic GPU `hydroxl_argmax_f32`, and per-op `MTLCommandBuffer` hardware timestamps (`--trace-ops`). On M5 GPUs with macOS 26, prompts run on the [matrix units](docs/MATRIX_UNITS.md).
+   - **Models larger than memory**: a bounded [expert cache](docs/EXPERT_CACHE.md) keeps the experts in use and reads the others ahead of time, on the CPU for all mixture-of-experts models and on Metal for Qwen3-Next.
    - **CPU (`hydroxl_cpu`)**: Persistent worker thread pool (`HydroXLOps`) executing 4-way unrolled row-parallel `matvec` directly over quantized `mmap` tensors or F32 buffers.
    - **Vulkan (`hydroxl_vulkan`)**: Uploads dequantized f32 weights to device-local buffers and dispatches `hydroxl_matvec.comp`, `hydroxl_rmsnorm.comp`, and `hydroxl_elemwise.comp` on the GPU while running RoPE and causal GQA attention on the host.
 2. **llama.cpp Engine Path (`metal`, `llamacpp_vulkan`, `llamacpp_cpu`, `cuda`, `llm`, `run`, `chat`)**:
@@ -153,7 +154,7 @@ Full specifications and test coverage are documented in [docs/SUPPORTED_MODELS_A
 | `internlm2`, `xverse`, `ernie4_5`, `seed_oss`, `smollm3` | InternLM2, XVERSE, ERNIE 4.5, Seed-OSS, SmolLM3 | Standard RMSNorm | GQA, Normal RoPE (`seed_oss`: NeoX; `smollm3`: none on every 4th layer) | SwiGLU | None |
 | `qwen3next` | Qwen3-Next / Qwen3-Coder-Next | Standard RMSNorm | Gated DeltaNet recurrence; gated QK-Norm attention every 4th layer | Top-K MoE + gated shared expert | None |
 
-`llama` files with experts (Mixtral) are also supported. `granite`, `granitemoe`, `gemma3`, `qwen2moe`, `smollm3` and `qwen3next` run on `hydroxl_cpu` only. Llama 3.1+ files (`rope_freqs.weight`) also need `hydroxl_cpu` or a llama.cpp backend, because the Metal and Vulkan graphs do not implement per-frequency RoPE factors. Architectures are defined in [`ArchRegistry.cpp`](src/hydroxl/ArchRegistry.cpp); see [docs/ARCHITECTURE_REGISTRY.md](docs/ARCHITECTURE_REGISTRY.md).
+`llama` files with experts (Mixtral) are also supported. `granite`, `granitemoe`, `gemma3`, `qwen2moe` and `smollm3` run on `hydroxl_cpu` only, `qwen3next` on `hydroxl_cpu` and `hydroxl_metal`. Llama 3.1+ files (`rope_freqs.weight`) also need `hydroxl_cpu` or a llama.cpp backend, because the Metal and Vulkan graphs do not implement per-frequency RoPE factors. Architectures are defined in [`ArchRegistry.cpp`](src/hydroxl/ArchRegistry.cpp); see [docs/ARCHITECTURE_REGISTRY.md](docs/ARCHITECTURE_REGISTRY.md).
 
 ### Supported GGML Quantization Types (15 Reference-Validated Decoders / 16 Registry IDs)
 
@@ -214,6 +215,11 @@ Every decoder listed below is verified against upstream GGML reference implement
 | **M1** | **Concurrent Metal Encoder, Zero-Alloc Plan & Interactive Chat CLI** | ✅ Implemented + Hardware-Validated (`f82c680`) | Pre-resolved `ResolvedMatvecPlan`, `MTLResourceStorageModePrivate` scratch/KV, `MTLDispatchTypeConcurrent` + `MTLBarrierScopeBuffers` (`77.96 tok/s`, `+1.56%`), full interactive `./hydroxl chat` & slash commands ([M1_M2_RESULTS_REPORT.md](docs/phases/M1_M2_RESULTS_REPORT.md)). |
 | **M2** | **Specialized Quantized Metal Kernels & Parity Suite** | ✅ Implemented + Hardware-Validated (`d35f4c6`) | Alignment-safe (`packed_uchar4`/`packed_char4`) multi-block kernels, IQ4_XS MoE 2-blk (`gate+up`, `down`), fused QKV experiments, `test_hydroxl_cli` & `test_m1_m2_metal_kernels` (`80.91 tok/s`, `+5.41%` vs M0, `147/147` tests ON & OFF). |
 | **M2.5** | **90+ tok/s Metal Engine, FlashDecoding GQA & Conversational Intelligence** | ✅ Implemented + Hardware-Validated (`06af2ac`, `470c692`, `0326537`, `bf6c48a`) | Env-toggle ordering fix, `commandBufferWithUnretainedReferences` + 2-CB early-commit pipelining (`SPLIT_LAYER=6`), 2-stage parallel `argmax_f32`, Split-K `F32` router (`64 TGs`), Split-K `Q8_0` (`256 TGs`), `NSG=2` `Q5_K`/`Q6_K`/`IQ4_XS`, concurrent specialized Q/K/V (`M2_FQKV=0`), OS-first `MemoryTelemetry`, `releaseUploadedF32Weights()` (`-42.12 MiB` footprint), **GQA-grouped Split-KV FlashDecoding**, **GPU repeat-penalty & exact logit candidate filtering (`GpuSampleFilter`)**, **exact `decode_steps` throughput tracking**, and **universal multi-model conversational intelligence (`ModelChatAdapter`, `ReasoningStreamParser`, `ConversationManager`, opt-in KV-prefix reuse)**. Verified 5-run medians: **`100.97 tok/s` (256-tok)** and **`95.37 tok/s` (1024-tok)** (`NORMAL` pressure, `0 MiB` swap) ([M2_5_90PLUS_THROUGHPUT_REPORT.md](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md), [M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md](docs/phases/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md), [M2_5_MEMORY_PRESSURE_AUDIT.md](docs/phases/M2_5_MEMORY_PRESSURE_AUDIT.md)). |
+| **M18–M19** | **Expert cache with reading ahead** | ✅ Implemented + Hardware-Validated (`638dbd5`, `7f3d440`) | Mixture-of-experts models larger than memory, with a bounded cache and identical results ([docs/EXPERT_CACHE.md](docs/EXPERT_CACHE.md)). |
+| **M20–M21** | **Qwen3-Next on Metal, faster kernels** | ✅ Implemented + Hardware-Validated (`aeed2a5`, `31fe261`) | Recurrence, gated attention, routers and experts on the GPU, sharing memory with the cache. |
+| **M22** | **Measured choice of backend, recovery after GPU errors** | ✅ Implemented + Hardware-Validated (`4ad9cd1`) | `--backend auto` ([docs/SCHEDULING.md](docs/SCHEDULING.md)). |
+| **M23** | **Checking guessed tokens (`--speculate`)** | ✅ Implemented + Hardware-Validated (`85947cc`) | Helps with edited text on the CPU; no gain for the 80B model ([docs/SPECULATION.md](docs/SPECULATION.md)). |
+| **M24** | **Hardening, targets, matrix units** | ✅ Implemented + Hardware-Validated (`f1832f3`) | `bench --standard`, `--report`, `--check`; prompts about ten times as fast on M5 GPUs ([docs/MATRIX_UNITS.md](docs/MATRIX_UNITS.md)). |
 
 ---
 
@@ -299,7 +305,12 @@ Full command and slash-command reference: [docs/CLI.md](docs/CLI.md).
 ```bash
 ./hydroxl                                                    # Launch interactive chat (default)
 ./hydroxl chat --backend metal                               # Chat on native HydroXL Metal
+./hydroxl chat --backend auto                                # Let measured speeds choose the backend
 ./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256
+./hydroxl bench --new-prompts                                # A different prompt per run: fair for models larger than memory
+./hydroxl bench --standard                                   # Like llama-bench: pp32 to pp1024 and tg128
+./hydroxl bench --report                                     # Every local model with target, status and distance to llama.cpp
+./hydroxl bench --check                                      # Repeat this machine's baselines; fails if one is 10% slower
 ./hydroxl devices --detail --memory --backends --bandwidth   # Device & measured Metal bandwidth
 ./hydroxl models scan                                        # Discover local GGUF models
 ./hydroxl models compatibility <file.gguf>                   # What each backend can do with a model, and why not
@@ -478,6 +489,8 @@ int main() {
 
 ## 🧭 Automatic Backend Selection & Fallback
 
+This is the selection of the SDK and `adaptive-gpu`. `./hydroxl --backend auto` chooses among HydroXL's own backends from measured speeds and never falls back to another engine: [docs/SCHEDULING.md](docs/SCHEDULING.md).
+
 ```mermaid
 flowchart TD
     A["SelectionRequest: arch, quant_type, model_size_bytes, n_ctx, forced_backend"] --> B{"forced_backend set?"}
@@ -604,7 +617,31 @@ Observed interactive decode throughput:
 
 > **Qualification:** `scripts/benchmark_unified.py` runs each repetition in a fresh OS process (cold mmap bind), while `./hydroxl bench` reuses a loaded engine across warmup + 5 runs. Results are labeled by harness accordingly. Note also that pure batch=1 decode at `150 tok/s` would require `277.2 GB/s` weight reads alone (`100.5%` of measured `275.85 GB/s` Triad BW).
 
-### 2. Qwen3-Coder-Next 80B on the CPU
+### 2. M18–M24: models larger than memory, and faster prompts
+
+Apple M5 Pro, 24 GiB, `n_ctx=2048`, greedy. All runs at `NORMAL` pressure without swap. Details and limits: [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md).
+
+| Model | Test | Before | Now |
+|---|---|---:|---:|
+| Qwen3-Coder-Next 80B `Q4_1` | decode, new prompts | `19.3–19.6 tok/s` (CPU, 64 tok) | **`51–54 tok/s`** (Metal, 128–512 tok) |
+| Qwen3-Coder-Next 80B `Q4_1` | decode, repeated prompt, 256 tok | `25.3 tok/s` (CPU) | **`60.6 tok/s`** (Metal) |
+| Qwen3-30B-A3B `IQ4_XS` | decode, 256 tok | `100.6 tok/s` | `100.4 tok/s` |
+| Qwen3-30B-A3B `IQ4_XS` | prompt of 512 tokens | `210 tok/s` | **`2,169 tok/s`** |
+
+Against llama.cpp on the same Mac (`hydroxl bench --standard` and `llama-bench`, tok/s):
+
+| Test | 30B, HydroXL | llama.cpp, Metal | | 80B, HydroXL | llama.cpp, CPU¹ | |
+|---|---:|---:|---:|---:|---:|---:|
+| pp128 | 1187 | 950 | 1.25× | 94 | 23.6 | 4.0× |
+| pp512 | 2169 | 1552 | 1.40× | 92 | 24.4 | 3.8× |
+| pp1024 | 2372 | 1470 | 1.61× | 98 | 24.1 | 4.1× |
+| tg128 | 101.5 | 93.4 | 1.09× | 52.3 | 15.7 | 3.3× |
+
+¹ The 80B model does not fit into GPU memory; loading it with llama.cpp on Metal made the Mac restart. Here a GPU is compared with a CPU. On the CPU alone HydroXL decodes 1.7 times as fast.
+
+<details>
+<summary>Qwen3-Coder-Next 80B on the CPU before M18</summary>
+
 
 - **Hardware:** the same Apple M5 Pro, 24 GiB, `backend=hydroxl_cpu`, `n_ctx=2048`, greedy
 - **Model:** `Qwen3-Coder-Next` 80B `Q4_1` (`46.8 GiB` in two files, `qwen3next`, 512 experts / 10 active)
@@ -615,7 +652,9 @@ Observed interactive decode throughput:
 | Repeated prompt (median) | 32 | 1 warm-up + 3 before, + 5 after | `5.32 tok/s` | `42.01 tok/s` | [`20270101_010058`](docs/benchmarks/hydroxl_bench_20270101_010058.json) → [`20270101_010134`](docs/benchmarks/hydroxl_bench_20270101_010134.json) |
 | Repeated prompt, longer answer (median) | 256 | 1 warm-up + 3 | not measured | `25.33 tok/s` | [`20270101_011935`](docs/benchmarks/hydroxl_bench_20270101_011935.json) |
 
-Expect the *new prompts* figure in use. With a repeated prompt the experts it needs are mostly in memory already. All runs: `NORMAL` pressure, `0 MiB` swap, no GPU. Peak RSS was 11.6–15.2 GiB, and 17.5 GiB for the 256-token test. Causes, limits and a llama.cpp comparison: [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md).
+Expect the *new prompts* figure in use. With a repeated prompt the experts it needs are mostly in memory already. All runs: `NORMAL` pressure, `0 MiB` swap, no GPU. Peak RSS was 11.6–15.2 GiB, and 17.5 GiB for the 256-token test. 
+
+</details>
 
 ### 3. Historical Individual Engine Benchmarks (Intel Core i5-1235U + Intel Iris Xe, `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`)
 
@@ -662,15 +701,16 @@ Measured on **Apple M5 Pro (`arm64`, 24.00 GiB Unified Memory, macOS 26.5.1)** w
 ## 🧪 Testing
 
 ```bash
-# Run the complete 155-test suite in Release mode
+# Run the complete 158-test suite in Release mode
 ctest --test-dir build --output-on-failure -j 4
 
 # Run M1/M2/M2.5 Metal kernel parity, conversational intelligence, CLI & Phase 36–39.1 suites
 ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|test_m1_m2_metal_kernels|test_conversational_intelligence" --output-on-failure
 ```
 
-- **155 automated test targets** registered in `tests/CMakeLists.txt`.
-- Latest full-suite verification on macOS (`Apple M5 Pro` arm64, `24 GiB` unified memory): **`100% passed (155/155), 0 failed`** on both `HETEROACCEL_ENABLE_METAL=ON` and clean `HETEROACCEL_ENABLE_METAL=OFF` (portable build).
+- **158 automated test targets** registered in `tests/CMakeLists.txt`.
+- Latest full-suite verification on macOS (`Apple M5 Pro` arm64, `24 GiB` unified memory): **`100% passed (158/158), 0 failed`** with `HETEROACCEL_ENABLE_METAL=ON` and **`157/157`** with `HETEROACCEL_ENABLE_METAL=OFF` (portable build; the matrix unit test needs Metal). The tests of the expert cache, speculation, scheduler and Metal kernels also pass under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer.
+- **M18–M24:** `test_expert_cache`, `test_speculative_decoder`, `test_metal_matrix_units` (158 checks against double precision), and bit-for-bit identical logits with and without the cache or guessed tokens (`test_arch_parity`).
 - **`test_m1_m2_metal_kernels` (282/282):** `M1 vs Serial max|d| = 0`, `M2 vs Serial max|d| = 4.66108e-05`, `M2.5 vs Serial max|d| = 4.66108e-05`, `FlashGQA (pos=15, n_splits=1) max|d| = 3.19481e-05`, `FlashGQA (pos=70, n_splits>1) max|d| = 8.53837e-06` (`< 1e-3`), plus bit-identical `GpuSampleFilter` and penalized greedy parity. **256-token greedy parity:** exact `1325/1325` chars across M0 → M1 → M2 → M2.5.
 - **`test_conversational_intelligence` (117/117):** Multi-family chat templates, SentencePiece & GPT-2 `parse_special`/EOG encoding, streaming reasoning parser, identity isolation, `HydroXLSampler::sampleCandidates()` bit-identical parity, and conversational rubric checks.
 - **Phase 26 (`test_p26_*`)**: CUDA Driver API probing, `CUDAAllocator` allocation/transfer/cleanup, `LlamaCppEngineAdapter` registration, and CUDA-to-CPU fallback.
@@ -701,15 +741,18 @@ ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|
    - `HydroXLVulkanEngineAdapter` explicitly declares support for `F32` (`0`), `F16` (`1`), `Q5_1` (`7`), and `Q8_0` (`8`) in `OrchestratorInit.cpp`. For K-quant models such as `Q4_K_M` (`12`), `CollaborativeResourceManager` and `EngineOrchestrator` automatically route Vulkan GPU execution to `llamacpp_vulkan` and keep `HydroXL` on `hydroxl_cpu`.
 4. **HydroXL Vulkan Hybrid Host/Device Transfers**:
    - `HydroXLVulkanEngineAdapter` keeps weights resident in Vulkan `DEVICE_LOCAL` buffers and executes `matvec`, `rmsnorm`, and `swiglu` on the GPU, while activations cross the staging boundary per operation and RoPE/causal attention run on the CPU.
-5. **Single-GPU Selection**:
+5. **Models larger than memory**:
+   - Speed depends on the disk and on how often experts change. Qwen3-Coder-Next 80B on a 24 GiB Mac ranges from 42 to 62 tok/s between prompts. On Metal only Qwen3-Next can keep experts on disk; other mixture-of-experts models larger than memory need `hydroxl_cpu`.
+   - The M18–M24 work was measured on one Mac. Linux and Windows builds are checked by CI once pushed; their speed has not been measured.
+6. **Single-GPU Selection**:
    - `HardwareDetector::best_gpu()` selects the single physical GPU with the largest dedicated VRAM. Multi-GPU tensor parallelism across multiple discrete GPUs is not implemented.
 
 ---
 
 ## 🗺️ Planned Roadmap (Not Yet Implemented)
 
-- **M3 — SpareCore-inspired MoE memory tiering:** Clean-room 4096-B aligned packed `[gate|up|down]` expert layout, popularity/recency eviction cache, and SSD/RAM streaming for models exceeding available unified memory (with strict `MemoryTelemetry` headroom guards).
-- **100–150 sustained tok/s initiative:** Further batch=1 Metal tuning (`moe_decode`, attention, dispatch reduction) and lossless speculative decoding / batched target verification (required to exceed the `275.85 GB/s` Triad BW ceiling for pure batch=1 decode).
+- **At least 1.5 times llama.cpp** for prompts and decoding, on more models. For Qwen3-30B-A3B, decoding is bounded by memory at about 130 tok/s with one pass per token.
+- **Matrix units for Qwen3-Next** and for the remaining quantizations.
 - **Native AMD ROCm & Multi-GPU tensor parallelism:** Beyond current Vulkan/CPU AMD routing and single-GPU selection.
 
 ## 🗂️ Repository Layout
@@ -748,7 +791,7 @@ ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|
 ├── examples/                 Public C (c_example.c) and C++ (cpp_example.cpp) consumer examples
 ├── python/                   Python ctypes bindings (heteroaccel.py) and unit tests
 ├── shaders/                  GLSL compute shaders compiled to SPIR-V at build time
-├── tests/                    155 automated CTest executables (Phases 1–39.1, M0–M2.5)
+├── tests/                    158 automated CTest executables (Phases 1–39.1, M0–M24)
 ├── docs/                     Architecture, CLI.md, benchmarks/README.md, phases/M0–M2.5 reports, COMPATIBILITY_MATRIX.md
 ├── LICENSE                   MIT License
 └── Security.md               Security policy and vulnerability reporting

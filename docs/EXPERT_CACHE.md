@@ -7,8 +7,9 @@ in a bounded cache and reads the others from the model file when they are select
 The cache changes where weights come from, never what is computed. `test_arch_parity` runs every
 mixture-of-experts fixture with a cache far smaller than the model and requires identical logits, bit for bit.
 
-It is used by the CPU backend (`--backend cpu`) when the experts do not fit in the memory the machine
-can spare. Models that fit are not affected.
+It is used when the experts do not fit in the memory the machine can spare: by the CPU backend for every
+mixture-of-experts model, and by the Metal backend for Qwen3-Next, where the GPU reads the cache directly. Models that fit
+are not affected.
 
 ## Memory
 
