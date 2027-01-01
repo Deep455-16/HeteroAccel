@@ -188,7 +188,7 @@ inline void product(uint type, thread const O& op, thread C& c, device const uch
     }
 }
 
-struct MultiplyArgs { ulong offset, row_bytes; uint rows, cols, batch; };
+struct MultiplyArgs { ulong offset, row_bytes; uint rows, cols, batch, tile; };
 
 // What becomes of a product: TYPE_B = 0 float, 1 half, 2 half after silu(gate) * product
 inline half bounded(float a) { return half(clamp(a, -65504.0f, 65504.0f)); }
@@ -233,9 +233,9 @@ template<int N, class X> inline void multiply_tile(device const uchar* W, device
                      constant MultiplyArgs& p [[buffer(3)]], device half* G [[buffer(4)]],                             \
                      uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],             \
                      uint sgs [[simdgroups_per_threadgroup]]) {                                                        \
-        const uint row = (g.x * sgs + sg) * 32, token = g.y * 64;                                                      \
+        const uint row = (g.x * sgs + sg) * 32, token = g.y * p.tile;                                                  \
         if (row >= p.rows) return;                                                                                     \
-        const uint left = p.batch - token;                                                                             \
+        const uint left = min(p.tile, p.batch - token);                                                                \
         if (left > 32) multiply_tile<64>(W, x, Y, G, p, row, token);                                                   \
         else if (left > 16) multiply_tile<32>(W, x, Y, G, p, row, token);                                              \
         else multiply_tile<16>(W, x, Y, G, p, row, token);                                                             \
@@ -527,7 +527,7 @@ kernel void probe_results(device int* o [[buffer(0)]], uint t [[thread_index_in_
 }
 )MSL";
 
-struct MultiplyArgs { uint64_t offset, row_bytes; uint32_t rows, cols, batch; };
+struct MultiplyArgs { uint64_t offset, row_bytes; uint32_t rows, cols, batch, tile; };
 struct GroupArgs { uint64_t offset_a, offset_b, slice_a, slice_b, row_a, row_b; uint32_t rows, cols; };
 struct AttendArgs { uint32_t start_pos, batch, window, n_heads, n_kv_heads, dim, max_seq, layer; float scale; };
 
@@ -675,13 +675,25 @@ uint32_t MetalMatrixUnits::unpackFrom(uint32_t type) {
     return type == static_cast<uint32_t>(GGMLType::Q8_0) ? UINT32_MAX : 320u;
 }
 
+uint32_t MetalMatrixUnits::tokensPerTile(const Weights& w, uint32_t batch) {
+    // Small tiles for the formats that need many registers to unpack, and for products that would otherwise keep only
+    // a few SIMD groups busy: each of them walks a whole row of the matrix, so the slowest one decides. Measured on an
+    // M5 Pro with 16 GPU cores.
+    constexpr uint32_t kFewGroups = 128u;
+    const bool registers = w.type == static_cast<uint32_t>(GGMLType::Q6_K) || w.type == static_cast<uint32_t>(GGMLType::Q8_0);
+    uint32_t tile = registers ? 32u : 64u;
+    while (tile > 16u && w.rows / 32u * ((batch + tile - 1u) / tile) <= kFewGroups) tile /= 2u;
+    return tile;
+}
+
 const char* MetalMatrixUnits::multiply(id<MTLComputeCommandEncoder> enc, const Weights& w, id<MTLBuffer> x, id<MTLBuffer> out, uint32_t batch,
                                        const Product& how) {
     const auto wait = [&] {
         if (enc.dispatchType == MTLDispatchTypeConcurrent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     };
     if (!how.same_x) halved_ = false;
-    const MultiplyArgs args{w.offset, w.row_bytes, w.rows, w.cols, batch};
+    const uint32_t tile = tokensPerTile(w, batch);
+    const MultiplyArgs args{w.offset, w.row_bytes, w.rows, w.cols, batch, tile};
     if (!packed(w.type)) {
         [enc setComputePipelineState:pipeline("multiply_f32")];
         [enc setBuffer:w.buf offset:0 atIndex:0];
@@ -693,7 +705,24 @@ const char* MetalMatrixUnits::multiply(id<MTLComputeCommandEncoder> enc, const W
     }
     const uint32_t result = how.gate ? 2u : how.half_out ? 1u : 0u;
     const uint64_t rounded = (batch + 63u) / 64u * 64u;  // the kernels read whole tiles
-    if (batch >= unpackFrom(w.type) && halves_ && rounded * w.cols * 2u <= halves_.length && uint64_t(w.rows) * w.cols * 2u <= unpacked_[0].length) {
+    const auto unpacks = [&](const Weights& m) {
+        return packed(m.type) && batch >= unpackFrom(m.type) && halves_ && rounded * m.cols * 2u <= halves_.length &&
+               uint64_t(m.rows) * m.cols * 2u <= unpacked_[0].length;
+    };
+    // Two places take turns: while one matrix is multiplied, the next can be unpacked. Unpacking waits for memory and
+    // multiplying does not, so together they take little longer than the multiplication.
+    const auto unpack = [&](const Weights& m) {
+        next_ ^= 1;
+        held_[next_] = m.buf;
+        held_at_[next_] = m.offset;
+        const MultiplyArgs size{m.offset, m.row_bytes, m.rows, m.cols, batch, tile};
+        [enc setComputePipelineState:pipeline("unpack_weights", m.type)];
+        [enc setBuffer:m.buf offset:0 atIndex:0];
+        [enc setBuffer:unpacked_[next_] offset:0 atIndex:1];
+        [enc setBytes:&size length:sizeof(size) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(m.cols / 256, m.rows / 32, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    };
+    if (unpacks(w)) {
         if (!how.half_x && !halved_) {
             [enc setComputePipelineState:pipeline("to_half")];
             [enc setBuffer:x offset:0 atIndex:0];
@@ -701,21 +730,17 @@ const char* MetalMatrixUnits::multiply(id<MTLComputeCommandEncoder> enc, const W
             [enc dispatchThreads:MTLSizeMake(uint64_t(w.cols) * batch / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             halved_ = true;
         }
-        // Two places take turns: while one matrix is multiplied, the next can be unpacked.
-        next_ ^= 1;
-        [enc setComputePipelineState:pipeline("unpack_weights", w.type)];
-        [enc setBuffer:w.buf offset:0 atIndex:0];
-        [enc setBuffer:unpacked_[next_] offset:0 atIndex:1];
-        [enc setBytes:&args length:sizeof(args) atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(w.cols / 256, w.rows / 32, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        if (held_[next_] != w.buf || held_at_[next_] != w.offset) unpack(w);
         wait();
+        const int at = next_;
         [enc setComputePipelineState:pipeline("multiply_unpacked", 0, result)];
-        [enc setBuffer:unpacked_[next_] offset:0 atIndex:0];
+        [enc setBuffer:unpacked_[at] offset:0 atIndex:0];
         [enc setBuffer:(how.half_x ? x : halves_) offset:0 atIndex:1];
         [enc setBuffer:out offset:0 atIndex:2];
         [enc setBytes:&args length:sizeof(args) atIndex:3];
         [enc setBuffer:(how.gate ? how.gate : out) offset:0 atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((w.rows + 63) / 64, (batch + 127) / 128, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (how.next.buf && unpacks(how.next)) unpack(how.next);
         return "matrix_units_multiply_unpacked";
     }
     if (how.gate) wait();
@@ -725,7 +750,7 @@ const char* MetalMatrixUnits::multiply(id<MTLComputeCommandEncoder> enc, const W
     [enc setBuffer:out offset:0 atIndex:2];
     [enc setBytes:&args length:sizeof(args) atIndex:3];
     [enc setBuffer:(how.gate ? how.gate : out) offset:0 atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake((w.rows + 127) / 128, (batch + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake((w.rows + 127) / 128, (batch + tile - 1) / tile, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     return "matrix_units_multiply";
 }
 

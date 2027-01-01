@@ -9200,8 +9200,11 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                     (sample_filter != nullptr && sample_filter->enabled));
             bool next_attn_norm_done = false;
             bool output_norm_done = false;
+            impl_->units.restart();
+            const auto after = [&](const QuantBinding& q) { return Impl::unitWeights(q); };
             for (uint32_t l = 0; l < hp.n_layers; ++l) {
                 const auto& lb = impl_->layerBindings[l];
+                const auto next_layer = l + 1u < hp.n_layers ? after(impl_->layerBindings[l + 1u].attn_q) : MetalMatrixUnits::Weights{};
                 const std::string bh = "[" + batch_tag + "," + std::to_string(hp.n_embd) + "]";
 
                 if (!next_attn_norm_done) {
@@ -9215,19 +9218,19 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                 if (!runPrefillOp("attn_q_matmul_batch", ggmlTypeShortName(lb.attn_q.type),
                                   bh, "[" + batch_tag + "," + std::to_string(q_dim) + "]",
                                   [&](id<MTLComputeCommandEncoder> e) {
-                    impl_->encodeQMatmul(e, lb.attn_q, impl_->stateBatchNormed, impl_->stateBatchQ, B);
+                    impl_->encodeQMatmul(e, lb.attn_q, impl_->stateBatchNormed, impl_->stateBatchQ, B, {.next = after(lb.attn_k)});
                 })) return false;
                 alongside = true;
                 if (!runPrefillOp("attn_k_matmul_batch", ggmlTypeShortName(lb.attn_k.type),
                                   bh, "[" + batch_tag + "," + std::to_string(kv_dim) + "]",
                                   [&](id<MTLComputeCommandEncoder> e) {
-                    impl_->encodeQMatmul(e, lb.attn_k, impl_->stateBatchNormed, impl_->stateBatchK, B, {.same_x = true});
+                    impl_->encodeQMatmul(e, lb.attn_k, impl_->stateBatchNormed, impl_->stateBatchK, B, {.same_x = true, .next = after(lb.attn_v)});
                 })) return false;
                 alongside = true;
                 if (!runPrefillOp("attn_v_matmul_batch", ggmlTypeShortName(lb.attn_v.type),
                                   bh, "[" + batch_tag + "," + std::to_string(kv_dim) + "]",
                                   [&](id<MTLComputeCommandEncoder> e) {
-                    impl_->encodeQMatmul(e, lb.attn_v, impl_->stateBatchNormed, impl_->stateBatchV, B, {.same_x = true});
+                    impl_->encodeQMatmul(e, lb.attn_v, impl_->stateBatchNormed, impl_->stateBatchV, B, {.same_x = true, .next = after(lb.attn_output)});
                 })) return false;
 
                 if (!runPrefillOp("qk_norm_rope_kv_write_batch", "F16",
@@ -9315,7 +9318,8 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                 if (!runPrefillOp("attn_out_matmul_batch", ggmlTypeShortName(lb.attn_output.type),
                                   "[" + batch_tag + "," + std::to_string(q_dim) + "]", bh,
                                   [&](id<MTLComputeCommandEncoder> e) {
-                    impl_->encodeQMatmul(e, lb.attn_output, impl_->stateBatchAttnOut, impl_->stateBatchAttnProj, B);
+                    impl_->encodeQMatmul(e, lb.attn_output, impl_->stateBatchAttnOut, impl_->stateBatchAttnProj, B,
+                                         {.next = hp.is_moe ? next_layer : after(lb.ffn_gate)});
                 })) return false;
 
                 if (lb.post_attn_norm.valid) {
@@ -9637,13 +9641,14 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                         packedOnUnits(lb.ffn_gate) && packedOnUnits(lb.ffn_up) && packedOnUnits(lb.ffn_down);
                     if (!runPrefillOp("ffn_gate_matmul_batch", ggmlTypeShortName(lb.ffn_gate.type),
                                       bh, bff, [&](id<MTLComputeCommandEncoder> e) {
-                        impl_->encodeQMatmul(e, lb.ffn_gate, impl_->stateBatchNormed, impl_->stateBatchFfnGate, B, {.half_out = merged});
+                        impl_->encodeQMatmul(e, lb.ffn_gate, impl_->stateBatchNormed, impl_->stateBatchFfnGate, B,
+                                             {.half_out = merged, .next = after(lb.ffn_up)});
                     })) return false;
                     alongside = true;
                     if (!runPrefillOp("ffn_up_matmul_batch", ggmlTypeShortName(lb.ffn_up.type),
                                       bh, bff, [&](id<MTLComputeCommandEncoder> e) {
                         impl_->encodeQMatmul(e, lb.ffn_up, impl_->stateBatchNormed, impl_->stateBatchFfnUp, B,
-                                             {.same_x = true, .gate = merged ? impl_->stateBatchFfnGate : nil});
+                                             {.same_x = true, .gate = merged ? impl_->stateBatchFfnGate : nil, .next = after(lb.ffn_down)});
                     })) return false;
                     if (!merged && !runPrefillOp("ffn_act_batch", "F32", bff, bff, [&](id<MTLComputeCommandEncoder> e) {
                         impl_->encodeElemwise(e, impl_->stateBatchFfnGate, impl_->stateBatchFfnUp,
@@ -9652,7 +9657,7 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                     if (!runPrefillOp("ffn_down_matmul_batch", ggmlTypeShortName(lb.ffn_down.type),
                                       bff, bh, [&](id<MTLComputeCommandEncoder> e) {
                         impl_->encodeQMatmul(e, lb.ffn_down, merged ? impl_->stateBatchFfnUp : impl_->stateBatchFfnGate,
-                                             impl_->stateBatchFfnDown, B, {.half_x = merged});
+                                             impl_->stateBatchFfnDown, B, {.half_x = merged, .next = next_layer});
                     })) return false;
                     if (lb.post_ffn_norm.valid) {
                         if (!runPrefillOp("post_ffn_norm_batch", "F32", bh, bh, [&](id<MTLComputeCommandEncoder> e) {

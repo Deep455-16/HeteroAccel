@@ -60,6 +60,7 @@ public:
         bool half_x = false;      ///< x is in half precision
         bool half_out = false;    ///< so shall out be
         id<MTLBuffer> gate = nil; ///< out = silu(gate) * (W * x), with gate and out in half precision
+        Weights next = {};        ///< the matrix of the next product, which can be unpacked meanwhile
     };
     /// out[token][row] = W * x[token], in float unless `how` says otherwise. Returns what ran, for reports.
     const char* multiply(id<MTLComputeCommandEncoder> enc, const Weights& w, id<MTLBuffer> x, id<MTLBuffer> out, uint32_t batch,
@@ -67,8 +68,12 @@ public:
     const char* multiply(id<MTLComputeCommandEncoder> enc, const Weights& w, id<MTLBuffer> x, id<MTLBuffer> out, uint32_t batch) {
         return multiply(enc, w, x, out, batch, Product{});
     }
+    /// To be called before the first product of a command buffer: nothing left by an earlier one is used.
+    void restart() { held_[0] = held_[1] = nil; halved_ = false; }
     /// Batches from which weights of this type are unpacked first.
     static uint32_t unpackFrom(uint32_t type);
+    /// How many tokens one SIMD group takes: 64, 32 or 16.
+    static uint32_t tokensPerTile(const Weights& w, uint32_t batch);
     /// gathered[pair] = x[token of the pair], in half precision.
     void gather(id<MTLComputeCommandEncoder> enc, const Groups& g, id<MTLBuffer> x, id<MTLBuffer> gathered, uint32_t dim);
     /// x[0] = x[row]
@@ -94,6 +99,8 @@ private:
     id<MTLBuffer>  halves_ = nil;        ///< tokens in half precision
     id<MTLBuffer>  unpacked_[2] = {};    ///< weights in half precision, [row][column]
     int            next_ = 0;
+    id<MTLBuffer>  held_[2] = {};        ///< whose weights those are
+    uint64_t       held_at_[2] = {};
     bool           halved_ = false;      ///< halves_ holds the x of the previous call
     bool           available_ = false;
     std::string    reason_ = "not initialised";

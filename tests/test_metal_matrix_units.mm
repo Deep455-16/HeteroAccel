@@ -136,6 +136,31 @@ void testMultiply() {
     }
 }
 
+/// The size of a SIMD group's share depends on the matrix and the batch; results must not.
+void testTiles() {
+    const uint32_t rows = 2048, cols = 256;
+    for (GGMLType t : {GGMLType::IQ4_XS, GGMLType::Q4_K, GGMLType::Q5_K, GGMLType::Q6_K, GGMLType::Q8_0}) {
+        const auto p = pack(t, rows, cols);
+        const auto w = weights(p, t, rows, cols);
+        const bool small = t == GGMLType::Q6_K || t == GGMLType::Q8_0;
+        for (auto [batch, tile] : {std::pair{50u, 16u}, {101u, 32u}, {150u, small ? 32u : 64u}}) {
+            const std::string name = std::string("tiles of ") + std::to_string(tile) + " tokens " + toString(t);
+            check(MetalMatrixUnits::tokensPerTile(w, batch) == tile, name + " are used");
+            const auto x = noise(size_t(batch) * cols, 1.0f);
+            id<MTLBuffer> bx = buffer(x, 64 * cols), out = buffer(std::vector<float>(size_t(batch + 64) * rows));
+            check(run([&](id<MTLComputeCommandEncoder> e) { g_units.multiply(e, w, bx, out, batch); }), name + " run");
+            std::vector<double> want(size_t(batch) * rows);
+            for (uint32_t b = 0; b < batch; ++b)
+                for (uint32_t r = 0; r < rows; ++r) want[size_t(b) * rows + r] = product(&p.plain[size_t(r) * cols], &x[size_t(b) * cols], cols);
+            const float* got = static_cast<const float*>(out.contents);
+            compare(name, want, [&](size_t i) { return got[i]; }, 3e-2);
+            bool clean = true;
+            for (size_t i = want.size(); i < size_t(batch + 64) * rows; ++i) clean = clean && got[i] == 0.0f;
+            check(clean, name + " write nothing beyond the batch");
+        }
+    }
+}
+
 /// What prompts use beyond the plain product: unpacked weights, half precision on either side, the activation inside.
 void testVariants() {
     const uint32_t rows = 160, cols = 512, most = 450;
@@ -161,13 +186,14 @@ void testVariants() {
             std::string ran;
             id<MTLCommandBuffer> c = [g_queue commandBuffer];
             id<MTLComputeCommandEncoder> e = [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            g_units.restart();
             ran = g_units.multiply(e, up[k], bx, plain, batch);
             [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
             g_units.multiply(e, up[k], hx, from_half, batch, {.half_x = true});
             [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
             // As in a feed-forward layer: the second product may start before the first is finished.
-            g_units.multiply(e, gate[k], bx, a, batch, {.half_out = true});
-            g_units.multiply(e, up[k], bx, b, batch, {.same_x = true, .gate = a});
+            g_units.multiply(e, gate[k], bx, a, batch, {.half_out = true, .next = up[k]});
+            g_units.multiply(e, up[k], bx, b, batch, {.same_x = true, .gate = a, .next = gate[(k + 1) % types.size()]});
             [e endEncoding];
             [c commit];
             [c waitUntilCompleted];
@@ -332,6 +358,7 @@ int main() {
             std::cout << "Matrix units not used on " << g_device.name.UTF8String << ": " << g_units.reason() << "; kernels NOT tested here\n";
         } else {
             testMultiply();
+    testTiles();
     testVariants();
             testExperts();
             testAttention();
