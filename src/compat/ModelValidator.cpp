@@ -446,8 +446,16 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
         const uint32_t ctx = opt.requested_ctx ? opt.requested_ctx : std::min(hp.n_ctx_max, 2048u);
         metal_gap  = hydroxl::gpuGraphGap(hp, /*vulkan=*/false, ctx);
         vulkan_gap = hydroxl::gpuGraphGap(hp, /*vulkan=*/true, ctx);
+        if (hp.hasRecurrentState() && metal_gap.empty()) {
+            for (const auto& t : g.tensors()) {
+                if (t.name.rfind("token_embd", 0) != 0 && t.shape.size() >= 2 && !hydroxl::gatedDeltaGpuType(t.type)) {
+                    metal_gap = std::string(hydroxl::toString(t.type)) + " weights in this architecture";
+                    break;
+                }
+            }
+        }
         if (g.shardCount() > 1) {
-            if (metal_gap.empty())  metal_gap  = "split GGUF files";
+            if (metal_gap.empty() && !hp.hasRecurrentState()) metal_gap = "split GGUF files";
             if (vulkan_gap.empty()) vulkan_gap = "split GGUF files";
         }
         if (const std::string extra = hydroxl::firstUnhandledTensor(g, hp); !extra.empty()) {
@@ -640,7 +648,7 @@ ValidationReport validateModelFile(const std::string& path, const ValidateOption
                           " is available; at least " + humanBytes(r.estimated_hydroxl_min_bytes) +
                           " must stay resident and the remaining expert weights will be paged from disk on every token.",
                       "Expect very low speed. Use a smaller quantization or a machine with more memory for interactive use.");
-                if (metal_gap.empty()) metal_gap = "paging expert weights that exceed available memory";
+                if (metal_gap.empty() && !hp.hasRecurrentState()) metal_gap = "paging expert weights that exceed available memory";
             } else if (r.estimated_hydroxl_bytes > opt.available_ram_bytes) {
                 c.add("MEMORY_INSUFFICIENT", Severity::ERR, "hydroxl",
                       "HydroXL needs about " + humanBytes(r.estimated_hydroxl_bytes) +

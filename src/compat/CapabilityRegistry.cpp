@@ -120,6 +120,7 @@ CapabilityRegistry::CapabilityRegistry() {
         {"xverse",    kEvParity, nullptr, kEvParity, false},
         {"ernie4_5",  kEvParity, nullptr, kEvParity, false},
         {"seed_oss",  kEvParity, nullptr, kEvParity, false},
+        {"qwen3next", kEvParity, nullptr, kEvParity, false},
     };
     for (const auto& d : hydroxl::ArchRegistry::instance().executable()) {
         Ev ev{d.name.c_str(), kEvParity, nullptr, nullptr, false};

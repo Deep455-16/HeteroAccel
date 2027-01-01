@@ -14,6 +14,7 @@
 #include "compat/ModelValidator.h"
 #include "hydroxl/ArchRegistry.h"
 #include "hydroxl/ExpertCache.h"
+#include "hydroxl/GatedDeltaMetal.h"
 #include "hydroxl/HydroXLDequant.h"
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLKVCache.h"
@@ -27,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <set>
@@ -54,16 +56,28 @@ struct Case {
     std::function<void(fixture::GgufWriter&, const std::string&)> extra;  ///< more metadata
 };
 
-// Values an F16, Q4_0 or Q8_0 file really holds, so an F32 file can carry identical weights.
-std::vector<float> roundTrip(const std::vector<float>& v, uint32_t type) {
-    const auto raw = fixture::encodeTensorData(v, type);
+/// Row-wise encoding; ggml encodes the types the fixture generator does not know.
+std::vector<uint8_t> encodeWeights(const std::vector<float>& v, uint32_t type, uint64_t cols) {
+    if (type == fixture::GGML_F16 || type == fixture::GGML_Q4_0 || type == fixture::GGML_Q8_0) return fixture::encodeTensorData(v, type);
+    const auto t = static_cast<ggml_type>(type);
+    const int64_t rows = static_cast<int64_t>(v.size() / cols);
+    std::vector<uint8_t> raw(static_cast<size_t>(rows) * ggml_row_size(t, static_cast<int64_t>(cols)));
+    ggml_quantize_chunk(t, v.data(), raw.data(), 0, rows, static_cast<int64_t>(cols), nullptr);
+    return raw;
+}
+
+// Values a quantized file really holds, so an F32 file can carry identical weights.
+std::vector<float> roundTrip(const std::vector<float>& v, uint32_t type, uint64_t cols) {
+    const auto raw = encodeWeights(v, type, cols);
     std::vector<float> out(v.size());
     if (type == fixture::GGML_F16) {
         ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(raw.data()), out.data(), static_cast<int64_t>(out.size()));
     } else if (type == fixture::GGML_Q4_0) {
         dequant_q4_0(raw.data(), out.data(), out.size());
-    } else {
+    } else if (type == fixture::GGML_Q8_0) {
         dequant_q8_0(raw.data(), out.data(), out.size());
+    } else {
+        ggml_get_type_traits(static_cast<ggml_type>(type))->to_float(raw.data(), out.data(), static_cast<int64_t>(out.size()));
     }
     return out;
 }
@@ -121,9 +135,9 @@ fixture::GgufWriter build(const Case& c, bool expand = false) {
         // Routers stay F32, as in real files.
         const uint32_t t = n.find("gate_inp") != std::string::npos ? static_cast<uint32_t>(fixture::GGML_F32) : c.type;
         if (expand && t != fixture::GGML_F32) {
-            w.tensorF32(n, dims, roundTrip(v, t));
+            w.tensorF32(n, dims, roundTrip(v, t, dims[0]));
         } else {
-            w.tensor(n, dims, t, fixture::encodeTensorData(v, t));
+            w.tensor(n, dims, t, encodeWeights(v, t, dims[0]));
         }
     };
     auto vec = [&](const std::string& n, std::vector<uint64_t> dims, float mean, float spread) {
@@ -338,6 +352,13 @@ std::vector<Case> cases() {
             q.label = std::string(base) + "_q8_0";
             q.type = fixture::GGML_Q8_0;
             add(q);
+            if (q.hybrid) {  // the formats Qwen3-Coder-Next files use besides these
+                for (const auto& [name, type] : {std::pair{"_q4_1", GGML_TYPE_Q4_1}, {"_q5_0", GGML_TYPE_Q5_0}, {"_q5_1", GGML_TYPE_Q5_1}}) {
+                    q.label = std::string(base) + name;
+                    q.type = type;
+                    add(q);
+                }
+            }
         }
     }
     return all;
@@ -363,7 +384,7 @@ void testParity() {
                       << " (logit range " << spread(ref) << ")\n";
             // llama.cpp keeps its KV cache in F16; that rounding is the remaining difference.
             double tol = 1e-3;
-            if (c.type == fixture::GGML_Q8_0 || c.type == fixture::GGML_Q4_0) {
+            if (c.type != fixture::GGML_F32 && c.type != fixture::GGML_F16) {
                 // HydroXL's Q8_0/Q4_0 kernels round activations to 8 bits, as llama.cpp's do. Allow an
                 // error of the same size as llama.cpp's own on this very model.
                 std::vector<float> rounded;
@@ -552,6 +573,65 @@ void testPagedExperts() {
     std::remove(path.c_str());
 }
 
+/// The Gated DeltaNet graph on the GPU computes with unrounded activations, so its logits must match the
+/// F32 CPU graph on the same weight values, however the prompt is split and however it signals.
+void testGatedDeltaMetal() {
+    if (GatedDeltaMetal::workingSetLimit() == 0) {
+        std::cout << "  no usable Metal device\n";
+        return;
+    }
+    const std::string path = "test_arch_parity_gpu.gguf", exact = "test_arch_parity_gpu_f32.gguf";
+    const auto toks = prompt();
+    const uint32_t n = static_cast<uint32_t>(toks.size());
+    for (const auto& c : cases()) {
+        if (!c.hybrid) continue;
+        build(c).write(path);
+        build(c, /*expand=*/true).write(exact);
+        std::vector<float> ref, got;
+        AGR_CHECK(hydroxlLogits(exact, toks, 1, ref));
+        double worst = 0;
+        bool ok = true;
+        for (const bool signal : {false, true}) {
+            for (const uint32_t cached : {0u, 2 * c.experts_used}) {
+                HydroXLModel m;
+                std::string err;
+                GatedDeltaMetal gpu;
+                ok = ok && m.load(path) && m.enableExpertPaging(64u << 20, err);
+                const uint64_t slot = ok ? m.expertCache()->slotBytes() : 0;
+                ok = ok && gpu.init(m, CTX, cached ? cached * slot : 64u << 20, err);
+                if (ok) gpu.setSharedSignalling(signal);
+                for (const uint32_t chunk : {1u, 5u, 32u}) {
+                    for (uint32_t p = 0; ok && p < n; p += chunk) {
+                        const uint32_t k = std::min(chunk, n - p);
+                        ok = gpu.run(toks.data() + p, k, p, got, p + k == n, err);
+                    }
+                    if (ok) worst = std::max(worst, maxDiff(got, ref) / spread(ref));
+                }
+                if (!ok) std::cerr << "  [" << c.label << "] " << err << "\n";
+            }
+        }
+        std::cout << "  [" << c.label << "] GPU against F32 CPU: relative max diff " << worst << "\n";
+        AGR_CHECK(ok && worst < 1e-3);
+    }
+
+    // A file that becomes unreadable ends the token with an error instead of hanging the GPU.
+    build(findCase("qwen3next")).write(path);
+    for (const bool signal : {false, true}) {
+        build(findCase("qwen3next")).write(path);
+        HydroXLModel m;
+        std::string err;
+        GatedDeltaMetal gpu;
+        AGR_CHECK(m.load(path) && gpu.init(m, CTX, 64u << 20, err));
+        gpu.setSharedSignalling(signal);
+        std::filesystem::resize_file(path, std::filesystem::file_size(path) / 20 * 19);
+        std::vector<float> got;
+        AGR_CHECK(!gpu.run(toks.data(), 1, 0, got, true, err) && err.find("Reading expert weights") != std::string::npos);
+        AGR_CHECK(!gpu.run(toks.data(), 1, 1, got, true, err));  // the state is unusable until a restart
+    }
+    std::remove(path.c_str());
+    std::remove(exact.c_str());
+}
+
 void testMetal() {
     size_t ran = 0;
     for (const auto& c : cases()) {
@@ -571,7 +651,10 @@ void testMetal() {
         if (up != usable) std::cerr << "  [" << c.label << "] usable=" << usable << " init=" << up << " " << err << "\n";
         if (up) {
             orchestration::HydroXLCpuEngineAdapter cpu;
-            AGR_CHECK(cpu.initialize(path, err));
+            // This graph does not round activations on the GPU, so compare it with the CPU doing neither.
+            const bool exact = c.hybrid && c.type != fixture::GGML_F32;
+            if (exact) build(c, /*expand=*/true).write("test_arch_parity_metal_f32.gguf");
+            AGR_CHECK(cpu.initialize(exact ? "test_arch_parity_metal_f32.gguf" : path, err));
             std::vector<int> ids;
             for (uint32_t t : prompt()) ids.push_back(static_cast<int>(t));
             const auto a = mtl.run(request(ids, 12)), b = cpu.run(request(ids, 12));
@@ -579,6 +662,10 @@ void testMetal() {
             std::cout << "  [metal " << c.label << "] " << (same ? "matches CPU" : "DIFFERS from CPU: " + a.error) << "\n";
             AGR_CHECK(same);
             ++ran;
+            if (exact) {
+                cpu.shutdown();
+                std::remove("test_arch_parity_metal_f32.gguf");
+            }
         }
         std::remove(path.c_str());
     }
@@ -705,6 +792,8 @@ int main(int argc, char** argv) {
     testRecurrentState();
     std::cout << "=== Paged experts ===\n";
     testPagedExperts();
+    std::cout << "=== Gated DeltaNet on the GPU ===\n";
+    testGatedDeltaMetal();
     std::cout << "=== Metal vs CPU ===\n";
     testMetal();
     llama_backend_free();

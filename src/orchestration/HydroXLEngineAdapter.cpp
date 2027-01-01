@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <map>
 
@@ -1435,7 +1436,8 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
                             ForwardTokFn&& fwd_tok,
                             ForwardBatchFn&& fwd_batch,
                             std::vector<hydroxl::TokenID>* kv_prefix_tokens = nullptr,
-                            hydroxl::GpuSampleFilter* sample_filter = nullptr) {
+                            hydroxl::GpuSampleFilter* sample_filter = nullptr,
+                            const std::function<bool(uint32_t)>& can_resume = nullptr) {
     res = InferenceResult();
     res.backend_used = backend_id;
     res.gpu_used = gpu_used;
@@ -1478,6 +1480,11 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
                (*kv_prefix_tokens)[prefix_common] == prompt_tokens[prefix_common]) {
             ++prefix_common;
         }
+    }
+    // Recurrent state cannot be rewound: only a pure extension of what was fed is reusable.
+    if (can_resume && prefix_common > 0 &&
+        (prefix_common != kv_prefix_tokens->size() || !can_resume(static_cast<uint32_t>(prefix_common)))) {
+        prefix_common = 0;
     }
     if (prefix_common > 0) {
         kv_cache.truncate(static_cast<uint32_t>(prefix_common));
@@ -1798,6 +1805,7 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
         if (u[0] == '1') unbatched_ = true;
     }
 
+    delta_.reset();  // reads the previous model
     model_     = std::make_unique<hydroxl::HydroXLModel>();
     tokenizer_ = std::make_unique<hydroxl::HydroXLTokenizer>();
     kv_cache_  = std::make_unique<hydroxl::HydroXLKVCache>();
@@ -1823,7 +1831,7 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
                            : std::min(hp.n_ctx_max, 2048u);
     if (max_seq == 0) max_seq = 512;
 
-    if (const std::string gap = hydroxl::gpuGraphGap(hp, false, max_seq); !gap.empty() || model_->shardCount() > 1) {
+    if (const std::string gap = hydroxl::gpuGraphGap(hp, false, max_seq); !gap.empty() || (model_->shardCount() > 1 && !hp.hasRecurrentState())) {
         error = "hydroxl_metal cannot run '" + hp.arch_name + "': " +
                 (gap.empty() ? std::string("split GGUF files") : gap) +
                 " not implemented on this backend. Use hydroxl_cpu or a llama.cpp backend.";
@@ -1832,6 +1840,22 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
         metal_ops_.shutdown();
         is_ready_ = false;
         return false;
+    }
+
+    if (hp.hasRecurrentState()) {
+        if (!initialize_delta(max_seq, error)) {
+            delta_.reset();
+            model_.reset();
+            tokenizer_.reset();
+            kv_cache_.reset();
+            metal_ops_.shutdown();
+            is_ready_ = false;
+            return false;
+        }
+        model_path_ = model_path;
+        kv_prefix_tokens_.clear();
+        is_ready_ = true;
+        return true;
     }
 
     if (model_->isQuantizedMmap()) {
@@ -2035,6 +2059,125 @@ bool HydroXLMetalEngineAdapter::initialize(const std::string& model_path, std::s
     return true;
 }
 
+bool HydroXLMetalEngineAdapter::initialize_delta(uint32_t max_seq, std::string& error) {
+    const auto& hp = model_->hparams();
+    // What the GPU holds besides experts: every other weight, the state, and working buffers.
+    const uint64_t fixed = model_->mappedBytes() - model_->expertBytes() +
+                           static_cast<uint64_t>(hp.n_layers) * hp.n_experts * hp.n_embd * 5ull / 4ull +
+                           4ull * hp.kvLayers() * hp.n_kv_heads * hp.n_head_dim * max_seq + (128ull << 20);
+    // Staying well below what the system recommends for the GPU keeps the machine responsive.
+    const uint64_t limit = hydroxl::GatedDeltaMetal::workingSetLimit() / 100 * 85;
+    const uint64_t room = limit > fixed ? limit - fixed : 0;
+    const uint64_t budget = std::min({expertBudget(fixed), room, model_->expertBytes() + model_->expertBytes() / 8 + (64ull << 20)});
+    delta_ = std::make_unique<hydroxl::GatedDeltaMetal>();
+    if (!delta_->init(*model_, max_seq, budget, error)) {
+        error = "hydroxl_metal cannot run '" + hp.arch_name + "': " + error + ". Use hydroxl_cpu.";
+        return false;
+    }
+    if (!kv_cache_->allocateExternal(hp.kvLayers(), hp.n_kv_heads, max_seq, hp.n_head_dim)) {
+        error = "Failed to initialize GPU KV cache metadata";
+        return false;
+    }
+    model_->releaseUploadedF32Weights();
+    feasibility_ = agr::ModelExecutionFeasibility();
+    feasibility_.file_size_bytes = model_->mappedBytes();
+    feasibility_.quantized_mmap_virtual_bytes = model_->mappedBytes();
+    feasibility_.minimum_execution_bytes = delta_->gpuBytes();
+    feasibility_.full_residency_working_set_bytes = delta_->gpuBytes() + model_->expertBytes();
+    feasibility_.host_available_bytes = agr::MemoryTelemetry::captureSystem().available_reclaimable_bytes;
+    feasibility_.gpu_recommended_working_set_bytes = hydroxl::GatedDeltaMetal::workingSetLimit();
+    feasibility_.unified_memory = true;
+    feasibility_.loadable = feasibility_.execution_feasible = true;
+    feasibility_.full_residency_feasible = budget >= model_->expertBytes();
+    feasibility_.recommended_prefill_batch = delta_->maxBatch();
+    return true;
+}
+
+bool HydroXLMetalEngineAdapter::run_delta(const InferenceRequest& req, StreamCallback cb, InferenceResult& res) {
+    hydroxl::ExpertCache& experts = *model_->expertCache();
+    const auto sys_before = agr::MemoryTelemetry::captureSystem();
+    hydroxl::GatedDeltaMetal::Stats prefill;
+    hydroxl::ExpertCacheStats prefill_experts;
+    bool decoding = false;
+    delta_->resetStats();
+    experts.resetStats();
+    const auto startDecoding = [&] {
+        if (decoding) return;
+        decoding = true;
+        prefill = delta_->stats();
+        prefill_experts = experts.stats();
+        delta_->resetStats();
+        experts.resetStats();
+    };
+    const bool ok = runHydroXLStreamLoopEx(
+        "hydroxl_metal", true, /*use_batch_prefill=*/true, /*can_gpu_greedy_argmax=*/false,
+        *tokenizer_, *kv_cache_, req, std::move(cb), res,
+        [&](uint32_t tok, uint32_t p, std::vector<float>& lg, std::string& e, bool cl, uint32_t*, const std::string& stage) {
+            if (stage == "decode") startDecoding();
+            return delta_->run(&tok, 1, p, lg, cl, e);
+        },
+        [&](const uint32_t* toks, uint32_t n, uint32_t sp, std::vector<float>& lg, std::string& e, bool cl, uint32_t*) {
+            for (uint32_t i = 0; i < n;) {
+                if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
+                    e = "Cancelled";
+                    return false;
+                }
+                const uint32_t k = std::min(delta_->maxBatch(), n - i);
+                if (!delta_->run(toks + i, k, sp + i, lg, cl && i + k == n, e)) return false;
+                i += k;
+            }
+            return true;
+        },
+        &kv_prefix_tokens_, nullptr, [this](uint32_t pos) { return delta_->nextPosition() == pos; });
+    startDecoding();
+
+    const auto decode = delta_->stats();
+    auto& t = res.transparency;
+    t.expert_prefill = prefill_experts;
+    t.expert_decode = experts.stats();
+    t.pipeline_mode = delta_->sharedSignalling() ? "batched_prefill+single_cb_decode+cpu_expert_selection"
+                                                 : "command_buffer_per_layer+cpu_expert_selection";
+    t.op_timing_mode = "batched_command_buffer_hw_timestamps";
+    t.command_buffers_submitted += prefill.command_buffers + decode.command_buffers;
+    t.gpu_kernel_dispatches += prefill.dispatches + decode.dispatches;
+    t.gpu_op_calls += prefill.dispatches + decode.dispatches;
+    t.cpu_op_calls += prefill.cpu_ops + decode.cpu_ops;
+    t.prefill_gpu_hardware_ms += prefill.gpu_ms;
+    t.decode_gpu_hardware_ms += decode.gpu_ms;
+    t.gpu_hardware_ms += prefill.gpu_ms + decode.gpu_ms;
+    t.host_encode_and_sync_overhead_ms += prefill.encode_ms + decode.encode_ms;
+    t.cpu_expert_selection_ms = decode.serve_ms;
+    t.prefill_batched = res.prompt_tokens > 1;
+    t.prefill_batch_size_used = std::max(1u, std::min(delta_->maxBatch(), static_cast<uint32_t>(std::max(1, res.prompt_tokens))));
+    t.metal_memory.mapped_model_virtual_bytes = model_->mappedBytes();
+    t.metal_memory.scratch_allocated_bytes = delta_->gpuBytes();
+    t.metal_memory.metal_driver_allocated_bytes = delta_->gpuBytes() + t.expert_decode.resident_bytes;
+    t.metal_memory.metal_recommended_max_working_set_bytes = feasibility_.gpu_recommended_working_set_bytes;
+    hydroxl::OpExecutionRecord rec;
+    rec.op_name = "expert_selection";
+    rec.stage = "decode";
+    rec.selected_backend = "hydroxl_metal";
+    rec.actual_backend = "cpu";
+    rec.call_count = decode.handoffs;
+    rec.execution_ms = decode.serve_ms;
+    rec.kernel_reason = "The CPU picks the experts from the GPU's router scores and loads missing ones from disk";
+    t.op_records.push_back(rec);
+    rec.op_name = "all_layers";
+    rec.actual_backend = "metal_gpu";
+    rec.call_count = decode.tokens;
+    rec.dispatch_count = decode.dispatches;
+    rec.execution_ms = decode.gpu_ms;
+    rec.executed_on_gpu = true;
+    rec.kernel_reason = "Recurrence, attention, router, experts, shared expert and output projection; includes waiting for experts";
+    t.op_records.push_back(rec);
+    t.sys_mem_before = sys_before;
+    t.sys_mem_after = agr::MemoryTelemetry::captureSystem();
+    t.proc_mem_after = agr::MemoryTelemetry::captureProcess();
+    t.feasibility = feasibility_;
+    res.peak_memory_bytes = static_cast<size_t>(delta_->gpuBytes() + t.expert_decode.resident_bytes);
+    return ok;
+}
+
 void HydroXLMetalEngineAdapter::reset_kv_cache() {
     std::lock_guard<std::mutex> lk(mu_);
     kv_prefix_tokens_.clear();
@@ -2109,6 +2252,7 @@ bool HydroXLMetalEngineAdapter::run_stream(const InferenceRequest& req,
         res.error = "Engine not ready or not initialized";
         return false;
     }
+    if (delta_) return run_delta(req, std::move(cb), res);
     metal_ops_.setOpTraceEnabled(req.collect_op_trace);
     metal_ops_.resetTelemetry();
     const auto sys_before = agr::MemoryTelemetry::captureSystem();
@@ -2151,6 +2295,7 @@ bool HydroXLMetalEngineAdapter::run_stream(const InferenceRequest& req,
 void HydroXLMetalEngineAdapter::shutdown() {
     std::lock_guard<std::mutex> lk(mu_);
     kv_prefix_tokens_.clear();
+    delta_.reset();  // reads the model
     metal_ops_.shutdown();
     model_.reset();
     tokenizer_.reset();

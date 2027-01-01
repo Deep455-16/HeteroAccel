@@ -121,5 +121,8 @@ std::string firstUnhandledTensor(const GGUFLoader& gguf, const ModelHParams& hp)
 /// max_seq is the context the session will allocate.
 std::string gpuGraphGap(const ModelHParams& hp, bool vulkan, uint32_t max_seq);
 
+/// Whether the Metal graph for Gated DeltaNet hybrids (GatedDeltaMetal) has kernels for this type.
+bool gatedDeltaGpuType(GGMLType type);
+
 } // namespace hydroxl
 } // namespace agr

@@ -484,10 +484,10 @@ add_library(agr_hydroxl STATIC
 )
 
 if(AGR_USE_METAL)
-    target_sources(agr_hydroxl PRIVATE src/hydroxl/MetalTensorOps.mm)
-    set_source_files_properties(src/hydroxl/MetalTensorOps.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_sources(agr_hydroxl PRIVATE src/hydroxl/MetalTensorOps.mm src/hydroxl/GatedDeltaMetal.mm)
+    set_source_files_properties(src/hydroxl/MetalTensorOps.mm src/hydroxl/GatedDeltaMetal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 else()
-    target_sources(agr_hydroxl PRIVATE src/hydroxl/MetalTensorOpsStub.cpp)
+    target_sources(agr_hydroxl PRIVATE src/hydroxl/MetalTensorOpsStub.cpp src/hydroxl/GatedDeltaMetalStub.cpp)
 endif()
 
 target_include_directories(agr_hydroxl PUBLIC

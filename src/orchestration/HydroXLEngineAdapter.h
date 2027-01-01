@@ -11,6 +11,7 @@
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLSampler.h"
 #include "hydroxl/VulkanTensorOps.h"
+#include "hydroxl/GatedDeltaMetal.h"
 #include "hydroxl/MetalTensorOps.h"
 
 #include <memory>
@@ -148,6 +149,8 @@ public:
     const agr::ModelExecutionFeasibility& feasibility() const { return feasibility_; }
 
 private:
+    bool initialize_delta(uint32_t max_seq, std::string& error);
+    bool run_delta(const InferenceRequest& req, StreamCallback cb, InferenceResult& res);
     bool forward_token(uint32_t token_id, uint32_t pos, std::vector<float>& logits,
                        std::string& err, bool compute_logits = true,
                        uint32_t* greedy_token_out = nullptr,
@@ -163,6 +166,7 @@ private:
     std::unique_ptr<hydroxl::HydroXLTokenizer>   tokenizer_;
     std::unique_ptr<hydroxl::HydroXLKVCache>     kv_cache_;
     hydroxl::MetalTensorOps                      metal_ops_;
+    std::unique_ptr<hydroxl::GatedDeltaMetal>    delta_;      ///< Runs Gated DeltaNet hybrids instead of metal_ops_
     agr::ModelExecutionFeasibility               feasibility_;
     agr::SystemMemorySnapshot                    init_mem_snap_;
 

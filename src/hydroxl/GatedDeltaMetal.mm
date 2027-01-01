@@ -1,0 +1,1333 @@
+// src/hydroxl/GatedDeltaMetal.mm
+#include "hydroxl/GatedDeltaMetal.h"
+
+#include "hydroxl/ArchRegistry.h"
+#include "hydroxl/ExpertCache.h"
+#include "hydroxl/HydroXLOps.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <numeric>
+
+namespace agr {
+namespace hydroxl {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+double msSince(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+/// Parameters of every kernel; each uses the fields it names. Layout shared with the shader.
+struct Args {
+    uint32_t rows = 0, cols = 0, batch = 1, add = 0;
+    uint64_t row_bytes = 0, row_bytes2 = 0;
+    uint32_t dim = 0, heads = 0, kheads = 0, width = 0;
+    uint32_t pos = 0, used = 0, in_stride = 0, out_stride = 0;
+    float    eps = 0, scale = 1;
+    uint32_t flag = 0, gated = 0;
+};
+
+/// One expert applied to one token. Layout shared with the shader.
+struct Pair {
+    uint64_t gate = 0, up = 0, down = 0;  ///< GPU addresses
+    float    weight = 0;
+    uint32_t token = 0;
+};
+
+const char* const kSource = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct Args {
+    uint rows, cols, batch, add;
+    ulong row_bytes, row_bytes2;
+    uint dim, heads, kheads, width;
+    uint pos, used, in_stride, out_stride;
+    float eps, scale;
+    uint flag, gated;
+};
+struct Pair { ulong gate, up, down; float weight; uint token; };
+
+// GGML type ids of the weights a pipeline is built for.
+constant short TY  [[function_constant(0)]];
+constant short TY2 [[function_constant(1)]];
+enum { F32 = 0, F16 = 1, Q4_0 = 2, Q4_1 = 3, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q6_K = 14 };
+
+inline float silu(float x)    { return x / (1.0f + exp(-x)); }
+inline float sigmoid_(float x) { return 1.0f / (1.0f + exp(-x)); }
+inline float softplus(float x) {
+    if (x > 20.0f) return x;
+    const float e = exp(x);
+    return e < 0.01f ? e * (1.0f - e * (0.5f - e * 0.33333333f)) : log(1.0f + e);
+}
+
+// Adds this lane's share of (row i of w) . x to s[i]. Every lane of one simdgroup takes part.
+
+template <short NR>
+inline void acc_block32(short ty, device const uchar* w, thread const ulong* off, device const float* x, uint cols,
+                        ushort lane, thread float* s) {
+    const bool five = ty == Q5_0 || ty == Q5_1, offset = ty == Q4_1 || ty == Q5_1;
+    const ushort bytes = ty == Q4_0 ? 18 : ty == Q4_1 ? 20 : ty == Q5_0 ? 22 : 24;
+    const uint blocks = cols / 32;
+    const ushort half_ = (lane & 1) * 8;
+    float y[16];
+    for (uint b = lane / 2; b < blocks; b += 16) {
+        device const float* yb = x + b * 32 + half_;
+        float sum = 0.0f;
+        for (ushort i = 0; i < 8; i += 2) {
+            sum += yb[i] + yb[i + 1] + yb[i + 16] + yb[i + 17];
+            y[i]     = yb[i];
+            y[i + 1] = yb[i + 1] * (1.0f / 256.0f);
+            y[i + 8] = yb[i + 16] * (1.0f / 16.0f);
+            y[i + 9] = yb[i + 17] * (1.0f / 4096.0f);
+        }
+        for (short r = 0; r < NR; ++r) {
+            device const uchar* p = w + off[r] + b * bytes;
+            device const half* head = (device const half*)p;
+            device const ushort* q = (device const ushort*)(p + bytes - 16 + half_);
+            float4 a = 0.0f;
+            if (five) {
+                device const ushort* h = (device const ushort*)(p + (offset ? 4 : 2));
+                const uint high = uint(h[0]) | (uint(h[1]) << 16);
+                for (ushort i = 0; i < 8; i += 2) {
+                    const uint v = q[i / 2];
+                    a[0] += y[i]     * float((v & 0x000F) | (((high >> (i + half_)) & 1) << 4));
+                    a[1] += y[i + 1] * float((v & 0x0F00) | (((high >> (i + half_ + 1)) & 1) << 12));
+                    a[2] += y[i + 8] * float((v & 0x00F0) | (((high >> (i + half_ + 16)) & 1) << 8));
+                    a[3] += y[i + 9] * float((v & 0xF000) | (((high >> (i + half_ + 17)) & 1) << 16));
+                }
+            } else {
+                for (ushort i = 0; i < 8; i += 2) {
+                    const ushort v = q[i / 2];
+                    a[0] += y[i]     * (v & 0x000F);
+                    a[1] += y[i + 1] * (v & 0x0F00);
+                    a[2] += y[i + 8] * (v & 0x00F0);
+                    a[3] += y[i + 9] * (v & 0xF000);
+                }
+            }
+            const float total = a[0] + a[1] + a[2] + a[3];
+            s[r] += offset ? float(head[0]) * total + float(head[1]) * sum
+                           : float(head[0]) * (total - sum * (five ? 16.0f : 8.0f));
+        }
+    }
+}
+
+template <short NR>
+inline void acc_q8_0(device const uchar* w, thread const ulong* off, device const float* x, uint cols, ushort lane,
+                     thread float* s) {
+    const ushort at = (lane & 3) * 8;
+    for (uint b = lane / 4; b < cols / 32; b += 8) {
+        device const float* y = x + b * 32 + at;
+        const float4 y0 = float4(y[0], y[1], y[2], y[3]), y1 = float4(y[4], y[5], y[6], y[7]);
+        for (short r = 0; r < NR; ++r) {
+            device const uchar* p = w + off[r] + b * 34;
+            device const char* q = (device const char*)(p + 2 + at);
+            s[r] += float(*(device const half*)p) *
+                    (dot(y0, float4(q[0], q[1], q[2], q[3])) + dot(y1, float4(q[4], q[5], q[6], q[7])));
+        }
+    }
+}
+
+template <short NR>
+inline void acc_q6_K(device const uchar* w, thread const ulong* off, device const float* x, uint cols, ushort lane,
+                     thread float* s) {
+    const ushort tid = lane / 2, part = tid / 8, l0 = 4 * (tid % 8);
+    const ushort scale_at = 8 * part + l0 / 16;
+    for (uint b = lane & 1; b < cols / 256; b += 2) {
+        device const float* y = x + b * 256 + 128 * part + l0;
+        for (short r = 0; r < NR; ++r) {
+            device const uchar* p = w + off[r] + b * 210;
+            device const uchar* q1 = p + 64 * part + l0;
+            device const uchar* q2 = q1 + 32;
+            device const uchar* qh = p + 128 + 32 * part + l0;
+            device const char* sc = (device const char*)(p + 192) + scale_at;
+            float4 a = 0.0f;
+            for (ushort l = 0; l < 4; ++l) {
+                a[0] += y[l]      * (float((q1[l] & 0xF) | ((qh[l] & 0x03) << 4)) - 32.0f);
+                a[1] += y[l + 32] * (float((q2[l] & 0xF) | ((qh[l] & 0x0C) << 2)) - 32.0f);
+                a[2] += y[l + 64] * (float((q1[l] >> 4) | (qh[l] & 0x30)) - 32.0f);
+                a[3] += y[l + 96] * (float((q2[l] >> 4) | ((qh[l] & 0xC0) >> 2)) - 32.0f);
+            }
+            s[r] += float(*(device const half*)(p + 208)) * dot(a, float4(sc[0], sc[2], sc[4], sc[6]));
+        }
+    }
+}
+
+template <short NR>
+inline void acc(short ty, device const uchar* w, thread const ulong* off, device const float* x, uint cols, ushort lane,
+                thread float* s) {
+    if (ty == F32) {
+        for (uint i = lane; i < cols / 4; i += 32) {
+            const float4 y = float4(x[4 * i], x[4 * i + 1], x[4 * i + 2], x[4 * i + 3]);
+            for (short r = 0; r < NR; ++r) s[r] += dot(y, ((device const float4*)(w + off[r]))[i]);
+        }
+    } else if (ty == F16) {
+        for (uint i = lane; i < cols / 4; i += 32) {
+            const float4 y = float4(x[4 * i], x[4 * i + 1], x[4 * i + 2], x[4 * i + 3]);
+            for (short r = 0; r < NR; ++r) s[r] += dot(y, float4(((device const half4*)(w + off[r]))[i]));
+        }
+    } else if (ty == Q8_0) {
+        acc_q8_0<NR>(w, off, x, cols, lane, s);
+    } else if (ty == Q6_K) {
+        acc_q6_K<NR>(w, off, x, cols, lane, s);
+    } else {
+        acc_block32<NR>(ty, w, off, x, cols, lane, s);
+    }
+}
+
+#define ROWS 4
+inline void row_offsets(uint r0, uint rows, ulong row_bytes, thread ulong* off) {
+    for (short i = 0; i < ROWS; ++i) off[i] = min(r0 + uint(i), rows - 1) * row_bytes;
+}
+
+// y[t] = W x[t], or y[t] += W x[t]
+kernel void matvec(constant Args& a [[buffer(0)]], device const uchar* w [[buffer(1)]], device const float* x [[buffer(2)]],
+                   device float* y [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
+                   ushort sg [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                   ushort lane [[thread_index_in_simdgroup]]) {
+    const uint r0 = (tg.x * nsg + sg) * ROWS;
+    if (r0 >= a.rows) return;
+    ulong off[ROWS];
+    float s[ROWS] = {0};
+    row_offsets(r0, a.rows, a.row_bytes, off);
+    acc<ROWS>(TY, w, off, x + tg.y * a.cols, a.cols, lane, s);
+    device float* out = y + tg.y * a.rows;
+    for (short i = 0; i < ROWS; ++i) {
+        const float v = simd_sum(s[i]);
+        if (lane == 0 && r0 + i < a.rows) out[r0 + i] = a.add ? out[r0 + i] + v : v;
+    }
+}
+
+kernel void rmsnorm(constant Args& a [[buffer(0)]], device const float* x [[buffer(1)]], device const float* w [[buffer(2)]],
+                    device float* y [[buffer(3)]], uint t [[threadgroup_position_in_grid]],
+                    ushort lane [[thread_index_in_simdgroup]]) {
+    device const float4* in = (device const float4*)(x + t * a.cols);
+    device float4* out = (device float4*)(y + t * a.cols);
+    float s = 0.0f;
+    for (uint i = lane; i < a.cols / 4; i += 32) s += dot(in[i], in[i]);
+    const float k = 1.0f / sqrt(simd_sum(s) / float(a.cols) + a.eps);
+    for (uint i = lane; i < a.cols / 4; i += 32) out[i] = in[i] * k * ((device const float4*)w)[i];
+}
+
+// ---------------------------------------------------------------- Gated DeltaNet
+
+// Depthwise causal convolution over [state | new tokens], then SiLU. One thread per channel.
+kernel void gdn_conv(constant Args& a [[buffer(0)]], device const float* qkv [[buffer(1)]], device float* state [[buffer(2)]],
+                     device const float* k [[buffer(3)]], device float* out [[buffer(4)]], uint c [[thread_position_in_grid]]) {
+    float win[8];
+    const uint n = a.width, ch = a.cols;
+    for (uint j = 0; j + 1 < n; ++j) win[j] = state[j * ch + c];
+    for (uint t = 0; t < a.batch; ++t) {
+        win[n - 1] = qkv[t * ch + c];
+        float s = 0.0f;
+        for (uint j = 0; j < n; ++j) s += win[j] * k[c * n + j];
+        out[t * ch + c] = silu(s);
+        for (uint j = 0; j + 1 < n; ++j) win[j] = win[j + 1];
+    }
+    for (uint j = 0; j + 1 < n; ++j) state[j * ch + c] = win[j];
+}
+
+// L2-normalises every query and key head in place; the attention scale lands on the query.
+kernel void gdn_qk(constant Args& a [[buffer(0)]], device float* x [[buffer(1)]], uint2 tg [[threadgroup_position_in_grid]],
+                   ushort lane [[thread_index_in_simdgroup]]) {
+    device float* h = x + tg.y * a.cols + tg.x * a.dim;
+    float s = 0.0f;
+    for (uint i = lane; i < a.dim; i += 32) s += h[i] * h[i];
+    const float k = (tg.x < a.kheads ? a.scale : 1.0f) / max(sqrt(simd_sum(s)), a.eps);
+    for (uint i = lane; i < a.dim; i += 32) h[i] *= k;
+}
+
+// S <- S * decay;  S <- S + beta * (v - S k) k^T;  out <- S q. Rows of S are independent: one per simdgroup.
+kernel void gdn_delta(constant Args& a [[buffer(0)]], device const float* qkv [[buffer(1)]], device const float* ba [[buffer(2)]],
+                      device const float* rate [[buffer(3)]], device const float* bias [[buffer(4)]], device float* S [[buffer(5)]],
+                      device float* out [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+    const uint id = tg * nsg + sg, d = a.dim, h = id / d, r = id % d;
+    if (h >= a.heads) return;
+    const uint rep = a.heads / a.kheads, kh = h / rep, kd = a.kheads * d;
+    device float4* row = (device float4*)(S + id * d);
+    for (uint t = 0; t < a.batch; ++t) {
+        device const float* in = qkv + t * a.cols;
+        device const float4* q = (device const float4*)(in + kh * d);
+        device const float4* k = (device const float4*)(in + kd + kh * d);
+        device const float* b = ba + t * 2 * a.heads + kh * 2 * rep;
+        const float beta = sigmoid_(b[h % rep]);
+        const float decay = exp(softplus(b[rep + h % rep] + bias[h]) * rate[h]);
+        float s = 0.0f;
+        for (uint i = lane; i < d / 4; i += 32) s += dot(row[i], k[i]);
+        const float delta = beta * (in[2 * kd + id] - decay * simd_sum(s));
+        float o = 0.0f;
+        for (uint i = lane; i < d / 4; i += 32) {
+            const float4 v = row[i] * decay + delta * k[i];
+            row[i] = v;
+            o += dot(v, q[i]);
+        }
+        o = simd_sum(o);
+        if (lane == 0) out[t * a.heads * d + id] = o;
+    }
+}
+
+// Normalises every value head and multiplies it with SiLU(gate), in place.
+kernel void gdn_gate(constant Args& a [[buffer(0)]], device float* x [[buffer(1)]], device const float* w [[buffer(2)]],
+                     device const float* z [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+                     ushort lane [[thread_index_in_simdgroup]]) {
+    const uint at = (tg.y * a.heads + tg.x) * a.dim;
+    float s = 0.0f;
+    for (uint i = lane; i < a.dim; i += 32) s += x[at + i] * x[at + i];
+    const float k = 1.0f / sqrt(simd_sum(s) / float(a.dim) + a.eps);
+    for (uint i = lane; i < a.dim; i += 32) x[at + i] = x[at + i] * k * w[i] * silu(z[at + i]);
+}
+
+// ---------------------------------------------------------------- Gated attention
+
+// Normalises and rotates one head. in_stride is the distance between heads in the input.
+// Queries stay floats; keys go to the cache at position pos + t.
+kernel void attn_qk(constant Args& a [[buffer(0)]], device const float* x [[buffer(1)]], device const float* w [[buffer(2)]],
+                    device const float2* rot [[buffer(3)]], device float* q [[buffer(4)]], device half* cache [[buffer(5)]],
+                    threadgroup float* v [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                    ushort lane [[thread_index_in_simdgroup]]) {
+    device const float* in = x + (tg.y * a.heads + tg.x) * a.in_stride;
+    float s = 0.0f;
+    for (uint i = lane; i < a.dim; i += 32) s += in[i] * in[i];
+    const float k = 1.0f / sqrt(simd_sum(s) / float(a.dim) + a.eps);
+    for (uint i = lane; i < a.dim; i += 32) v[i] = in[i] * k * w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint half_ = a.width / 2;  // rotated pairs
+    device const float2* cs = rot + tg.y * half_;
+    for (uint i = lane; i < a.dim; i += 32) {
+        float o = v[i];
+        if (i < a.width) {
+            const bool paired = a.gated != 0;  // neighbours instead of halves
+            const uint p = paired ? i / 2 : i % half_;
+            const bool second = paired ? (i & 1) : i >= half_;
+            const uint other = paired ? (i ^ 1) : (second ? i - half_ : i + half_);
+            o = second ? v[other] * cs[p].y + v[i] * cs[p].x : v[i] * cs[p].x - v[other] * cs[p].y;
+        }
+        if (a.flag) cache[((a.pos + tg.y) * a.heads + tg.x) * a.dim + i] = half(o);
+        else q[(tg.y * a.heads + tg.x) * a.dim + i] = o;
+    }
+}
+
+kernel void attn_v(constant Args& a [[buffer(0)]], device const float* x [[buffer(1)]], device half* cache [[buffer(2)]],
+                   uint i [[thread_position_in_grid]]) {
+    cache[a.pos * a.cols + i] = half(x[i]);
+}
+
+// score[t][head][p] = scale * q . k[p]. One simdgroup per position.
+kernel void attn_score(constant Args& a [[buffer(0)]], device const float* q [[buffer(1)]], device const half* k [[buffer(2)]],
+                       device float* score [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
+                       ushort sg [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+    const uint p = tg.x * nsg + sg, h = tg.y, t = tg.z;
+    if (p > a.pos + t) return;
+    device const float4* qh = (device const float4*)(q + (t * a.heads + h) * a.dim);
+    device const half4* kh = (device const half4*)(k + (p * a.kheads + h / (a.heads / a.kheads)) * a.dim);
+    float s = 0.0f;
+    for (uint i = lane; i < a.dim / 4; i += 32) s += dot(qh[i], float4(kh[i]));
+    s = simd_sum(s) * a.scale;
+    if (lane == 0) score[(t * a.heads + h) * a.out_stride + p] = s;
+}
+
+kernel void attn_softmax(constant Args& a [[buffer(0)]], device float* score [[buffer(1)]],
+                         uint2 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    device float* s = score + (tg.y * a.heads + tg.x) * a.out_stride;
+    const uint n = a.pos + tg.y + 1;
+    float top = -INFINITY, sum = 0.0f;
+    for (uint i = lane; i < n; i += 32) top = max(top, s[i]);
+    top = simd_max(top);
+    for (uint i = lane; i < n; i += 32) { s[i] = exp(s[i] - top); sum += s[i]; }
+    const float k = 1.0f / simd_sum(sum);
+    for (uint i = lane; i < n; i += 32) s[i] *= k;
+}
+
+// out = sigmoid(gate) * sum_p score[p] v[p]. One thread per four outputs.
+kernel void attn_mix(constant Args& a [[buffer(0)]], device const float* score [[buffer(1)]], device const half* v [[buffer(2)]],
+                     device const float* qg [[buffer(3)]], device float* out [[buffer(4)]], uint3 id [[thread_position_in_grid]]) {
+    const uint i = id.x, h = id.y, t = id.z, n = a.pos + t + 1, kh = h / (a.heads / a.kheads);
+    device const float* s = score + (t * a.heads + h) * a.out_stride;
+    float4 o = 0.0f;
+    for (uint p = 0; p < n; ++p) o += s[p] * float4(((device const half4*)(v + (p * a.kheads + kh) * a.dim))[i]);
+    device const float4* g = (device const float4*)(qg + ((t * a.heads + h) * 2 + 1) * a.dim);
+    ((device float4*)(out + (t * a.heads + h) * a.dim))[i] = o / (1.0f + exp(-g[i]));
+}
+
+// ---------------------------------------------------------------- Experts
+
+// hidden[pair] = SiLU(gate x) * (up x)
+kernel void expert_in(constant Args& a [[buffer(0)]], device const Pair* pairs [[buffer(1)]], device const float* x [[buffer(2)]],
+                      device float* y [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+    const uint r0 = (tg.x * nsg + sg) * ROWS;
+    if (r0 >= a.rows) return;
+    device const Pair& p = pairs[tg.y];
+    device const float* in = x + p.token * a.cols;
+    ulong off[ROWS];
+    float g[ROWS] = {0}, u[ROWS] = {0};
+    row_offsets(r0, a.rows, a.row_bytes, off);
+    acc<ROWS>(TY, reinterpret_cast<device const uchar*>(p.gate), off, in, a.cols, lane, g);
+    row_offsets(r0, a.rows, a.row_bytes2, off);
+    acc<ROWS>(TY2, reinterpret_cast<device const uchar*>(p.up), off, in, a.cols, lane, u);
+    for (short i = 0; i < ROWS; ++i) {
+        const float gs = simd_sum(g[i]), us = simd_sum(u[i]);
+        if (lane == 0 && r0 + i < a.rows) y[tg.y * a.rows + r0 + i] = silu(gs) * us;
+    }
+}
+
+// y[t] = sum over t's experts of weight * (down hidden[pair]). Pairs are ordered by token.
+kernel void expert_out(constant Args& a [[buffer(0)]], device const Pair* pairs [[buffer(1)]], device const float* x [[buffer(2)]],
+                       device float* y [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]],
+                       ushort sg [[simdgroup_index_in_threadgroup]], ushort nsg [[simdgroups_per_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+    const uint r0 = (tg.x * nsg + sg) * ROWS;
+    if (r0 >= a.rows) return;
+    ulong off[ROWS];
+    float total[ROWS] = {0};
+    row_offsets(r0, a.rows, a.row_bytes, off);
+    for (uint e = tg.y * a.used; e < (tg.y + 1) * a.used; ++e) {
+        float s[ROWS] = {0};
+        acc<ROWS>(TY, reinterpret_cast<device const uchar*>(pairs[e].down), off, x + e * a.cols, a.cols, lane, s);
+        for (short i = 0; i < ROWS; ++i) total[i] += pairs[e].weight * s[i];
+    }
+    for (short i = 0; i < ROWS; ++i) {
+        const float v = simd_sum(total[i]);
+        if (lane == 0 && r0 + i < a.rows) y[tg.y * a.rows + r0 + i] = v;
+    }
+}
+
+// h += experts + sigmoid(gate . x) * shared
+kernel void ffn_add(constant Args& a [[buffer(0)]], device float* h [[buffer(1)]], device const float* experts [[buffer(2)]],
+                    device const float* shared [[buffer(3)]], device const float* gate [[buffer(4)]], device const float* x [[buffer(5)]],
+                    uint t [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint at = t * a.cols / 4;
+    float k = 0.0f;
+    if (a.gated == 2) {
+        for (uint i = lane; i < a.cols / 4; i += 32) k += dot(((device const float4*)gate)[i], ((device const float4*)x)[at + i]);
+        k = sigmoid_(simd_sum(k));
+    } else if (a.gated == 1) {
+        k = 1.0f;
+    }
+    for (uint i = lane; i < a.cols / 4; i += 32) {
+        float4 v = ((device const float4*)experts)[at + i];
+        if (a.gated) v += k * ((device const float4*)shared)[at + i];
+        ((device float4*)h)[at + i] += v;
+    }
+}
+
+// ---------------------------------------------------------------- Signalling with the CPU
+
+kernel void copy(device const float* x [[buffer(0)]], device float* y [[buffer(1)]], uint i [[thread_position_in_grid]]) { y[i] = x[i]; }
+)METAL";
+
+// Needs Metal 3.2. System-wide coherence has no public documentation; MLX relies on the same mechanism. Every wait
+// is bounded, and a wait that gives up is reported, so a system without it fails visibly.
+const char* const kSignalSource = R"METAL(
+#pragma METAL internals : enable
+#ifndef __METAL_MEMORY_SCOPE_SYSTEM__
+#define __METAL_MEMORY_SCOPE_SYSTEM__ 3
+namespace metal { constexpr constant metal::thread_scope thread_scope_system = static_cast<thread_scope>(__METAL_MEMORY_SCOPE_SYSTEM__); }
+#endif
+#include <metal_atomic>
+#include <metal_stdlib>
+using namespace metal;
+#define FENCE atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_system)
+
+// Makes x visible to the CPU.
+kernel void share(device const float* x [[buffer(0)]], volatile coherent(system) device float* y [[buffer(1)]],
+                  uint i [[thread_position_in_grid]]) {
+    y[i] = x[i];
+    FENCE;
+}
+// mail[0]: GPU -> CPU, mail[32]: CPU -> GPU, mail[64]: waits that gave up
+kernel void signal(volatile coherent(system) device uint* mail [[buffer(0)]], constant uint& v [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    FENCE;
+    mail[0] = v;
+    FENCE;
+}
+kernel void wait(volatile coherent(system) device uint* mail [[buffer(0)]], constant uint2& v [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    for (uint n = 0; n < v.y; ++n) {
+        FENCE;
+        if (mail[32] >= v.x) return;
+    }
+    mail[64] = v.x;
+    FENCE;
+}
+)METAL";
+
+constexpr uint32_t kTile = 32;
+constexpr uint32_t kAhead = 2;             ///< Layers ahead whose experts are guessed
+constexpr uint32_t kRowsPerGroup = 4;
+constexpr uint32_t kGiveUp = UINT32_MAX;
+constexpr uint32_t kWaitLoops = 1u << 24;
+constexpr double   kCpuWaitMs = 5000.0;
+
+inline void spinPause() {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+struct Ref {
+    id<MTLBuffer> buf = nil;
+    NSUInteger    off = 0;
+};
+struct Weight {
+    Ref      at;
+    uint32_t rows = 0, cols = 0;
+    uint64_t row_bytes = 0;
+    GGMLType type = GGMLType::F32;
+};
+
+} // namespace
+
+struct GatedDeltaMetal::Impl {
+    struct Layer {
+        Ref attn_norm, ffn_norm, q_norm, k_norm, conv, rate, bias, head_norm, shexp_gate_inp;
+        Weight q, k, v, out;              ///< Attention
+        Weight qkv, gate, ba;             ///< Gated DeltaNet (with `out`)
+        Weight router, router_q8;
+        Weight sh_gate, sh_up, sh_down;
+        Ref conv_state, memory, keys, values;
+        GGMLType e_gate = GGMLType::F32, e_up = GGMLType::F32, e_down = GGMLType::F32;
+        uint64_t e_gate_row = 0, e_up_row = 0, e_down_row = 0;
+    };
+    struct ArenaChunk {
+        uint32_t number;
+        const uint8_t* base;
+        size_t bytes;
+        uint64_t address;
+        id<MTLBuffer> buf;
+    };
+    /// An encoder plus what is needed to fill it.
+    struct Pass {
+        id<MTLCommandBuffer> cb = nil;
+        id<MTLComputeCommandEncoder> enc = nil;
+        uint64_t dispatches = 0;
+    };
+
+    id<MTLDevice> dev = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLLibrary> lib = nil, signal_lib = nil;
+    id<NSObject> residency = nil;         ///< MTLResidencySet, macOS 15+
+    std::map<std::string, id<MTLComputePipelineState>> pipes;
+    id<MTLBuffer> weights = nil, state = nil, work = nil, shared = nil, mail = nil;
+    NSUInteger weights_used = 0;
+
+    HydroXLModel* model = nullptr;
+    ExpertCache* cache = nullptr;
+    ModelHParams hp;
+    std::vector<Layer> layers;
+    Ref output_norm;
+    Weight head;
+    std::vector<ArenaChunk> arena;        ///< Sorted by base
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> held;  ///< Pinned experts by layer
+
+    // Regions of `work` (GPU only) and `shared` (also used by the CPU)
+    NSUInteger w_x = 0, w_x2 = 0, w_xn = 0, w_a = 0, w_b = 0, w_c = 0, w_d = 0, w_e = 0, w_router = 0, w_next = 0, w_hidden = 0,
+               w_moe = 0, w_sh = 0, w_shh = 0, w_score = 0;
+    NSUInteger s_h = 0, s_rot = 0, s_logits = 0, s_scores = 0, s_pairs = 0, s_shpair = 0;
+    NSUInteger scores_stride = 0, pairs_stride = 0;
+    uint32_t max_seq = 0, next_pos = 0, serial = 0, predict_width = 0;
+    bool signalling = false, can_signal = false;
+    Stats st;
+    std::vector<float> probs;
+    std::vector<uint32_t> order, ids, order2;
+    std::vector<ExpertWeights> got;
+
+    ~Impl() {
+        if (cache) cache->setChunkHooks(nullptr, nullptr);
+    }
+
+    // ------------------------------------------------------------ set-up
+
+    id<MTLComputePipelineState> pipe(const char* name, GGMLType a = GGMLType::F32, GGMLType b = GGMLType::F32) {
+        const std::string key = std::string(name) + ":" + std::to_string(static_cast<uint32_t>(a)) + ":" + std::to_string(static_cast<uint32_t>(b));
+        const auto it = pipes.find(key);
+        if (it != pipes.end()) return it->second;
+        MTLFunctionConstantValues* c = [MTLFunctionConstantValues new];
+        const short ta = static_cast<short>(a), tb = static_cast<short>(b);
+        [c setConstantValue:&ta type:MTLDataTypeShort atIndex:0];
+        [c setConstantValue:&tb type:MTLDataTypeShort atIndex:1];
+        NSError* e = nil;
+        NSString* n = [NSString stringWithUTF8String:name];
+        id<MTLFunction> f = [lib newFunctionWithName:n constantValues:c error:&e];
+        if (!f && signal_lib) f = [signal_lib newFunctionWithName:n];
+        id<MTLComputePipelineState> p = f ? [dev newComputePipelineStateWithFunction:f error:&e] : nil;
+        pipes[key] = p;
+        return p;
+    }
+
+    Ref place(const void* data, size_t bytes) {
+        Ref r{weights, weights_used};
+        if (data) std::memcpy(static_cast<uint8_t*>(weights.contents) + weights_used, data, bytes);
+        weights_used += (bytes + 255) / 256 * 256;
+        return r;
+    }
+    Ref place(const std::vector<float>& v) { return place(v.data(), v.size() * sizeof(float)); }
+
+    static size_t sizeOf(const std::vector<float>& f32, const QuantTensorView& v) {
+        return (v.isValid() ? v.n_bytes : f32.size() * sizeof(float)) + 256;
+    }
+    Weight placeWeight(const std::vector<float>& f32, const QuantTensorView& v, uint32_t rows, uint32_t cols) {
+        Weight w;
+        w.rows = rows;
+        w.cols = cols;
+        if (v.isValid()) {
+            w.type = v.type;
+            w.row_bytes = v.row_bytes;
+            w.at = place(v.sliceData(0), static_cast<size_t>(v.row_bytes) * rows);
+        } else if (!f32.empty()) {
+            w.row_bytes = cols * sizeof(float);
+            w.at = place(f32);
+        }
+        return w;
+    }
+
+    bool init(HydroXLModel& m, uint32_t ctx, uint64_t budget, std::string& error);
+
+    // ------------------------------------------------------------ encoding
+
+    Pass begin() {
+        Pass p;
+        p.cb = [queue commandBuffer];
+        p.enc = [p.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if (!residency) for (const auto& c : arena) [p.enc useResource:c.buf usage:MTLResourceUsageRead];
+        ++st.command_buffers;
+        return p;
+    }
+    static void barrier(Pass& p) { [p.enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+    static void bind(Pass& p, std::initializer_list<Ref> refs, NSUInteger first = 1) {
+        for (const Ref& r : refs) {
+            if (r.buf) [p.enc setBuffer:r.buf offset:r.off atIndex:first];
+            ++first;
+        }
+    }
+    void start(Pass& p, const char* name, const Args& a, GGMLType ty = GGMLType::F32, GGMLType ty2 = GGMLType::F32) {
+        [p.enc setComputePipelineState:pipe(name, ty, ty2)];
+        [p.enc setBytes:&a length:sizeof(a) atIndex:0];
+        ++p.dispatches;
+    }
+    static void groups(Pass& p, NSUInteger x, NSUInteger y, NSUInteger z, NSUInteger simdgroups = 1) {
+        [p.enc dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(32 * simdgroups, 1, 1)];
+    }
+    static void threads(Pass& p, NSUInteger x, NSUInteger y, NSUInteger z, NSUInteger group) {
+        [p.enc dispatchThreads:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(std::min(group, x), 1, 1)];
+    }
+    static NSUInteger rowGroups(uint32_t rows) { return (rows + kRowsPerGroup * 4 - 1) / (kRowsPerGroup * 4); }
+
+    Ref W(NSUInteger off) const { return {work, off}; }
+    Ref S(NSUInteger off) const { return {shared, off}; }
+
+    void mul(Pass& p, const Weight& w, Ref x, Ref y, uint32_t batch, bool add = false) {
+        Args a;
+        a.rows = w.rows;
+        a.cols = w.cols;
+        a.batch = batch;
+        a.add = add;
+        a.row_bytes = w.row_bytes;
+        start(p, "matvec", a, w.type);
+        bind(p, {w.at, x, y});
+        groups(p, rowGroups(w.rows), batch, 1, 4);
+    }
+    void norm(Pass& p, Ref x, Ref w, Ref y, uint32_t batch) {
+        Args a;
+        a.cols = hp.n_embd;
+        a.eps = hp.rms_norm_eps;
+        start(p, "rmsnorm", a);
+        bind(p, {x, w, y});
+        groups(p, batch, 1, 1);
+    }
+
+    /// How many of the following layers' experts are guessed during layer l.
+    uint32_t guessed(uint32_t l) const { return layers[l].router_q8.rows ? std::min(kAhead, hp.n_layers - 1 - l) : 0; }
+    void guess(uint32_t l, const float* scores, uint32_t T, uint32_t width);
+    void encodeDelta(Pass& p, const Layer& L, uint32_t T);
+    void encodeAttention(Pass& p, const Layer& L, uint32_t T, uint32_t pos);
+    void encodeFront(Pass& p, uint32_t l, uint32_t T, uint32_t pos);
+    void encodeBack(Pass& p, uint32_t l, uint32_t T);
+    void encodeHead(Pass& p, uint32_t T);
+
+    // ------------------------------------------------------------ CPU side
+
+    uint64_t address(const uint8_t* p) const {
+        auto it = std::upper_bound(arena.begin(), arena.end(), p, [](const uint8_t* x, const ArenaChunk& c) { return x < c.base; });
+        --it;
+        return it->address + static_cast<uint64_t>(p - it->base);
+    }
+    bool serve(uint32_t l, uint32_t T, std::string& error);
+    void releaseHeld() {
+        for (auto& h : held) if (!h.second.empty()) cache->release(h.first, h.second.data(), static_cast<uint32_t>(h.second.size()));
+        held.clear();
+    }
+    bool finish(Pass& p, std::string& error) {
+        [p.cb waitUntilCompleted];
+        st.gpu_ms += (p.cb.GPUEndTime - p.cb.GPUStartTime) * 1000.0;
+        st.dispatches += p.dispatches;
+        if (p.cb.status == MTLCommandBufferStatusCompleted) return true;
+        error = std::string("The GPU reported an error: ") + (p.cb.error ? p.cb.error.localizedDescription.UTF8String : "unknown");
+        return false;
+    }
+    bool runSplit(uint32_t T, uint32_t pos, bool logits, std::string& error);
+    bool runSignalled(uint32_t pos, bool logits, std::string& error);
+    bool run(const uint32_t* tokens, uint32_t count, uint32_t pos, std::vector<float>& logits, bool want, std::string& error);
+    uint32_t tile() const {
+        // Experts of one layer are pinned together.
+        return std::max(1u, std::min(kTile, cache->capacity() / std::max(1u, 2 * hp.n_experts_used)));
+    }
+};
+
+bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget, std::string& error) {
+    dev = MTLCreateSystemDefaultDevice();
+    if (!dev) {
+        error = "No Metal device";
+        return false;
+    }
+    model = &m;
+    hp = m.hparams();
+    max_seq = ctx;
+    const uint32_t E = hp.n_embd, T = kTile, D = hp.gdn_head_dim, N = hp.n_experts, K = std::min(hp.n_experts_used, N);
+    const uint32_t vd = hp.gdn_v_heads * D, channels = 2 * hp.gdn_k_heads * D + vd;
+    const uint32_t qd = hp.n_heads * hp.n_head_dim, kvd = hp.n_kv_heads * hp.n_head_dim;
+    if (const std::string gap = gpuGraphGap(hp, false, ctx); hp.graph != GraphKind::GATED_DELTA_HYBRID || !gap.empty()) {
+        error = "The GPU graph does not implement " + (gap.empty() ? "'" + hp.arch_name + "'" : gap);
+        return false;
+    }
+    std::vector<const QuantTensorView*> views{&m.lmHeadView()};
+    size_t bytes = sizeOf(m.lmHead(), m.lmHeadView()) + m.outputNorm().size() * 4 + 256;
+    for (uint32_t l = 0; l < hp.n_layers; ++l) {
+        const auto& w = m.layer(l);
+        for (const auto* v : {&w.attn_norm, &w.ffn_norm, &w.attn_q_norm, &w.attn_k_norm, &w.gdn_conv, &w.gdn_a, &w.gdn_dt, &w.gdn_norm,
+                              &w.ffn_gate_inp, &w.shexp_gate_inp}) bytes += v->size() * 4 + 256;
+        bytes += static_cast<size_t>(N) * E / 32 * 34 + 256;
+        const auto sized = [&](const std::vector<float>& f, const QuantTensorView& v) {
+            bytes += sizeOf(f, v);
+            views.push_back(&v);
+        };
+        if (hp.isRecurrentLayer(l)) {
+            sized(w.gdn_qkv, w.gdn_qkv_view); sized(w.gdn_gate, w.gdn_gate_view); sized(w.gdn_ba, w.gdn_ba_view); sized(w.gdn_out, w.gdn_out_view);
+        } else {
+            sized(w.attn_q, w.attn_q_view); sized(w.attn_k, w.attn_k_view); sized(w.attn_v, w.attn_v_view); sized(w.attn_out, w.attn_out_view);
+        }
+        if (hp.n_ff_shexp) { sized(w.shexp_gate, w.shexp_gate_view); sized(w.shexp_up, w.shexp_up_view); sized(w.shexp_down, w.shexp_down_view); }
+        views.push_back(&w.ffn_gate_exps_view); views.push_back(&w.ffn_up_exps_view); views.push_back(&w.ffn_down_exps_view);
+    }
+    for (const auto* v : views) {
+        if (v->isValid() && !gatedDeltaGpuType(v->type)) {
+            error = std::string("The GPU graph has no kernel for ") + toString(v->type) + " weights yet";
+            return false;
+        }
+    }
+
+    queue = [dev newCommandQueue];
+    NSError* e = nil;
+    MTLCompileOptions* opt = [MTLCompileOptions new];
+    if (@available(macOS 13.0, *)) opt.languageVersion = MTLLanguageVersion3_0;
+    lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kSource] options:opt error:&e];
+    if (!lib) {
+        error = std::string("Compiling the GPU kernels failed: ") + e.localizedDescription.UTF8String;
+        return false;
+    }
+    if (@available(macOS 15.0, *)) {
+        MTLCompileOptions* o2 = [MTLCompileOptions new];
+        o2.languageVersion = MTLLanguageVersion3_2;
+        signal_lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kSignalSource] options:o2 error:&e];
+        if ([dev supportsFamily:MTLGPUFamilyApple7] && signal_lib && pipe("share") && pipe("signal") && pipe("wait")) can_signal = true;
+        MTLResidencySetDescriptor* rd = [MTLResidencySetDescriptor new];
+        id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rd error:&e];
+        if (rs) {
+            [queue addResidencySet:rs];
+            residency = (id<NSObject>)rs;
+        }
+    }
+    signalling = can_signal && residency;
+
+    weights = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    NSUInteger state_bytes = 0;
+    const auto take = [](NSUInteger& at, size_t n) { const NSUInteger r = at; at += (n + 255) / 256 * 256; return r; };
+    layers.resize(hp.n_layers);
+    std::vector<NSUInteger> s1(hp.n_layers), s2(hp.n_layers);
+    for (uint32_t l = 0; l < hp.n_layers; ++l) {
+        const bool rec = hp.isRecurrentLayer(l);
+        s1[l] = take(state_bytes, rec ? size_t(hp.gdn_conv - 1) * channels * 4 : size_t(max_seq) * kvd * 2);
+        s2[l] = take(state_bytes, rec ? size_t(vd) * D * 4 : size_t(max_seq) * kvd * 2);
+    }
+    state = [dev newBufferWithLength:std::max<NSUInteger>(state_bytes, 256) options:MTLResourceStorageModeShared];
+
+    NSUInteger n = 0;
+    const size_t F = sizeof(float);
+    const size_t wide = std::max(channels, 2 * qd);
+    w_x = take(n, T * E * F); w_x2 = take(n, T * E * F); w_xn = take(n, kAhead * T * E * F);
+    w_a = take(n, T * wide * F); w_b = take(n, T * std::max(vd, std::max(qd, kvd)) * F); w_c = take(n, T * std::max(2 * hp.gdn_v_heads, kvd) * F);
+    w_d = take(n, T * wide * F); w_e = take(n, T * std::max(vd, qd) * F);
+    w_router = take(n, T * N * F); w_next = take(n, kAhead * T * N * F);
+    w_hidden = take(n, size_t(T) * K * hp.n_ff_exp * F); w_moe = take(n, T * E * F);
+    w_shh = take(n, T * std::max(1u, hp.n_ff_shexp) * F); w_sh = take(n, T * E * F);
+    w_score = take(n, size_t(T) * hp.n_heads * max_seq * F);
+    work = [dev newBufferWithLength:n options:MTLResourceStorageModePrivate];
+    n = 0;
+    s_h = take(n, T * E * F); s_rot = take(n, size_t(T) * hp.n_rope_dim * F); s_logits = take(n, size_t(hp.vocab_size) * F);
+    scores_stride = size_t(T) * N * (1 + kAhead) * F;
+    pairs_stride = (size_t(T) * K * sizeof(Pair) + 255) / 256 * 256;
+    s_scores = take(n, scores_stride * hp.n_layers); s_pairs = take(n, pairs_stride * hp.n_layers);
+    s_shpair = take(n, size_t(T) * hp.n_layers * sizeof(Pair));
+    shared = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+    mail = [dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
+    if (!weights || !state || !work || !shared || !mail) {
+        error = "Not enough GPU memory for the model's fixed weights and buffers";
+        return false;
+    }
+
+    if (!m.enableExpertPaging(budget, error)) return false;
+    cache = m.expertCache();
+    for (uint32_t l = 0; l < hp.n_layers; ++l) {
+        const auto& w = m.layer(l);
+        Layer& L = layers[l];
+        L.attn_norm = place(w.attn_norm);
+        L.ffn_norm = place(w.ffn_norm);
+        if (hp.isRecurrentLayer(l)) {
+            L.qkv = placeWeight(w.gdn_qkv, w.gdn_qkv_view, channels, E);
+            L.gate = placeWeight(w.gdn_gate, w.gdn_gate_view, vd, E);
+            L.ba = placeWeight(w.gdn_ba, w.gdn_ba_view, 2 * hp.gdn_v_heads, E);
+            L.out = placeWeight(w.gdn_out, w.gdn_out_view, E, vd);
+            L.conv = place(w.gdn_conv); L.rate = place(w.gdn_a); L.bias = place(w.gdn_dt); L.head_norm = place(w.gdn_norm);
+            L.conv_state = {state, s1[l]};
+            L.memory = {state, s2[l]};
+        } else {
+            L.q = placeWeight(w.attn_q, w.attn_q_view, 2 * qd, E);
+            L.k = placeWeight(w.attn_k, w.attn_k_view, kvd, E);
+            L.v = placeWeight(w.attn_v, w.attn_v_view, kvd, E);
+            L.out = placeWeight(w.attn_out, w.attn_out_view, E, qd);
+            L.q_norm = place(w.attn_q_norm);
+            L.k_norm = place(w.attn_k_norm);
+            L.keys = {state, s1[l]};
+            L.values = {state, s2[l]};
+        }
+        L.router = placeWeight(w.ffn_gate_inp, {}, N, E);
+        if (!w.router_q8.empty()) {
+            L.router_q8 = {place(w.router_q8.data(), w.router_q8.size()), N, E, uint64_t(E) / 32 * 34, GGMLType::Q8_0};
+        }
+        if (hp.n_ff_shexp) {
+            L.sh_gate = placeWeight(w.shexp_gate, w.shexp_gate_view, hp.n_ff_shexp, E);
+            L.sh_up = placeWeight(w.shexp_up, w.shexp_up_view, hp.n_ff_shexp, E);
+            L.sh_down = placeWeight(w.shexp_down, w.shexp_down_view, E, hp.n_ff_shexp);
+            if (hp.shexp_gated) L.shexp_gate_inp = place(w.shexp_gate_inp);
+            // The shared expert goes through the expert kernels as one more expert per token.
+            auto* sp = reinterpret_cast<Pair*>(static_cast<uint8_t*>(shared.contents) + s_shpair) + size_t(l) * T;
+            for (uint32_t t = 0; t < T; ++t) {
+                sp[t] = {weights.gpuAddress + L.sh_gate.at.off, weights.gpuAddress + L.sh_up.at.off, weights.gpuAddress + L.sh_down.at.off, 1.0f, t};
+            }
+        }
+        L.e_gate = w.ffn_gate_exps_view.type; L.e_up = w.ffn_up_exps_view.type; L.e_down = w.ffn_down_exps_view.type;
+        L.e_gate_row = w.ffn_gate_exps_view.row_bytes; L.e_up_row = w.ffn_up_exps_view.row_bytes; L.e_down_row = w.ffn_down_exps_view.row_bytes;
+    }
+    output_norm = place(m.outputNorm());
+    head = placeWeight(m.lmHead(), m.lmHeadView(), hp.vocab_size, E);
+    if (weights_used > weights.length) {
+        error = "Internal error: GPU weight buffer too small";
+        return false;
+    }
+
+    if (@available(macOS 15.0, *)) {
+        if (residency) {
+            id<MTLResidencySet> rs = (id<MTLResidencySet>)residency;
+            for (id<MTLBuffer> b : {weights, state, work, shared, mail}) [rs addAllocation:b];
+            [rs commit];
+        }
+    }
+    const bool hooked = cache->setChunkHooks(
+        [this](const ExpertCache::Chunk& c) {
+            id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:c.data length:c.bytes options:MTLResourceStorageModeShared deallocator:nil];
+            if (!b) return false;
+            if (@available(macOS 15.0, *)) {
+                if (residency) {
+                    [(id<MTLResidencySet>)residency addAllocation:b];
+                    [(id<MTLResidencySet>)residency commit];
+                }
+            }
+            const ArenaChunk a{c.id, c.data, c.bytes, b.gpuAddress, b};
+            arena.insert(std::upper_bound(arena.begin(), arena.end(), a, [](const ArenaChunk& x, const ArenaChunk& y) { return x.base < y.base; }), a);
+            return true;
+        },
+        [this](const ExpertCache::Chunk& c) {
+            const auto it = std::find_if(arena.begin(), arena.end(), [&](const ArenaChunk& a) { return a.number == c.id; });
+            if (it == arena.end()) return;
+            if (@available(macOS 15.0, *)) {
+                if (residency) {
+                    [(id<MTLResidencySet>)residency removeAllocation:it->buf];
+                    [(id<MTLResidencySet>)residency commit];
+                }
+            }
+            arena.erase(it);
+        });
+    if (!hooked) {
+        error = "The GPU cannot address the expert cache";
+        return false;
+    }
+
+    // Build every pipeline now: a missing kernel must fail here, not in the middle of a token.
+    for (const char* k : {"rmsnorm", "gdn_conv", "gdn_qk", "gdn_delta", "gdn_gate", "attn_qk", "attn_v", "attn_score", "attn_softmax",
+                          "attn_mix", "ffn_add", "copy"}) {
+        if (!pipe(k) || pipe(k).threadExecutionWidth != 32) {
+            error = std::string("GPU kernel '") + k + "' is not usable on " + dev.name.UTF8String;
+            return false;
+        }
+    }
+    for (const Layer& L : layers) {
+        for (const Weight* w : std::initializer_list<const Weight*>{&L.q, &L.k, &L.v, &L.out, &L.qkv, &L.gate, &L.ba, &L.router, &L.router_q8, &head}) {
+            if (w->rows && !pipe("matvec", w->type)) { error = std::string("No GPU matrix kernel for ") + toString(w->type); return false; }
+        }
+        bool ok = pipe("expert_in", L.e_gate, L.e_up) && pipe("expert_out", L.e_down);
+        if (hp.n_ff_shexp) ok = ok && pipe("expert_in", L.sh_gate.type, L.sh_up.type) && pipe("expert_out", L.sh_down.type);
+        if (!ok) { error = "No GPU expert kernel for this model's weight types"; return false; }
+    }
+    predict_width = std::min(N, K + std::max(1u, K / 5));
+    probs.resize(N);
+    order.resize(N);
+    order2.resize(N);
+    return true;
+}
+
+// ---------------------------------------------------------------- graph
+
+void GatedDeltaMetal::Impl::encodeDelta(Pass& p, const Layer& L, uint32_t T) {
+    const uint32_t D = hp.gdn_head_dim, hk = hp.gdn_k_heads, hv = hp.gdn_v_heads, channels = (2 * hk + hv) * D;
+    mul(p, L.qkv, W(w_x), W(w_a), T);
+    mul(p, L.gate, W(w_x), W(w_b), T);
+    mul(p, L.ba, W(w_x), W(w_c), T);
+    barrier(p);
+    Args a;
+    a.cols = channels;
+    a.batch = T;
+    a.width = hp.gdn_conv;
+    a.dim = D;
+    a.heads = hv;
+    a.kheads = hk;
+    a.eps = hp.rms_norm_eps;
+    a.scale = 1.0f / std::sqrt(static_cast<float>(D));
+    start(p, "gdn_conv", a);
+    bind(p, {W(w_a), L.conv_state, L.conv, W(w_d)});
+    threads(p, channels, 1, 1, 256);
+    barrier(p);
+    start(p, "gdn_qk", a);
+    bind(p, {W(w_d)});
+    groups(p, 2 * hk, T, 1);
+    barrier(p);
+    start(p, "gdn_delta", a);
+    bind(p, {W(w_d), W(w_c), L.rate, L.bias, L.memory, W(w_e)});
+    groups(p, (hv * D + 3) / 4, 1, 1, 4);
+    barrier(p);
+    start(p, "gdn_gate", a);
+    bind(p, {W(w_e), L.head_norm, W(w_b)});
+    groups(p, hv, T, 1);
+}
+
+void GatedDeltaMetal::Impl::encodeAttention(Pass& p, const Layer& L, uint32_t T, uint32_t pos) {
+    const uint32_t hd = hp.n_head_dim, nh = hp.n_heads, nkv = hp.n_kv_heads;
+    mul(p, L.q, W(w_x), W(w_a), T);
+    mul(p, L.k, W(w_x), W(w_b), T);
+    mul(p, L.v, W(w_x), W(w_c), T);
+    barrier(p);
+    Args a;
+    a.dim = hd;
+    a.width = hp.n_rope_dim;
+    a.pos = pos;
+    a.eps = hp.rms_norm_eps;
+    a.gated = hp.rope_type != RoPEType::NEOX;
+    const NSUInteger tg = (hd * sizeof(float) + 15) / 16 * 16;
+    a.heads = nh;
+    a.in_stride = 2 * hd;
+    start(p, "attn_qk", a);
+    bind(p, {W(w_a), L.q_norm, S(s_rot), W(w_d), L.keys});
+    [p.enc setThreadgroupMemoryLength:tg atIndex:0];
+    groups(p, nh, T, 1);
+    a.heads = nkv;
+    a.in_stride = hd;
+    a.flag = 1;
+    start(p, "attn_qk", a);
+    bind(p, {W(w_b), L.k_norm, S(s_rot), W(w_d), L.keys});
+    [p.enc setThreadgroupMemoryLength:tg atIndex:0];
+    groups(p, nkv, T, 1);
+    Args v;
+    v.pos = pos;
+    v.cols = nkv * hd;
+    start(p, "attn_v", v);
+    bind(p, {W(w_c), L.values});
+    threads(p, NSUInteger(T) * nkv * hd, 1, 1, 256);
+    barrier(p);
+    Args s;
+    s.dim = hd;
+    s.heads = nh;
+    s.kheads = nkv;
+    s.pos = pos;
+    s.out_stride = max_seq;
+    s.scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    start(p, "attn_score", s);
+    bind(p, {W(w_d), L.keys, W(w_score)});
+    groups(p, (pos + T + 3) / 4, nh, T, 4);
+    barrier(p);
+    start(p, "attn_softmax", s);
+    bind(p, {W(w_score)});
+    groups(p, nh, T, 1);
+    barrier(p);
+    start(p, "attn_mix", s);
+    bind(p, {W(w_score), L.values, W(w_a), W(w_e)});
+    threads(p, hd / 4, nh, T, 64);
+}
+
+/// Up to the router's scores, and a guess at the next layer's.
+void GatedDeltaMetal::Impl::encodeFront(Pass& p, uint32_t l, uint32_t T, uint32_t pos) {
+    const Layer& L = layers[l];
+    norm(p, S(s_h), L.attn_norm, W(w_x), T);
+    barrier(p);
+    if (hp.isRecurrentLayer(l)) encodeDelta(p, L, T);
+    else encodeAttention(p, L, T, pos);
+    barrier(p);
+    mul(p, L.out, W(w_e), S(s_h), T, true);
+    barrier(p);
+    const uint32_t guesses = guessed(l);
+    const NSUInteger x_step = NSUInteger(T) * hp.n_embd * sizeof(float), r_step = NSUInteger(T) * hp.n_experts * sizeof(float);
+    norm(p, S(s_h), L.ffn_norm, W(w_x2), T);
+    for (uint32_t d = 0; d < guesses; ++d) norm(p, S(s_h), layers[l + 1 + d].ffn_norm, W(w_xn + d * x_step), T);
+    barrier(p);
+    mul(p, L.router, W(w_x2), W(w_router), T);
+    for (uint32_t d = 0; d < guesses; ++d) mul(p, layers[l + 1 + d].router_q8, W(w_xn + d * x_step), W(w_next + d * r_step), T);
+    if (hp.n_ff_shexp) {
+        Args a;
+        a.rows = hp.n_ff_shexp;
+        a.cols = hp.n_embd;
+        a.row_bytes = L.sh_gate.row_bytes;
+        a.row_bytes2 = L.sh_up.row_bytes;
+        start(p, "expert_in", a, L.sh_gate.type, L.sh_up.type);
+        bind(p, {S(s_shpair + size_t(l) * kTile * sizeof(Pair)), W(w_x2), W(w_shh)});
+        groups(p, rowGroups(a.rows), T, 1, 4);
+    }
+    barrier(p);
+}
+
+void GatedDeltaMetal::Impl::encodeBack(Pass& p, uint32_t l, uint32_t T) {
+    const Layer& L = layers[l];
+    const uint32_t K = std::min(hp.n_experts_used, hp.n_experts);
+    const Ref pairs = S(s_pairs + l * pairs_stride);
+    Args a;
+    a.rows = hp.n_ff_exp;
+    a.cols = hp.n_embd;
+    a.row_bytes = L.e_gate_row;
+    a.row_bytes2 = L.e_up_row;
+    start(p, "expert_in", a, L.e_gate, L.e_up);
+    bind(p, {pairs, W(w_x2), W(w_hidden)});
+    groups(p, rowGroups(a.rows), NSUInteger(T) * K, 1, 4);
+    if (hp.n_ff_shexp) {
+        Args b;
+        b.rows = hp.n_embd;
+        b.cols = hp.n_ff_shexp;
+        b.used = 1;
+        b.row_bytes = L.sh_down.row_bytes;
+        start(p, "expert_out", b, L.sh_down.type);
+        bind(p, {S(s_shpair + size_t(l) * kTile * sizeof(Pair)), W(w_shh), W(w_sh)});
+        groups(p, rowGroups(b.rows), T, 1, 4);
+    }
+    barrier(p);
+    Args o;
+    o.rows = hp.n_embd;
+    o.cols = hp.n_ff_exp;
+    o.used = K;
+    o.row_bytes = L.e_down_row;
+    start(p, "expert_out", o, L.e_down);
+    bind(p, {pairs, W(w_hidden), W(w_moe)});
+    groups(p, rowGroups(o.rows), T, 1, 4);
+    barrier(p);
+    Args f;
+    f.cols = hp.n_embd;
+    f.gated = hp.n_ff_shexp ? (hp.shexp_gated ? 2 : 1) : 0;
+    start(p, "ffn_add", f);
+    bind(p, {S(s_h), W(w_moe), W(w_sh), f.gated == 2 ? L.shexp_gate_inp : S(s_h), W(w_x2)});
+    groups(p, T, 1, 1);
+    barrier(p);
+}
+
+void GatedDeltaMetal::Impl::encodeHead(Pass& p, uint32_t T) {
+    norm(p, S(s_h + size_t(T - 1) * hp.n_embd * sizeof(float)), output_norm, W(w_x), 1);
+    barrier(p);
+    mul(p, head, W(w_x), S(s_logits), 1);
+}
+
+// ---------------------------------------------------------------- CPU side
+
+/// Starts reading the experts layer l will probably select, given its router's scores for an earlier hidden state.
+void GatedDeltaMetal::Impl::guess(uint32_t l, const float* scores, uint32_t T, uint32_t width) {
+    const uint32_t N = hp.n_experts;
+    std::vector<uint32_t>& votes = order2;
+    std::fill(votes.begin(), votes.end(), 0u);
+    for (uint32_t t = 0; t < T; ++t) {
+        const float* r = scores + size_t(t) * N;
+        std::iota(order.begin(), order.end(), 0u);
+        std::nth_element(order.begin(), order.begin() + width - 1, order.end(), [&](uint32_t a, uint32_t b) { return r[a] > r[b]; });
+        if (T == 1) {
+            cache->prefetch(l, order.data(), width);
+            return;
+        }
+        for (uint32_t i = 0; i < width; ++i) ++votes[order[i]];
+    }
+    // For a batch, the experts most tokens agree on.
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return votes[a] != votes[b] ? votes[a] > votes[b] : a < b; });
+    uint32_t n = 0;
+    while (n < N && n < cache->capacity() / 4 && votes[order[n]] > 0) ++n;
+    cache->prefetch(l, order.data(), n);
+}
+
+/// Turns a layer's router scores into experts the GPU can read. The choice is made by the code the CPU graph uses.
+bool GatedDeltaMetal::Impl::serve(uint32_t l, uint32_t T, std::string& error) {
+    const auto t0 = Clock::now();
+    const uint32_t N = hp.n_experts, K = std::min(hp.n_experts_used, N);
+    const float* scores = reinterpret_cast<const float*>(static_cast<uint8_t*>(shared.contents) + s_scores + l * scores_stride);
+    auto* pairs = reinterpret_cast<Pair*>(static_cast<uint8_t*>(shared.contents) + s_pairs + l * pairs_stride);
+
+    if (cache->prefetchWorthwhile()) {
+        for (uint32_t d = 0; d < guessed(l); ++d) guess(l + 1 + d, scores + size_t(T) * N * (1 + d), T, predict_width);
+    }
+
+    ids.clear();
+    for (uint32_t t = 0; t < T; ++t) {
+        std::copy(scores + size_t(t) * N, scores + size_t(t + 1) * N, probs.begin());
+        for (float v : probs) {
+            if (!std::isfinite(v)) {
+                error = "The GPU produced invalid router scores in layer " + std::to_string(l);
+                return false;
+            }
+        }
+        softmax_inplace(probs.data(), N);
+        std::iota(order.begin(), order.end(), 0u);
+        std::partial_sort(order.begin(), order.begin() + K, order.end(),
+                          [&](uint32_t a, uint32_t b) { return probs[a] != probs[b] ? probs[a] > probs[b] : a < b; });
+        float sum = 0.0f;
+        for (uint32_t i = 0; i < K; ++i) sum += probs[order[i]];
+        const float div = hp.norm_expert_weights ? std::max(sum, 6.103515625e-5f) : 1.0f;
+        for (uint32_t i = 0; i < K; ++i) {
+            Pair& q = pairs[size_t(t) * K + i];
+            q.weight = probs[order[i]] / div * hp.expert_weights_scale;
+            q.token = t;
+            q.gate = order[i];  // the expert's number, until its address is known
+            ids.push_back(order[i]);
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    got.resize(ids.size());
+    if (!cache->acquire(l, ids.data(), static_cast<uint32_t>(ids.size()), got.data(), error)) return false;
+    held.emplace_back(l, ids);
+    for (uint32_t i = 0; i < T * K; ++i) {
+        const size_t at = static_cast<size_t>(std::lower_bound(ids.begin(), ids.end(), static_cast<uint32_t>(pairs[i].gate)) - ids.begin());
+        pairs[i].gate = address(got[at].gate);
+        pairs[i].up = address(got[at].up);
+        pairs[i].down = address(got[at].down);
+    }
+    st.cpu_ops += T;
+    ++st.handoffs;
+    st.serve_ms += msSince(t0);
+    return true;
+}
+
+/// A command buffer per layer.
+bool GatedDeltaMetal::Impl::runSplit(uint32_t T, uint32_t pos, bool logits, std::string& error) {
+    cache->allowGrowth(true);
+    const uint32_t N = hp.n_experts;
+    Pass p;
+    for (uint32_t l = 0; l <= hp.n_layers; ++l) {
+        const auto t0 = Clock::now();
+        p = begin();
+        if (l > 0) encodeBack(p, l - 1, T);
+        if (l < hp.n_layers) {
+            encodeFront(p, l, T, pos);
+            [p.enc setComputePipelineState:pipe("copy")];
+            bind(p, {W(w_router), S(s_scores + l * scores_stride)}, 0);
+            threads(p, NSUInteger(T) * N, 1, 1, 256);
+            ++p.dispatches;
+            if (const uint32_t g = guessed(l)) {
+                bind(p, {W(w_next), S(s_scores + l * scores_stride + size_t(T) * N * sizeof(float))}, 0);
+                threads(p, NSUInteger(T) * N * g, 1, 1, 256);
+                ++p.dispatches;
+            }
+        } else if (logits) {
+            encodeHead(p, T);
+        }
+        [p.enc endEncoding];
+        st.encode_ms += msSince(t0);
+        [p.cb commit];
+        const bool ok = finish(p, error);
+        releaseHeld();
+        if (!ok || (l < hp.n_layers && !serve(l, T, error))) return false;
+    }
+    return true;
+}
+
+/// One command buffer for a whole token; see the header.
+bool GatedDeltaMetal::Impl::runSignalled(uint32_t pos, bool logits, std::string& error) {
+    cache->allowGrowth(false);  // the running command buffer would not know new chunks
+    const uint32_t N = hp.n_experts, first = serial + 1;
+    auto* box = reinterpret_cast<std::atomic<uint32_t>*>(mail.contents);
+    const auto t0 = Clock::now();
+    Pass p = begin();
+    for (uint32_t l = 0; l < hp.n_layers; ++l) {
+        encodeFront(p, l, 1, pos);
+        [p.enc setComputePipelineState:pipe("share")];
+        bind(p, {W(w_router), S(s_scores + l * scores_stride)}, 0);
+        threads(p, N, 1, 1, 256);
+        if (const uint32_t g = guessed(l)) {
+            bind(p, {W(w_next), S(s_scores + l * scores_stride + size_t(N) * sizeof(float))}, 0);
+            threads(p, N * g, 1, 1, 256);
+            ++p.dispatches;
+        }
+        barrier(p);
+        const uint32_t v[2] = {++serial, kWaitLoops};
+        [p.enc setComputePipelineState:pipe("signal")];
+        [p.enc setBuffer:mail offset:0 atIndex:0];
+        [p.enc setBytes:v length:4 atIndex:1];
+        threads(p, 1, 1, 1, 1);
+        barrier(p);
+        [p.enc setComputePipelineState:pipe("wait")];
+        [p.enc setBuffer:mail offset:0 atIndex:0];
+        [p.enc setBytes:v length:8 atIndex:1];
+        threads(p, 1, 1, 1, 1);
+        p.dispatches += 3;
+        barrier(p);
+        encodeBack(p, l, 1);
+    }
+    if (logits) encodeHead(p, 1);
+    [p.enc endEncoding];
+    st.encode_ms += msSince(t0);
+    [p.cb commit];
+
+    bool ok = true;
+    for (uint32_t l = 0; l < hp.n_layers && ok; ++l) {
+        uint32_t spins = 0;
+        Clock::time_point since;
+        while (box[0].load(std::memory_order_acquire) < first + l) {
+            spinPause();
+            if (++spins == 1024) since = Clock::now();
+            if (spins > 1024 && spins % 1024 == 0 && (p.cb.status >= MTLCommandBufferStatusCompleted || msSince(since) > kCpuWaitMs)) {
+                ok = false;
+                break;
+            }
+        }
+        ok = ok && serve(l, 1, error);
+        // After a failure every remaining wait has to end as well.
+        box[32].store(ok ? first + l : kGiveUp, std::memory_order_release);
+    }
+    const bool done = finish(p, error);
+    releaseHeld();
+    if (!ok) {
+        box[32].store(serial, std::memory_order_release);
+        if (error.empty()) error = "The GPU stopped answering";
+        return false;
+    }
+    if (box[64].load(std::memory_order_acquire) >= first) {
+        error = "The GPU gave up waiting for expert weights";
+        return false;
+    }
+    return done;
+}
+
+bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t pos, std::vector<float>& logits, bool want,
+                                std::string& error) {
+    if (pos == 0) {
+        std::memset(state.contents, 0, state.length);
+        next_pos = 0;
+    }
+    if (pos != next_pos) {
+        error = "Recurrent state is at position " + std::to_string(next_pos) + " and cannot resume at " + std::to_string(pos);
+        return false;
+    }
+    if (count == 0 || uint64_t(pos) + count > max_seq) {
+        error = "Sequence exceeds the context of " + std::to_string(max_seq) + " tokens";
+        return false;
+    }
+    next_pos = UINT32_MAX;
+    const uint32_t E = hp.n_embd, half = hp.n_rope_dim / 2, K = std::min(hp.n_experts_used, hp.n_experts);
+    auto* base = static_cast<uint8_t*>(shared.contents);
+    for (uint32_t done = 0; done < count;) {
+        const uint32_t T = std::min(tile(), count - done);
+        const bool last = done + T == count;
+        for (uint32_t t = 0; t < T; ++t) {
+            if (!model->embedToken(tokens[done + t], reinterpret_cast<float*>(base + s_h) + size_t(t) * E)) {
+                error = "Invalid token_id=" + std::to_string(tokens[done + t]);
+                return false;
+            }
+            float* rot = reinterpret_cast<float*>(base + s_rot) + size_t(t) * half * 2;
+            for (uint32_t i = 0; i < half; ++i) {  // as rope_apply_ext computes it
+                const float theta = hp.rope_freq_scale / std::pow(hp.rope_freq_base, static_cast<float>(2 * i) / static_cast<float>(hp.n_rope_dim));
+                const float angle = static_cast<float>(pos + done + t) * theta;
+                rot[2 * i] = std::cos(angle);
+                rot[2 * i + 1] = std::sin(angle);
+            }
+        }
+        st.cpu_ops += T;
+        @autoreleasepool {
+            // Everything one token touches stays pinned until the GPU is done with it. That needs room.
+            const uint32_t per_token = hp.n_layers * K;
+            bool whole = signalling && T == 1;
+            if (whole) {
+                cache->allowGrowth(true);
+                (void)cache->reserve(2 * per_token);
+                whole = cache->residentCapacity() >= std::min(3 * per_token, hp.n_layers * hp.n_experts);
+            }
+            if (!(whole ? runSignalled(pos + done, want && last, error) : runSplit(T, pos + done, want && last, error))) {
+                releaseHeld();
+                return false;
+            }
+        }
+        cache->tick(T);
+        st.tokens += T;
+        done += T;
+    }
+    next_pos = pos + count;
+    if (want) {
+        const float* l = reinterpret_cast<const float*>(base + s_logits);
+        logits.assign(l, l + hp.vocab_size);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- interface
+
+GatedDeltaMetal::GatedDeltaMetal() : impl_(std::make_unique<Impl>()) {}
+GatedDeltaMetal::~GatedDeltaMetal() = default;
+
+bool GatedDeltaMetal::init(HydroXLModel& model, uint32_t max_seq, uint64_t expert_budget, std::string& error) {
+    @autoreleasepool {
+        return impl_->init(model, max_seq, expert_budget, error);
+    }
+}
+bool GatedDeltaMetal::run(const uint32_t* tokens, uint32_t count, uint32_t pos_start, std::vector<float>& logits,
+                          bool compute_logits, std::string& error) {
+    @autoreleasepool {
+        return impl_->run(tokens, count, pos_start, logits, compute_logits, error);
+    }
+}
+uint32_t GatedDeltaMetal::nextPosition() const { return impl_->next_pos; }
+uint32_t GatedDeltaMetal::maxBatch() const { return impl_->cache ? impl_->tile() : 1; }
+std::string GatedDeltaMetal::deviceName() const { return impl_->dev ? impl_->dev.name.UTF8String : ""; }
+uint64_t GatedDeltaMetal::gpuBytes() const {
+    return impl_->weights.length + impl_->state.length + impl_->work.length + impl_->shared.length + impl_->mail.length;
+}
+bool GatedDeltaMetal::sharedSignalling() const { return impl_->signalling; }
+void GatedDeltaMetal::setSharedSignalling(bool on) { impl_->signalling = on && impl_->can_signal && impl_->residency; }
+GatedDeltaMetal::Stats GatedDeltaMetal::stats() const { return impl_->st; }
+void GatedDeltaMetal::resetStats() { impl_->st = Stats{}; }
+uint64_t GatedDeltaMetal::workingSetLimit() {
+    @autoreleasepool {
+        id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+        return d ? d.recommendedMaxWorkingSetSize : 0;
+    }
+}
+
+} // namespace hydroxl
+} // namespace agr

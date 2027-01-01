@@ -32,7 +32,7 @@ Support levels (each level is a separate, evidenced claim):
 | ERNIE 4.5 (dense) | `ernie4_5` | plain | NORM (interleaved) | SwiGLU | generates-correctly (test_arch_parity) | recognized (test_p32_release_validation) | generates-correctly (test_arch_parity) | generates-correctly (test_arch_parity) |
 | Seed-OSS | `seed_oss` | plain | NEOX (half-split) | SwiGLU | generates-correctly (test_arch_parity) | recognized (test_p32_release_validation) | generates-correctly (test_arch_parity) | generates-correctly (test_arch_parity) |
 | SmolLM3 | `smollm3` | chatml | NORM (interleaved) | SwiGLU | generates-correctly (test_arch_parity) | unsupported | unsupported | generates-correctly (test_arch_parity) |
-| Qwen3-Next / Qwen3-Coder-Next | `qwen3next` | chatml | NEOX (half-split) | Top-K MoE SwiGLU + shared expert + QK-Norm + Gated DeltaNet | generates-correctly (test_arch_parity) | unsupported | unsupported | generates-correctly (test_arch_parity) |
+| Qwen3-Next / Qwen3-Coder-Next | `qwen3next` | chatml | NEOX (half-split) | Top-K MoE SwiGLU + shared expert + QK-Norm + Gated DeltaNet | generates-correctly (test_arch_parity) | unsupported | generates-correctly (test_arch_parity) | generates-correctly (test_arch_parity) |
 
 Families marked `chatml` use the native ChatML chat template. Every other family uses the plain `System/User/Assistant` fallback; no Llama-3, Gemma or Phi chat template is implemented.
 Supported tokenizer models (`tokenizer.ggml.model`): `gpt2`, `llama`.

@@ -76,6 +76,11 @@ public:
     /// Existing chunks are reported at once.
     bool setChunkHooks(std::function<bool(const Chunk&)> added, std::function<void(const Chunk&)> removed);
 
+    /// A GPU backend forbids growth while its device may be using the arena, and instead makes room
+    /// for `slots` more experts beforehand. Returns how many can be loaded without evicting.
+    void     allowGrowth(bool allowed);
+    uint32_t reserve(uint32_t slots);
+
     /// Make `n` distinct experts of `layer` resident and pin them. Blocks until all are read.
     /// On failure (read error, or more experts than fit) nothing stays pinned.
     bool acquire(uint32_t layer, const uint32_t* ids, uint32_t n, ExpertWeights* out, std::string& error);
@@ -95,6 +100,7 @@ public:
     void             resetStats();
     void             addExecutionTime(uint64_t ns) { s_.execution_ns += ns; }
 
+    uint32_t residentCapacity() const { std::lock_guard<std::mutex> lk(m_); return live_slots_; }  ///< Experts the arena holds now
     uint32_t capacity() const { return max_slots_; }   ///< Experts the budget allows
     uint64_t slotBytes() const { return slot_bytes_; }
 
@@ -172,7 +178,7 @@ private:
     uint32_t token_ = 0, next_check_ = 0, grow_after_ = 0;
     uint32_t reads_active_ = 0, prefetch_active_ = 0;
     Clock::time_point io_since_;
-    bool     stop_ = false, hook_refused_ = false;
+    bool     stop_ = false, hook_refused_ = false, growth_allowed_ = true;
     std::function<bool(const Chunk&)> chunk_added_;
     std::function<void(const Chunk&)> chunk_removed_;
     std::vector<std::thread> workers_;

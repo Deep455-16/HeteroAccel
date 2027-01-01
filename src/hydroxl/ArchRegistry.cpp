@@ -179,6 +179,7 @@ std::vector<std::string> ArchRegistry::executableNames() const {
 }
 
 bool archHasGpuGraph(const ArchDescriptor& d, bool vulkan) {
+    if (d.graph == GraphKind::GATED_DELTA_HYBRID) return !vulkan;  // GatedDeltaMetal
     return d.graph == GraphKind::TRANSFORMER && !(vulkan && d.moe == MoeMode::REQUIRED) &&
            !d.shared_expert && !d.scale_metadata && !d.swa_own_rope && d.no_rope_interval == 0;
 }
@@ -457,7 +458,19 @@ std::string firstUnhandledTensor(const GGUFLoader& gguf, const ModelHParams& hp)
     return std::string();
 }
 
+bool gatedDeltaGpuType(GGMLType type) {
+    switch (type) {
+        case GGMLType::F32: case GGMLType::F16: case GGMLType::Q4_0: case GGMLType::Q4_1: case GGMLType::Q5_0:
+        case GGMLType::Q5_1: case GGMLType::Q8_0: case GGMLType::Q6_K: return true;
+        default: return false;
+    }
+}
+
 std::string gpuGraphGap(const ModelHParams& hp, bool vulkan, uint32_t max_seq) {
+    if (hp.graph == GraphKind::GATED_DELTA_HYBRID && !vulkan) {
+        if (hp.n_embd % 4 || hp.gdn_head_dim % 4 || hp.n_head_dim % 4 || hp.gdn_conv > 8) return "these Gated DeltaNet dimensions";
+        return hp.rope_factors.empty() ? std::string() : "per-frequency RoPE factors (rope_freqs.weight)";
+    }
     if (hp.graph != GraphKind::TRANSFORMER) return "Gated DeltaNet recurrent layers";
     if (vulkan && hp.is_moe)                return "mixture-of-experts layers";
     if (hp.n_ff_shexp > 0)                  return "shared experts";

@@ -62,6 +62,7 @@ struct ExecutionTransparencyReport {
     double prefill_gpu_hardware_ms = 0.0;
     double decode_gpu_hardware_ms = 0.0;
     double host_encode_and_sync_overhead_ms = 0.0;
+    double cpu_expert_selection_ms = 0.0;  ///< Part of decoding: choosing and loading experts for the GPU
     double cpu_tokenize_ms = 0.0;
     double cpu_logits_transfer_ms = 0.0;
     double cpu_sampling_detok_ms = 0.0;

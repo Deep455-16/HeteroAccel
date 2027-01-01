@@ -243,7 +243,7 @@ void ExpertCache::pushFront(uint32_t i) {
 // ---------------------------------------------------------------- arena
 
 bool ExpertCache::grow() {
-    if (live_slots_ >= limit_slots_ || hook_refused_ || token_ < grow_after_) return false;
+    if (!growth_allowed_ || live_slots_ >= limit_slots_ || hook_refused_ || token_ < grow_after_) return false;
     const uint32_t count = std::min(cfg_.chunk_slots, limit_slots_ - live_slots_);
     Chunk c;
     c.id = static_cast<uint32_t>(chunks_.size());
@@ -278,6 +278,17 @@ bool ExpertCache::grow() {
     }
     live_slots_ += count;
     return true;
+}
+
+void ExpertCache::allowGrowth(bool allowed) {
+    std::lock_guard<std::mutex> lk(m_);
+    growth_allowed_ = allowed;
+}
+
+uint32_t ExpertCache::reserve(uint32_t slots) {
+    std::lock_guard<std::mutex> lk(m_);
+    while (free_.size() < slots && grow()) {}
+    return static_cast<uint32_t>(free_.size());
 }
 
 void ExpertCache::evict(uint32_t i) {
