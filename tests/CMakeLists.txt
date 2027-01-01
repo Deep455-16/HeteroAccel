@@ -542,6 +542,10 @@ target_include_directories(test_m1_m2_metal_kernels PRIVATE
 set_tests_properties(test_m1_m2_metal_kernels PROPERTIES TIMEOUT 180)
 
 if(AGR_USE_METAL)
+    agr_add_test(test_metal_decode test_metal_decode.cpp)
+    target_link_libraries(test_metal_decode PRIVATE agr_hydroxl llama ggml)
+    target_include_directories(test_metal_decode PRIVATE ${llama_cpp_SOURCE_DIR}/ggml/include ${llama_cpp_SOURCE_DIR}/ggml/src)
+    set_tests_properties(test_metal_decode PROPERTIES TIMEOUT 180)
     agr_add_test(test_metal_matrix_units test_metal_matrix_units.mm)
     set_source_files_properties(test_metal_matrix_units.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     target_link_libraries(test_metal_matrix_units PRIVATE agr_sdk agr_compat llama ggml)

@@ -483,7 +483,7 @@ std::string gpuGraphGap(const ModelHParams& hp, bool vulkan, uint32_t max_seq) {
     if (hp.graph != GraphKind::TRANSFORMER) return "Gated DeltaNet recurrent layers";
     if (vulkan && hp.is_moe)                return "mixture-of-experts layers";
     if (hp.n_ff_shexp > 0)                  return "shared experts";
-    if (!hp.rope_factors.empty())           return "per-frequency RoPE factors (rope_freqs.weight)";
+    if (vulkan && !hp.rope_factors.empty()) return "per-frequency RoPE factors (rope_freqs.weight)";
     if (hp.no_rope_interval > 0)            return "layers without RoPE";
     if (hp.residual_scale != 1.0f || hp.logit_scale != 1.0f) return "residual/logit scaling";
     if (hp.attn_scale != 0.0f)              return "a custom attention scale";

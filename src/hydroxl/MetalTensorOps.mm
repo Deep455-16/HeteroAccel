@@ -1218,6 +1218,7 @@ kernel void hydroxl_qk_norm_rope_kvwrite(
     device half*            k_cache [[buffer(8)]],
     device half*            v_cache [[buffer(9)]],
     constant QkNormRopeKVPC& pc [[buffer(10)]],
+    device const float*     frequency [[buffer(11)]],
     uint h [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -1261,8 +1262,7 @@ kernel void hydroxl_qk_norm_rope_kvwrite(
     }
 
     for (uint i = tid; i < half_rot; i += tg_size) {
-        float theta = pc.rope_scale / pow(pc.rope_base, float(2u * i) / float(pc.rope_dim));
-        float angle = float(pc.pos) * theta;
+        float angle = float(pc.pos) * frequency[i];
         float ca = cos(angle), sa = sin(angle);
         if (pc.neox != 0u) {
             float v0 = vec[i], v1 = vec[i + half_rot];
@@ -1301,6 +1301,7 @@ kernel void hydroxl_qk_norm_rope_kvwrite_batch(
     device half*            k_cache [[buffer(8)]],
     device half*            v_cache [[buffer(9)]],
     constant QkNormRopeKVPC& pc [[buffer(10)]],
+    device const float*     frequency [[buffer(11)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tid2 [[thread_position_in_threadgroup]],
     uint  sg [[simdgroup_index_in_threadgroup]],
@@ -1353,8 +1354,7 @@ kernel void hydroxl_qk_norm_rope_kvwrite_batch(
     }
 
     for (uint i = tid; i < half_rot; i += tg_size) {
-        float theta = pc.rope_scale / pow(pc.rope_base, float(2u * i) / float(pc.rope_dim));
-        float angle = float(pos) * theta;
+        float angle = float(pos) * frequency[i];
         float ca = cos(angle), sa = sin(angle);
         if (pc.neox != 0u) {
             float v0 = vec[i], v1 = vec[i + half_rot];
@@ -4151,6 +4151,68 @@ kernel void hydroxl_moe_reduce_residual_rmsnorm_simd(
     }
 }
 
+// The same two steps with a thread for every four values, so that no thread waits for memory twice in a row.
+// One threadgroup of up to 1,024 threads; needs n_embd % 4 == 0.
+inline float wide_inverse_rms(float sum, threadgroup float* partials, uint n, float eps, uint sg, uint lane, uint n_sg) {
+    float s = simd_sum(sum);
+    if (lane == 0) partials[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = simd_sum(lane < n_sg ? partials[lane] : 0.0f);
+    return rsqrt(total / float(n) + eps);
+}
+
+kernel void hydroxl_residual_rmsnorm_wide(
+    device float4*       hidden [[buffer(0)]],
+    device const float4* proj [[buffer(1)]],
+    device const float4* weight [[buffer(2)]],
+    device float4*       out [[buffer(3)]],
+    constant RmsPC&      pc [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup float partials[32];
+    const uint n4 = pc.n >> 2;
+    float4 first = 0.0f;
+    float sum = 0.0f;
+    for (uint i = tid; i < n4; i += tg_size) {
+        float4 v = hidden[i] + proj[i];
+        hidden[i] = v;
+        if (i == tid) first = v;
+        sum += dot(v, v);
+    }
+    const float inv = wide_inverse_rms(sum, partials, pc.n, pc.eps, sg, lane, n_sg);
+    if (tid < n4) out[tid] = first * inv * weight[tid];
+    for (uint i = tid + tg_size; i < n4; i += tg_size) out[i] = hidden[i] * inv * weight[i];
+}
+
+kernel void hydroxl_moe_reduce_residual_rmsnorm_wide(
+    device float4*       hidden [[buffer(0)]],
+    device const float4* moe_out [[buffer(1)]],
+    device const float*  top_weights [[buffer(2)]],
+    device const float4* weight [[buffer(3)]],
+    device float4*       out [[buffer(4)]],
+    constant MoeReduceRmsPC& pc [[buffer(5)]],
+    uint tid [[thread_position_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint n_sg [[simdgroups_per_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup float partials[32];
+    const uint n4 = pc.n_embd >> 2;
+    float4 first = 0.0f;
+    float sum = 0.0f;
+    for (uint i = tid; i < n4; i += tg_size) {
+        float4 v = hidden[i];
+        for (uint s = 0u; s < pc.k_used; ++s) v += top_weights[s] * moe_out[s * n4 + i];
+        hidden[i] = v;
+        if (i == tid) first = v;
+        sum += dot(v, v);
+    }
+    const float inv = wide_inverse_rms(sum, partials, pc.n_embd, pc.eps, sg, lane, n_sg);
+    if (tid < n4) out[tid] = first * inv * weight[tid];
+    for (uint i = tid + tg_size; i < n4; i += tg_size) out[i] = hidden[i] * inv * weight[i];
+}
+
 // Cross-layer fused MoE reduce + residual add + next RMSNorm (batched prefill)
 kernel void hydroxl_moe_batch_reduce_residual_rmsnorm_simd(
     device float*       hidden [[buffer(0)]],
@@ -4419,6 +4481,95 @@ kernel void hydroxl_moe_decode_gate_up_swiglu_iq4xs_2blk(
         ulong base = ulong(slot) * ulong(pc.n_ff);
         moe_act[base + row0] = (gt0 / (1.0f + exp(-gt0))) * ut0;
         if (has1) moe_act[base + row0 + 1u] = (gt1 / (1.0f + exp(-gt1))) * ut1;
+    }
+}
+
+// Experts in IQ4_XS, tuned for reading from memory at full speed. In a sub-block of 32 weights, byte j holds
+// weight j in its low and weight j + 16 in its high four bits.
+inline float iq4xs_scale(device const uchar* blk, uint sub) {
+    uint2 h = *reinterpret_cast<device const uint2*>(blk);  // d (half), 8 x 2 high bits, 8 x 4 low bits of the scales
+    int scale = int(((h.y >> (4u * sub)) & 15u) | (((h.x >> (16u + 2u * sub)) & 3u) << 4)) - 32;
+    return float(as_type<half2>(h.x).x) * float(scale);
+}
+
+// Gate and up, one row per SIMD group.
+kernel void hydroxl_moe_decode_gate_up_iq4xs_row(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     x [[buffer(1)]],
+    device float*           moe_act [[buffer(2)]],
+    device const uint*      top_experts [[buffer(3)]],
+    constant MoeDecodeFusedPC& pc [[buffer(4)]],
+    device const uchar*     W_up [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float values[16];
+    if (tid.x < 16u) values[tid.x] = float(kValuesIQ4NL[tid.x]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row = tgid.x * 4u + sg;
+    if (row >= pc.n_ff) return;
+    const ulong expert = ulong(top_experts[tgid.y]) * pc.slice_bytes;
+    device const uchar* g = W + pc.gate_offset + expert + ulong(row) * pc.gate_row_bytes;
+    device const uchar* u = W_up + pc.up_offset + expert + ulong(row) * pc.up_row_bytes;
+    const uint first = lane >> 4, sub = (lane & 15u) >> 1, part = lane & 1u, nb = pc.k_cols >> 8;
+    device const float4* y = reinterpret_cast<device const float4*>(x + first * 256u + sub * 32u + part * 8u);
+    float gate = 0.0f, up = 0.0f;
+    for (uint b = first; b < nb; b += 2u) {
+        float4 y0 = y[0], y1 = y[4], y2 = y[1], y3 = y[5];
+        y += 128;
+        auto add = [&](device const uchar* blk) {
+            device const uint* q = reinterpret_cast<device const uint*>(blk + 8u + 16u * sub + 8u * part);
+            uint q0 = q[0], q1 = q[1];
+            return iq4xs_scale(blk, sub) * (lut_dot4_lo(q0, y0, values) + lut_dot4_hi(q0, y1, values) +
+                                            lut_dot4_lo(q1, y2, values) + lut_dot4_hi(q1, y3, values));
+        };
+        gate += add(g + b * 136u);
+        up   += add(u + b * 136u);
+    }
+    gate = simd_sum(gate);
+    up = simd_sum(up);
+    if (lane == 0) moe_act[ulong(tgid.y) * ulong(pc.n_ff) + row] = gate / (1.0f + exp(-gate)) * up;
+}
+
+// Down, four rows per SIMD group. Its rows are short (three blocks for 768 columns), so every lane takes eight weights
+// of every block, and the table holds pairs of weights. Needs m_rows % 4 == 0: a check per row costs a fifth of the speed.
+kernel void hydroxl_moe_decode_down_iq4xs_row4(
+    device const uchar*     W [[buffer(0)]],
+    device const float*     moe_act [[buffer(1)]],
+    device float*           moe_out [[buffer(2)]],
+    device const uint*      top_experts [[buffer(3)]],
+    constant MoeGroupedDownPC& pc [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]],
+    uint2 threads [[threads_per_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup half2 pairs[256];
+    for (uint i = tid.x; i < 256u; i += threads.x)
+        pairs[i] = half2(half(kValuesIQ4NL[i & 15u]), half(kValuesIQ4NL[i >> 4]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row0 = (tgid.x * 4u + sg) * 4u;
+    if (row0 >= pc.m_rows) return;
+    device const uchar* w = W + pc.byte_offset + ulong(top_experts[tgid.y]) * pc.slice_bytes + ulong(row0) * pc.row_bytes;
+    const uint sub = lane >> 2, part = lane & 3u, nb = pc.k_cols >> 8;
+    device const float4* y = reinterpret_cast<device const float4*>(moe_act + ulong(tgid.y) * ulong(pc.k_cols) +
+                                                                    sub * 32u + part * 4u);
+    device const uchar* row[4] = {w, w + pc.row_bytes, w + 2u * pc.row_bytes, w + 3u * pc.row_bytes};
+    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint b = 0; b < nb; ++b) {
+        float4 lo = y[0], hi = y[4];
+        y += 64;
+        for (int r = 0; r < 4; ++r) {
+            device const uchar* blk = row[r] + b * 136u;
+            uint q = *reinterpret_cast<device const uint*>(blk + 8u + 16u * sub + 4u * part);
+            half2 a0 = pairs[q & 255u], a1 = pairs[(q >> 8) & 255u], a2 = pairs[(q >> 16) & 255u], a3 = pairs[q >> 24];
+            sums[r] += iq4xs_scale(blk, sub) * (dot(float4(a0.x, a1.x, a2.x, a3.x), lo) +
+                                                dot(float4(a0.y, a1.y, a2.y, a3.y), hi));
+        }
+    }
+    device float* out = moe_out + ulong(tgid.y) * ulong(pc.m_rows) + row0;
+    for (int r = 0; r < 4; ++r) {
+        float total = simd_sum(sums[r]);
+        if (lane == 0) out[r] = total;
     }
 }
 
@@ -5189,6 +5340,47 @@ inline void qmatvec_iq4xs_2blk_sg2_impl(
     }
 }
 
+// Q4_K, one row per SIMD group. A lane covers 32 weights of every fourth block: 8 of each of four sub-blocks.
+kernel void hydroxl_qmatvec_q4k_4blk_sg2(
+    device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]], device float* out [[buffer(2)]],
+    constant QMatvecPC& pc [[buffer(3)]], device const uint* top_experts [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint row = tgid * 2u + sg;
+    if (row >= pc.m_rows) return;
+    device const uchar* p = compute_matvec_row_ptr(W, pc, top_experts, row);
+    const uint nb = pc.k_cols >> 8;
+    const uint first = lane >> 3, half64 = (lane >> 2) & 1u, part = lane & 3u;
+    device const float4* y = reinterpret_cast<device const float4*>(x + first * 256u + 64u * half64 + 8u * part);
+    p += first * 144u;
+    float sum = 0.0f;
+    for (uint b = first; b < nb; b += 4u) {
+        float4 a0 = y[0], a1 = y[1], b0 = y[8], b1 = y[9], c0 = y[32], c1 = y[33], d0 = y[40], d1 = y[41];
+        float4 sums = float4(dot(a0 + a1, float4(1.0f)), dot(b0 + b1, float4(1.0f)),
+                             dot(c0 + c1, float4(1.0f)), dot(d0 + d1, float4(1.0f)));
+        // header: d, dmin (half each), then twelve bytes with eight 6-bit scales and eight 6-bit minimums
+        device const ushort* h = reinterpret_cast<device const ushort*>(p + 4) + half64;
+        ushort h0 = h[0], h2 = h[2], h4 = h[4];
+        uchar4 scales = as_type<uchar4>(ushort2(h0 & 0x3f3f, (h4 & 0x0f0f) | ((h0 & 0xc0c0) >> 2)));
+        uchar4 mins   = as_type<uchar4>(ushort2(h2 & 0x3f3f, ((h4 >> 4) & 0x0f0f) | ((h2 & 0xc0c0) >> 2)));
+        device const uint* q = reinterpret_cast<device const uint*>(p + 16) + 8u * half64 + 2u * part;
+        uint q0 = q[0], q1 = q[1], q2 = q[16], q3 = q[17];
+        #define LOW(v)  float4(as_type<uchar4>((v) & 0x0f0f0f0fu))
+        #define HIGH(v) float4(as_type<uchar4>(((v) >> 4) & 0x0f0f0f0fu))
+        float4 dots = float4(dot(a0, LOW(q0)) + dot(a1, LOW(q1)), dot(b0, HIGH(q0)) + dot(b1, HIGH(q1)),
+                             dot(c0, LOW(q2)) + dot(c1, LOW(q3)), dot(d0, HIGH(q2)) + dot(d1, HIGH(q3)));
+        #undef LOW
+        #undef HIGH
+        half2 d = *reinterpret_cast<device const half2*>(p);
+        sum += float(d.x) * dot(dots, float4(scales)) - float(d.y) * dot(sums, float4(mins));
+        y += 256;
+        p += 576u;
+    }
+    float total = simd_sum(sum);
+    if (lane == 0) out[row] = total;
+}
+
 kernel void hydroxl_qmatvec_iq4xs_2blk_nr2_sg2(
     device const uchar* W [[buffer(0)]], device const float* x [[buffer(1)]], device float* out [[buffer(2)]],
     constant QMatvecPC& pc [[buffer(3)]], device const uint* top_experts [[buffer(4)]],
@@ -5569,6 +5761,147 @@ kernel void hydroxl_gqa_attention_f16kv_flash_s2(
     if (has0) *(device float4*)(out + ulong(h) * ulong(hd) + d4) = acc * inv;
 }
 
+struct AttnDecodePC {
+    uint  seq_len, start_t, n_heads, n_kv_heads, head_dim, max_seq_len, layer_idx;
+    uint  heads;      // query heads per threadgroup; they share a key/value head
+    uint  parts;      // SIMD groups per query head
+    uint  n_splits;   // threadgroups per query head; above 1, hydroxl_gqa_attention_f16kv_flash_s2 adds them up
+    uint  neox, has_q_norm, has_k_norm, has_q_bias, has_k_bias, has_v_bias;
+    float eps, scale, softcap;
+};
+
+// Four elements per lane of a head's query or key: bias, normalisation, rotation.
+inline float4 head_rotated(device const float* vec, device const float* bias, bool has_bias, device const float* norm,
+                           bool has_norm, device const float* frequency, constant AttnDecodePC& pc, uint d, bool has) {
+    const uint hd = pc.head_dim, half_rot = hd >> 1;
+    const uint other = d < half_rot ? d + half_rot : d - half_rot;  // NeoX: element i turns with i + hd/2
+    float4 a = *reinterpret_cast<device const float4*>(vec + d), b = *reinterpret_cast<device const float4*>(vec + other);
+    if (has_bias) {
+        a += *reinterpret_cast<device const float4*>(bias + d);
+        b += *reinterpret_cast<device const float4*>(bias + other);
+    }
+    if (has_norm) {
+        const float inv = rsqrt(simd_sum(has ? dot(a, a) : 0.0f) / float(hd) + pc.eps);
+        a *= inv * *reinterpret_cast<device const float4*>(norm + d);
+        b *= inv * *reinterpret_cast<device const float4*>(norm + other);
+    }
+    const float pos = float(pc.seq_len - 1u);
+    if (pc.neox != 0u) {
+        const bool low = d < half_rot;
+        const float4 angle = pos * *reinterpret_cast<device const float4*>(frequency + (low ? d : other));
+        const float4 c = cos(angle), s = sin(angle);
+        return low ? a * c - b * s : b * s + a * c;
+    }
+    const float2 angle = pos * *reinterpret_cast<device const float2*>(frequency + (d >> 1));
+    const float2 c = cos(angle), s = sin(angle);
+    return float4(a.x * c.x - a.y * s.x, a.x * s.x + a.y * c.x, a.z * c.y - a.w * s.y, a.z * s.y + a.w * c.y);
+}
+
+// Decoding one token: rotate queries and key, store key and value, attend. A SIMD group takes one query head and a
+// part of the context. Needs head_dim <= 128, a multiple of 8, and a rotation over the whole head.
+kernel void hydroxl_attention_decode(
+    device const float* q       [[buffer(0)]],
+    device const float* k       [[buffer(1)]],
+    device const float* v       [[buffer(2)]],
+    device const float* q_norm  [[buffer(3)]],
+    device const float* k_norm  [[buffer(4)]],
+    device const float* q_bias  [[buffer(5)]],
+    device const float* k_bias  [[buffer(6)]],
+    device const float* v_bias  [[buffer(7)]],
+    device half*        k_cache [[buffer(8)]],
+    device half*        v_cache [[buffer(9)]],
+    constant AttnDecodePC& pc   [[buffer(10)]],
+    device const float* frequency [[buffer(11)]],
+    device float*       out     [[buffer(12)]],
+    device float*       part_m  [[buffer(13)]],
+    device float*       part_l  [[buffer(14)]],
+    device float*       part_o  [[buffer(15)]],
+    uint2 tg   [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]])
+{
+    constexpr float kLog2E = 1.44269504f, kNone = -1e30f;
+    threadgroup float  tm[32], tl[32];
+    threadgroup float4 to[32][32];
+    const uint hd = pc.head_dim, mine = sg % pc.heads, part = sg / pc.heads;
+    const uint h = tg.x * pc.heads + mine, kv = h / (pc.n_heads / pc.n_kv_heads), pos = pc.seq_len - 1u;
+    const bool has = lane * 4u < hd;
+    const uint d = has ? lane * 4u : 0u;
+
+    float4 qr = head_rotated(q + h * hd, q_bias + h * hd, pc.has_q_bias != 0u, q_norm, pc.has_q_norm != 0u,
+                             frequency, pc, d, has);
+    if (!has) qr = 0.0f;
+
+    const uint slices = pc.parts * pc.n_splits, length = pc.seq_len - pc.start_t;
+    const uint chunk = (length + slices - 1u) / slices;
+    uint t = min(pc.seq_len, pc.start_t + (tg.y * pc.parts + part) * chunk);
+    const uint end = min(pc.seq_len, t + chunk);
+    const bool newest = t < end && end == pc.seq_len;
+    const uint stop = newest ? pos : end;
+    const ulong base = ulong(hd) * ulong(pc.max_seq_len) * (ulong(pc.layer_idx) * ulong(pc.n_kv_heads) + kv);
+    const uint stride = hd >> 2;
+
+    float m = kNone, l = 0.0f;
+    float4 acc = 0.0f;
+    device const half4* K = reinterpret_cast<device const half4*>(k_cache + base + ulong(t) * hd + d);
+    device const half4* V = reinterpret_cast<device const half4*>(v_cache + base + ulong(t) * hd + d);
+    for (; t + 4u <= stop; t += 4u, K += 4u * stride, V += 4u * stride) {
+        float4 s = simd_sum(float4(dot(qr, float4(K[0])), dot(qr, float4(K[stride])), dot(qr, float4(K[2u * stride])),
+                                   dot(qr, float4(K[3u * stride])))) * pc.scale;
+        if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+        const float top = max(m, max(max(s.x, s.y), max(s.z, s.w)));
+        const float keep = exp2((m - top) * kLog2E);
+        const float4 p = exp2((s - top) * kLog2E);
+        l = l * keep + p.x + p.y + p.z + p.w;
+        acc = acc * keep + p.x * float4(V[0]) + p.y * float4(V[stride]) + p.z * float4(V[2u * stride]) + p.w * float4(V[3u * stride]);
+        m = top;
+    }
+    auto attend = [&](float4 key, float4 value) {
+        float s = simd_sum(dot(qr, key)) * pc.scale;
+        if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+        const float top = max(m, s), keep = exp2((m - top) * kLog2E), p = exp2((s - top) * kLog2E);
+        l = l * keep + p;
+        acc = acc * keep + p * value;
+        m = top;
+    };
+    for (; t < stop; ++t, K += stride, V += stride) attend(float4(K[0]), float4(V[0]));
+    if (newest) {
+        const half4 key = half4(head_rotated(k + kv * hd, k_bias + kv * hd, pc.has_k_bias != 0u, k_norm, pc.has_k_norm != 0u,
+                                             frequency, pc, d, has));
+        float4 value = *reinterpret_cast<device const float4*>(v + kv * hd + d);
+        if (pc.has_v_bias != 0u) value += *reinterpret_cast<device const float4*>(v_bias + kv * hd + d);
+        if (has && h % (pc.n_heads / pc.n_kv_heads) == 0u) {
+            const ulong at = base + ulong(pos) * hd + d;
+            *reinterpret_cast<device half4*>(k_cache + at) = key;
+            *reinterpret_cast<device half4*>(v_cache + at) = half4(value);
+        }
+        attend(float4(key), float4(half4(value)));
+    }
+
+    if (pc.parts > 1u) {
+        if (lane == 0) { tm[sg] = m; tl[sg] = l; }
+        to[sg][lane] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (part != 0u) return;
+        for (uint i = 1u; i < pc.parts; ++i) m = max(m, tm[i * pc.heads + mine]);
+        l = 0.0f;
+        acc = 0.0f;
+        for (uint i = 0u; i < pc.parts; ++i) {
+            const uint o = i * pc.heads + mine;
+            const float w = tl[o] > 0.0f ? exp2((tm[o] - m) * kLog2E) : 0.0f;
+            l += tl[o] * w;
+            acc += to[o][lane] * w;
+        }
+    }
+    if (pc.n_splits == 1u) {
+        if (has) *reinterpret_cast<device float4*>(out + h * hd + d) = acc / l;
+    } else {
+        const uint slot = h * pc.n_splits + tg.y;
+        if (lane == 0) { part_m[slot] = m; part_l[slot] = l; }
+        if (has) *reinterpret_cast<device float4*>(part_o + slot * hd + d) = acc;
+    }
+}
+
 kernel void hydroxl_apply_repeat_penalty_f32(
     device float*              logits        [[buffer(0)]],
     device const uint*         recent_tokens [[buffer(1)]],
@@ -5681,6 +6014,11 @@ struct QkNormRopeKVPC    {
     uint32_t has_q_norm, has_k_norm, has_q_bias, has_k_bias, has_v_bias;
     float    eps, rope_base, rope_scale;
     uint32_t layer_idx;
+};
+struct AttnDecodePC      {
+    uint32_t seq_len, start_t, n_heads, n_kv_heads, head_dim, max_seq_len, layer_idx, heads, parts, n_splits;
+    uint32_t neox, has_q_norm, has_k_norm, has_q_bias, has_k_bias, has_v_bias;
+    float    eps, scale, softcap;
 };
 struct AttnF16PC         {
     uint32_t seq_len, start_t, n_heads, n_kv_heads, head_dim, max_seq_len, layer_idx;
@@ -5819,6 +6157,7 @@ struct MetalTensorOps::Impl {
     id<MTLComputePipelineState> psoRmsSimdBatch     = nil;
     id<MTLComputePipelineState> psoQkNormRopeKV     = nil;
     id<MTLComputePipelineState> psoQkNormRopeKVB    = nil;
+    id<MTLComputePipelineState> psoAttnDecode       = nil;
     id<MTLComputePipelineState> psoAttnF16          = nil;
     id<MTLComputePipelineState> psoAttnF16Batch     = nil;
     id<MTLComputePipelineState> psoMoeRoute         = nil;
@@ -5852,6 +6191,10 @@ struct MetalTensorOps::Impl {
     id<MTLComputePipelineState> psoAttnF16OnlineB     = nil;
     id<MTLComputePipelineState> psoResRmsSimd         = nil;
     id<MTLComputePipelineState> psoResRmsSimdB        = nil;
+    id<MTLComputePipelineState> psoResRmsWide         = nil;
+    id<MTLComputePipelineState> psoMoeReduceRmsWide   = nil;
+    id<MTLComputePipelineState> psoMoeGateUpRow       = nil;
+    id<MTLComputePipelineState> psoMoeDownRow4        = nil;
     id<MTLComputePipelineState> psoQMatvecQ8_0Nr4     = nil;
     id<MTLComputePipelineState> psoQMatvecQ4KNr4      = nil;
     id<MTLComputePipelineState> psoQMatvecQ5KNr4      = nil;
@@ -5894,6 +6237,7 @@ struct MetalTensorOps::Impl {
     id<MTLComputePipelineState> psoQMatvecQ8_0SplitKNr2    = nil;
     id<MTLComputePipelineState> psoQMatvecQ5K4BlkNr1Sg2    = nil;
     id<MTLComputePipelineState> psoQMatvecQ6K2BlkNr2Sg2    = nil;
+    id<MTLComputePipelineState> psoQMatvecQ4K4BlkSg2       = nil;
     id<MTLComputePipelineState> psoQMatvecIQ4XS2BlkNr2Sg2  = nil;
     id<MTLComputePipelineState> psoQMatvecIQ4XS2BlkNr4Sg2  = nil;
     id<MTLComputePipelineState> psoMoeGateUpIQ4XS2BlkSg2   = nil;
@@ -5911,6 +6255,14 @@ struct MetalTensorOps::Impl {
     bool useSplitCb         = false;
     uint32_t splitCbLayer   = 6;
     bool useFuseMoeRms      = false;
+    bool useOnePassAttention = false;
+    uint32_t attnHeadsPerGroup = 4;  ///< query heads per threadgroup
+    uint32_t attnPartTokens = 64;    ///< tokens per SIMD group up to which a threadgroup takes the whole context
+    bool m25MoeRow          = false;
+    /// Whether the kernels that read whole words can take these experts.
+    static bool tunedIq4Experts(const QuantBinding& qb) {
+        return qb.type == GGMLType::IQ4_XS && qb.cols % 256u == 0u && qb.byte_offset % 4u == 0u && qb.slice_bytes % 4u == 0u;
+    }
     bool useParArgmax       = false;
     bool useFlashGqa        = true;
     bool useGpuSampleFilter = true;
@@ -5918,6 +6270,7 @@ struct MetalTensorOps::Impl {
     bool m25Q8             = false;
     bool m25Q5k            = false;
     bool m25Q6k            = false;
+    bool m25Q4k            = false;
     bool m25Iq4xs          = false;
     int  m25Iq4xsNr        = 2;
     bool m25MoeSg2         = false;
@@ -6001,6 +6354,7 @@ struct MetalTensorOps::Impl {
     id<MTLBuffer> stateKCache       = nil;
     id<MTLBuffer> stateVCache       = nil;
     // M2.5+ FlashDecoding GQA + GPU sample pre-filter scratch buffers
+    id<MTLBuffer> stateRopeFreq     = nil;  ///< turn per position of every pair of a head
     id<MTLBuffer> stateFlashM       = nil;
     id<MTLBuffer> stateFlashL       = nil;
     id<MTLBuffer> stateFlashO       = nil;
@@ -6117,7 +6471,7 @@ struct MetalTensorOps::Impl {
         stateFfnGate = stateFfnUp = stateFfnDown = nil;
         stateRouterLogits = stateTopExperts = stateTopWeights = nil;
         stateLogits = stateBestToken = stateArgmaxVals = stateArgmaxIdxs = stateKCache = stateVCache = nil;
-        stateFlashM = stateFlashL = stateFlashO = nil;
+        stateFlashM = stateFlashL = stateFlashO = stateRopeFreq = nil;
         stateBestVal = stateCandCount = stateCandVals = stateCandIdxs = stateRecentTokens = nil;
 
         stateBatchTokens = stateBatchHidden = stateBatchNormed = nil;
@@ -6267,6 +6621,11 @@ struct MetalTensorOps::Impl {
             plan.pso = psoQMatvecQ5K4BlkNr1Sg2; plan.rows_per_tg = 2; plan.tg_threads = 64;
             plan.kernel_name = "hydroxl_qmatvec_q5k_4blk_nr1_sg2";
             plan.reason = "M2.5 Q5_K 4-blk NR0=1 NSG=2";
+        } else if (m25Q4k && qb.type == GGMLType::Q4_K && (qb.cols % 256u) == 0u && (qb.byte_offset % 4u) == 0u &&
+                   psoQMatvecQ4K4BlkSg2) {
+            plan.pso = psoQMatvecQ4K4BlkSg2; plan.rows_per_tg = 2; plan.tg_threads = 64;
+            plan.kernel_name = "hydroxl_qmatvec_q4k_4blk_sg2";
+            plan.reason = "Q4_K 4-blk NR0=1 NSG=2";
         } else if (m25Q6k && qb.type == GGMLType::Q6_K && (qb.cols % 256u) == 0u && psoQMatvecQ6K2BlkNr2Sg2) {
             plan.pso = psoQMatvecQ6K2BlkNr2Sg2; plan.rows_per_tg = 4; plan.tg_threads = 64;
             plan.kernel_name = "hydroxl_qmatvec_q6k_2blk_nr2_sg2";
@@ -6652,6 +7011,25 @@ struct MetalTensorOps::Impl {
         telemetryDispatches += 1;
     }
 
+    /// hidden += delta, then out = norm(hidden), in one step.
+    void encodeResidualRms(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> hidden, id<MTLBuffer> delta,
+                           id<MTLBuffer> w_buf, id<MTLBuffer> out_buf, uint32_t n, float eps) {
+        RmsPC pc{n, eps};
+        const bool wide = psoResRmsWide != nil && (n % 4u) == 0u;
+        [enc setComputePipelineState:(wide ? psoResRmsWide : psoResRmsSimd)];
+        [enc setBuffer:hidden offset:0 atIndex:0];
+        [enc setBuffer:delta offset:0 atIndex:1];
+        [enc setBuffer:w_buf offset:0 atIndex:2];
+        [enc setBuffer:out_buf offset:0 atIndex:3];
+        [enc setBytes:&pc length:sizeof(pc) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(wide ? wideThreads(psoResRmsWide, n) : 128, 1, 1)];
+        telemetryDispatches += 1;
+    }
+    /// A thread for every four values, in whole SIMD groups, as far as the kernel permits.
+    static NSUInteger wideThreads(id<MTLComputePipelineState> pso, uint32_t n) {
+        return std::min<NSUInteger>({(n / 4u + 31u) & ~31u, 1024u, pso.maxTotalThreadsPerThreadgroup & ~NSUInteger{31}});
+    }
     void encodeElemwise(id<MTLComputeCommandEncoder> enc,
                         id<MTLBuffer> a_buf, id<MTLBuffer> b_buf, id<MTLBuffer> out_buf,
                         uint32_t n, uint32_t op_type, float scale = 1.0f) {
@@ -6747,6 +7125,7 @@ bool MetalTensorOps::initialize(std::string& error_out) {
         impl_->psoRmsSimdBatch     = impl_->makePso("hydroxl_rmsnorm_simd_batch", pso_err);
         impl_->psoQkNormRopeKV     = impl_->makePso("hydroxl_qk_norm_rope_kvwrite", pso_err);
         impl_->psoQkNormRopeKVB    = impl_->makePso("hydroxl_qk_norm_rope_kvwrite_batch", pso_err);
+        impl_->psoAttnDecode       = impl_->makePso("hydroxl_attention_decode", pso_err);
         impl_->psoAttnF16          = impl_->makePso("hydroxl_gqa_attention_f16kv", pso_err);
         impl_->psoAttnF16Batch     = impl_->makePso("hydroxl_gqa_attention_f16kv_batch", pso_err);
         impl_->psoMoeRoute         = impl_->makePso("hydroxl_moe_route_topk", pso_err);
@@ -6786,6 +7165,10 @@ bool MetalTensorOps::initialize(std::string& error_out) {
         impl_->psoAttnF16OnlineB     = impl_->makePso("hydroxl_gqa_attention_f16kv_online_batch", pso_err);
         impl_->psoResRmsSimd         = impl_->makePso("hydroxl_residual_rmsnorm_simd", pso_err);
         impl_->psoResRmsSimdB        = impl_->makePso("hydroxl_residual_rmsnorm_simd_batch", pso_err);
+        impl_->psoResRmsWide         = impl_->makePso("hydroxl_residual_rmsnorm_wide", pso_err);
+        impl_->psoMoeReduceRmsWide   = impl_->makePso("hydroxl_moe_reduce_residual_rmsnorm_wide", pso_err);
+        impl_->psoMoeGateUpRow       = impl_->makePso("hydroxl_moe_decode_gate_up_iq4xs_row", pso_err);
+        impl_->psoMoeDownRow4        = impl_->makePso("hydroxl_moe_decode_down_iq4xs_row4", pso_err);
         impl_->psoQMatvecQ8_0Nr4     = impl_->makePso("hydroxl_qmatvec_q8_0_nr4_simd", pso_err);
         impl_->psoQMatvecQ4KNr4      = impl_->makePso("hydroxl_qmatvec_q4k_nr4_simd", pso_err);
         impl_->psoQMatvecQ5KNr4      = impl_->makePso("hydroxl_qmatvec_q5k_nr4_simd", pso_err);
@@ -6824,6 +7207,7 @@ bool MetalTensorOps::initialize(std::string& error_out) {
         impl_->psoQMatvecQ8_0SplitKNr2   = impl_->makePso("hydroxl_qmatvec_q8_0_splitk_nr2", pso_err);
         impl_->psoQMatvecQ5K4BlkNr1Sg2   = impl_->makePso("hydroxl_qmatvec_q5k_4blk_nr1_sg2", pso_err);
         impl_->psoQMatvecQ6K2BlkNr2Sg2   = impl_->makePso("hydroxl_qmatvec_q6k_2blk_nr2_sg2", pso_err);
+        impl_->psoQMatvecQ4K4BlkSg2      = impl_->makePso("hydroxl_qmatvec_q4k_4blk_sg2", pso_err);
         impl_->psoQMatvecIQ4XS2BlkNr2Sg2 = impl_->makePso("hydroxl_qmatvec_iq4xs_2blk_nr2_sg2", pso_err);
         impl_->psoQMatvecIQ4XS2BlkNr4Sg2 = impl_->makePso("hydroxl_qmatvec_iq4xs_2blk_nr4_sg2", pso_err);
         impl_->psoMoeGateUpIQ4XS2BlkSg2  = impl_->makePso("hydroxl_moe_decode_gate_up_swiglu_iq4xs_2blk_sg2", pso_err);
@@ -7266,14 +7650,20 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
             int lv = std::atoi(v);
             if (lv > 0 && static_cast<uint32_t>(lv) < hp.n_layers) impl_->splitCbLayer = static_cast<uint32_t>(lv);
         }
-        impl_->useFuseMoeRms    = envFlag("HETEROACCEL_METAL_FUSE_MOE_RMS",    false);
+        impl_->useFuseMoeRms    = envFlag("HETEROACCEL_METAL_FUSE_MOE_RMS",    impl_->psoMoeReduceRmsWide != nil);
+        impl_->m25MoeRow        = envFlag("HETEROACCEL_METAL_M25_MOE_ROW",     true);
         impl_->useParArgmax     = envFlag("HETEROACCEL_METAL_PAR_ARGMAX",      true);
         impl_->useFlashGqa      = envFlag("HETEROACCEL_METAL_FLASH_GQA",       true);
+        impl_->useOnePassAttention = envFlag("HETEROACCEL_METAL_ONE_PASS_ATTENTION", true);
+        if (const char* v = std::getenv("HETEROACCEL_METAL_ATTENTION_PART")) {  // tests use it to divide short contexts
+            impl_->attnPartTokens = static_cast<uint32_t>(std::clamp(std::atoi(v), 1, 1024));
+        }
         impl_->useGpuSampleFilter = envFlag("HETEROACCEL_METAL_GPU_SAMPLE_FILTER", true);
         impl_->m25Router        = envFlag("HETEROACCEL_METAL_M25_ROUTER",      true);
         impl_->m25Q8            = envFlag("HETEROACCEL_METAL_M25_Q8",          true);
         impl_->m25Q5k           = envFlag("HETEROACCEL_METAL_M25_Q5K",         true);
         impl_->m25Q6k           = envFlag("HETEROACCEL_METAL_M25_Q6K",         true);
+        impl_->m25Q4k           = envFlag("HETEROACCEL_METAL_M25_Q4K",         true);
         impl_->m25Iq4xs         = envFlag("HETEROACCEL_METAL_M25_IQ4XS",       true);
         impl_->m25Iq4xsNr       = 2;
         if (const char* v = std::getenv("HETEROACCEL_METAL_M25_IQ4XS_NR")) {
@@ -7376,6 +7766,16 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
         impl_->stateArgmaxIdxs   = impl_->allocPrivateStateBuf(128u * sizeof(uint32_t));
         // M2.5+ FlashDecoding GQA + GPU sample pre-filter scratch
         constexpr uint32_t kMaxFlashSplits = 32u;
+        {
+            const uint32_t rot = hp.n_rope_dim > 0u ? hp.n_rope_dim : hd;
+            std::vector<float> freq(std::max<size_t>(rot / 2u, hd / 2u), 0.0f);
+            for (uint32_t i = 0; i < rot / 2u; ++i) {
+                const float factor = i < hp.rope_factors.size() ? hp.rope_factors[i] : 1.0f;
+                freq[i] = hp.rope_freq_scale / (std::pow(hp.rope_freq_base, static_cast<float>(2u * i) / static_cast<float>(rot)) * factor);
+            }
+            impl_->stateRopeFreq = [impl_->device newBufferWithBytes:freq.data() length:freq.size() * sizeof(float)
+                                                             options:MTLResourceStorageModeShared];
+        }
         impl_->stateFlashM       = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_heads) * kMaxFlashSplits * sizeof(float));
         impl_->stateFlashL       = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_heads) * kMaxFlashSplits * sizeof(float));
         impl_->stateFlashO       = impl_->allocPrivateStateBuf(static_cast<size_t>(hp.n_heads) * kMaxFlashSplits * hd * sizeof(float));
@@ -7538,6 +7938,32 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                        hp.n_kv_heads > 0u && (hp.n_heads % hp.n_kv_heads) == 0u &&
                                        gqa_ratio >= 2u && gqa_ratio <= 8u &&
                                        hd <= 128u && (hd % 4u) == 0u;
+            // One pass per layer for rotation, cache and attention. Query heads that share a key/value head go into the same
+            // threadgroup; the context is divided among its SIMD groups and, when long, among several threadgroups.
+            const uint32_t rot_dim = hp.n_rope_dim > 0u ? hp.n_rope_dim : hd;
+            const uint32_t attn_len = seq_len - start_t;
+            uint32_t attn_heads = std::min(gqa_ratio, impl_->attnHeadsPerGroup);
+            while (attn_heads > 1u && gqa_ratio % attn_heads != 0u) --attn_heads;
+            const uint32_t attn_max_parts = attn_heads > 0u ? static_cast<uint32_t>(std::min<NSUInteger>(
+                32u, impl_->psoAttnDecode.maxTotalThreadsPerThreadgroup / 32u)) / attn_heads : 0u;
+            const bool one_pass_attention = impl_->useOnePassAttention && impl_->psoAttnDecode != nil && impl_->stateFlashM != nil &&
+                                            hd <= 128u && hd % 8u == 0u && rot_dim == hd && attn_max_parts > 0u &&
+                                            hp.n_heads % hp.n_kv_heads == 0u;
+            const uint32_t attn_parts = std::max(1u, std::min(attn_max_parts, (attn_len + 7u) / 8u));
+            const uint32_t attn_group_tokens = std::max(1u, attn_max_parts * impl_->attnPartTokens);
+            const uint32_t attn_splits = std::min(32u, (attn_len + attn_group_tokens - 1u) / attn_group_tokens);
+            auto encodeAttentionSum = [&](uint32_t l, uint32_t n_splits) {
+                AttnF16FlashPC spc{seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
+                                   l, n_splits, attn_scale, hp.attn_logit_softcap};
+                [e setComputePipelineState:impl_->psoAttnF16FlashS2];
+                [e setBuffer:impl_->stateFlashM offset:0 atIndex:0];
+                [e setBuffer:impl_->stateFlashL offset:0 atIndex:1];
+                [e setBuffer:impl_->stateFlashO offset:0 atIndex:2];
+                [e setBuffer:impl_->stateAttnOut offset:0 atIndex:3];
+                [e setBytes:&spc length:sizeof(spc) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(hp.n_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                impl_->telemetryDispatches += 1;
+            };
             const bool use_online_gqa = (impl_->psoAttnF16Online != nil && hd <= 256u && (hd % 4u) == 0u);
             const bool use_warp32     = (impl_->psoMoeRouteWarp32 != nil && hp.n_experts <= 512u && hp.n_experts_used <= 16u);
             const bool use_res_rms    = (impl_->psoResRmsSimd != nil);
@@ -7614,6 +8040,33 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                 }
                 barrier();
 
+                if (one_pass_attention) {
+                    AttnDecodePC apc{
+                        seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq, l, attn_heads, attn_parts, attn_splits,
+                        neox ? 1u : 0u, lb.attn_q_norm.valid ? 1u : 0u, lb.attn_k_norm.valid ? 1u : 0u,
+                        lb.attn_q_bias.valid ? 1u : 0u, lb.attn_k_bias.valid ? 1u : 0u, lb.attn_v_bias.valid ? 1u : 0u,
+                        hp.rms_norm_eps, attn_scale, hp.attn_logit_softcap
+                    };
+                    auto orDummy = [&](const F32Binding& b) { return b.valid ? b.buf : impl_->dummyF32; };
+                    id<MTLBuffer> bufs[] = {impl_->stateQ, impl_->stateK, impl_->stateV, orDummy(lb.attn_q_norm), orDummy(lb.attn_k_norm),
+                                            orDummy(lb.attn_q_bias), orDummy(lb.attn_k_bias), orDummy(lb.attn_v_bias),
+                                            impl_->stateKCache, impl_->stateVCache};
+                    [e setComputePipelineState:impl_->psoAttnDecode];
+                    for (NSUInteger i = 0; i < 10u; ++i) [e setBuffer:bufs[i] offset:0 atIndex:i];
+                    [e setBytes:&apc length:sizeof(apc) atIndex:10];
+                    [e setBuffer:impl_->stateRopeFreq offset:0 atIndex:11];
+                    [e setBuffer:impl_->stateAttnOut offset:0 atIndex:12];
+                    [e setBuffer:impl_->stateFlashM offset:0 atIndex:13];
+                    [e setBuffer:impl_->stateFlashL offset:0 atIndex:14];
+                    [e setBuffer:impl_->stateFlashO offset:0 atIndex:15];
+                    [e dispatchThreadgroups:MTLSizeMake(hp.n_heads / attn_heads, attn_splits, 1)
+                        threadsPerThreadgroup:MTLSizeMake(attn_heads * attn_parts * 32u, 1, 1)];
+                    impl_->telemetryDispatches += 1;
+                    if (attn_splits > 1u) {
+                        barrier();
+                        encodeAttentionSum(l, attn_splits);
+                    }
+                } else {
                 // QK norm + RoPE + KV write
                 {
                     QkNormRopeKVPC qpc{
@@ -7638,6 +8091,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     [e setBuffer:impl_->stateKCache offset:0 atIndex:8];
                     [e setBuffer:impl_->stateVCache offset:0 atIndex:9];
                     [e setBytes:&qpc length:sizeof(qpc) atIndex:10];
+                    [e setBuffer:impl_->stateRopeFreq offset:0 atIndex:11];
                     [e dispatchThreadgroups:MTLSizeMake(hp.n_heads + hp.n_kv_heads, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     impl_->telemetryDispatches += 1;
@@ -7666,15 +8120,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     impl_->telemetryDispatches += 1;
                     if (n_splits > 1u) {
                         barrier();
-                        [e setComputePipelineState:impl_->psoAttnF16FlashS2];
-                        [e setBuffer:impl_->stateFlashM offset:0 atIndex:0];
-                        [e setBuffer:impl_->stateFlashL offset:0 atIndex:1];
-                        [e setBuffer:impl_->stateFlashO offset:0 atIndex:2];
-                        [e setBuffer:impl_->stateAttnOut offset:0 atIndex:3];
-                        [e setBytes:&fpc length:sizeof(fpc) atIndex:4];
-                        [e dispatchThreadgroups:MTLSizeMake(hp.n_heads, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                        impl_->telemetryDispatches += 1;
+                        encodeAttentionSum(l, n_splits);
                     }
                 } else {
                     AttnF16PC apc{seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
@@ -7699,6 +8145,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     impl_->telemetryDispatches += 1;
                 }
+                }
                 barrier();
 
                 // Attention output projection
@@ -7716,15 +8163,8 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                            hp.n_embd, hp.rms_norm_eps);
                     barrier();
                 } else if (use_res_rms) {
-                    RmsPC rpc{hp.n_embd, hp.rms_norm_eps};
-                    [e setComputePipelineState:impl_->psoResRmsSimd];
-                    [e setBuffer:impl_->stateHidden offset:0 atIndex:0];
-                    [e setBuffer:impl_->stateAttnProj offset:0 atIndex:1];
-                    [e setBuffer:lb.ffn_norm.buf offset:0 atIndex:2];
-                    [e setBuffer:impl_->stateNormed offset:0 atIndex:3];
-                    [e setBytes:&rpc length:sizeof(rpc) atIndex:4];
-                    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    impl_->telemetryDispatches += 1;
+                    impl_->encodeResidualRms(e, impl_->stateHidden, impl_->stateAttnProj, lb.ffn_norm.buf, impl_->stateNormed,
+                                             hp.n_embd, hp.rms_norm_eps);
                     barrier();
                 } else {
                     impl_->encodeElemwise(e, impl_->stateHidden, impl_->stateAttnProj, impl_->stateHidden, hp.n_embd, 0u);
@@ -7762,6 +8202,8 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                             static_cast<uint32_t>(lb.ffn_gate_exps.type),
                             static_cast<uint32_t>(lb.ffn_up_exps.type)
                         };
+                        const bool use_moe_gu_row = impl_->m25MoeRow && !impl_->m25MoeSg2 && impl_->psoMoeGateUpRow &&
+                                                    Impl::tunedIq4Experts(lb.ffn_gate_exps) && Impl::tunedIq4Experts(lb.ffn_up_exps);
                         const bool use_moe_gu_2blk_sg2 = impl_->m25MoeSg2 && impl_->psoMoeGateUpIQ4XS2BlkSg2 &&
                                                          lb.ffn_gate_exps.type == GGMLType::IQ4_XS &&
                                                          lb.ffn_up_exps.type == GGMLType::IQ4_XS &&
@@ -7770,7 +8212,8 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                                      lb.ffn_gate_exps.type == GGMLType::IQ4_XS &&
                                                      lb.ffn_up_exps.type == GGMLType::IQ4_XS &&
                                                      (hp.n_embd % 256u) == 0u;
-                        [e setComputePipelineState:(use_moe_gu_2blk_sg2 ? impl_->psoMoeGateUpIQ4XS2BlkSg2
+                        [e setComputePipelineState:(use_moe_gu_row ? impl_->psoMoeGateUpRow
+                                                  : use_moe_gu_2blk_sg2 ? impl_->psoMoeGateUpIQ4XS2BlkSg2
                                                   : (use_moe_gu_2blk ? impl_->psoMoeGateUpIQ4XS2Blk
                                                   : (use_moe_gu_nr2 ? impl_->psoMoeDecodeGateUpNr2 : impl_->psoMoeDecodeGateUp)))];
                         [e setBuffer:lb.ffn_gate_exps.buf offset:0 atIndex:0];
@@ -7779,7 +8222,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                         [e setBuffer:impl_->stateTopExperts offset:0 atIndex:3];
                         [e setBytes:&mpc length:sizeof(mpc) atIndex:4];
                         [e setBuffer:lb.ffn_up_exps.buf offset:0 atIndex:5];
-                        [e dispatchThreadgroups:MTLSizeMake(use_moe_gu_2blk_sg2 ? moe_gu_gx_sg2 : moe_gu_gx, hp.n_experts_used, 1)
+                        [e dispatchThreadgroups:MTLSizeMake(use_moe_gu_row || use_moe_gu_2blk_sg2 ? moe_gu_gx_sg2 : moe_gu_gx, hp.n_experts_used, 1)
                             threadsPerThreadgroup:MTLSizeMake(use_moe_gu_2blk_sg2 ? 64 : 128, 1, 1)];
                         impl_->telemetryDispatches += 1;
                     }
@@ -7810,6 +8253,9 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                 lb.ffn_down_exps.byte_offset, lb.ffn_down_exps.slice_bytes, lb.ffn_down_exps.row_bytes,
                                 hp.n_embd, hp.n_ff_exp, static_cast<uint32_t>(lb.ffn_down_exps.type)
                             };
+                            const bool use_moe_d_row4 = impl_->m25MoeRow && !impl_->m25MoeSg2 && !impl_->m25MoeDownNb3 &&
+                                                        impl_->psoMoeDownRow4 && Impl::tunedIq4Experts(lb.ffn_down_exps) &&
+                                                        hp.n_embd % 4u == 0u;
                             const bool use_moe_d_1blk_sg2 = impl_->m25MoeDownNb3 && impl_->psoMoeDownIQ4XS1BlkSg2 &&
                                                             lb.ffn_down_exps.type == GGMLType::IQ4_XS &&
                                                             (hp.n_ff_exp % 256u) == 0u;
@@ -7821,7 +8267,8 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                                         lb.ffn_down_exps.type == GGMLType::IQ4_XS &&
                                                         (hp.n_ff_exp % 256u) == 0u;
                             const bool d_sg2 = use_moe_d_1blk_sg2 || use_moe_d_2blk_sg2;
-                            [e setComputePipelineState:(use_moe_d_1blk_sg2 ? impl_->psoMoeDownIQ4XS1BlkSg2
+                            [e setComputePipelineState:(use_moe_d_row4 ? impl_->psoMoeDownRow4
+                                                      : use_moe_d_1blk_sg2 ? impl_->psoMoeDownIQ4XS1BlkSg2
                                                       : (use_moe_d_2blk_sg2 ? impl_->psoMoeDownIQ4XS2BlkSg2
                                                       : (use_moe_d_2blk ? impl_->psoMoeDownIQ4XS2Blk
                                                       : (use_moe_d_nr2 ? impl_->psoMoeDecodeDownNr2 : impl_->psoMoeDecodeDown))))];
@@ -7830,7 +8277,8 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                             [e setBuffer:impl_->stateMoeOut offset:0 atIndex:2];
                             [e setBuffer:impl_->stateTopExperts offset:0 atIndex:3];
                             [e setBytes:&dpc length:sizeof(dpc) atIndex:4];
-                            [e dispatchThreadgroups:MTLSizeMake(d_sg2 ? moe_d_gx_sg2 : moe_d_gx, hp.n_experts_used, 1)
+                            [e dispatchThreadgroups:MTLSizeMake(use_moe_d_row4 ? (hp.n_embd + 15u) / 16u : d_sg2 ? moe_d_gx_sg2 : moe_d_gx,
+                                                                 hp.n_experts_used, 1)
                                 threadsPerThreadgroup:MTLSizeMake(d_sg2 ? 64 : 128, 1, 1)];
                             impl_->telemetryDispatches += 1;
                         }
@@ -7842,14 +8290,15 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                 ? impl_->layerBindings[l + 1u].attn_norm.buf
                                 : impl_->bindOutputNorm.buf;
                             MoeReduceRmsPC rpc{hp.n_embd, hp.n_experts_used, hp.rms_norm_eps};
-                            [e setComputePipelineState:impl_->psoMoeReduceRmsSimd];
+                            const bool wide = impl_->psoMoeReduceRmsWide != nil && (hp.n_embd % 4u) == 0u;
+                            [e setComputePipelineState:(wide ? impl_->psoMoeReduceRmsWide : impl_->psoMoeReduceRmsSimd)];
                             [e setBuffer:impl_->stateHidden offset:0 atIndex:0];
                             [e setBuffer:impl_->stateMoeOut offset:0 atIndex:1];
                             [e setBuffer:impl_->stateTopWeights offset:0 atIndex:2];
                             [e setBuffer:next_w offset:0 atIndex:3];
                             [e setBuffer:impl_->stateNormed offset:0 atIndex:4];
                             [e setBytes:&rpc length:sizeof(rpc) atIndex:5];
-                            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(wide ? Impl::wideThreads(impl_->psoMoeReduceRmsWide, hp.n_embd) : 256, 1, 1)];
                             impl_->telemetryDispatches += 1;
                             if (l + 1u < hp.n_layers) attn_norm_done = true;
                             else output_norm_done = true;
@@ -7879,7 +8328,15 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                                hp.n_embd, hp.rms_norm_eps);
                         barrier();
                     }
-                    impl_->encodeElemwise(e, impl_->stateHidden, impl_->stateFfnDown, impl_->stateHidden, hp.n_embd, 0u);
+                    const bool last = l + 1u == hp.n_layers;
+                    if (use_res_rms && (!last || want_head)) {
+                        impl_->encodeResidualRms(e, impl_->stateHidden, impl_->stateFfnDown,
+                                                 last ? impl_->bindOutputNorm.buf : impl_->layerBindings[l + 1u].attn_norm.buf,
+                                                 impl_->stateNormed, hp.n_embd, hp.rms_norm_eps);
+                        (last ? output_norm_done : attn_norm_done) = true;
+                    } else {
+                        impl_->encodeElemwise(e, impl_->stateHidden, impl_->stateFfnDown, impl_->stateHidden, hp.n_embd, 0u);
+                    }
                     barrier();
                 }
 
@@ -8189,6 +8646,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                 [e setBuffer:impl_->stateKCache offset:0 atIndex:8];
                 [e setBuffer:impl_->stateVCache offset:0 atIndex:9];
                 [e setBytes:&qpc length:sizeof(qpc) atIndex:10];
+                [e setBuffer:impl_->stateRopeFreq offset:0 atIndex:11];
                 [e dispatchThreadgroups:MTLSizeMake(hp.n_heads + hp.n_kv_heads, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 impl_->telemetryDispatches += 1;
@@ -8735,6 +9193,7 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                     [e setBuffer:impl_->stateKCache offset:0 atIndex:8];
                     [e setBuffer:impl_->stateVCache offset:0 atIndex:9];
                     [e setBytes:&qpc length:sizeof(qpc) atIndex:10];
+                    [e setBuffer:impl_->stateRopeFreq offset:0 atIndex:11];
                     [e dispatchThreadgroups:MTLSizeMake(hp.n_heads + hp.n_kv_heads, B, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     impl_->telemetryDispatches += 1;
@@ -9489,6 +9948,7 @@ void MetalTensorOps::shutdown() {
         impl_->psoQMatvecQ4NL = impl_->psoQMatvecGeneric = nil;
         impl_->psoQMatmulIQ4XS = impl_->psoQMatmulQ5K = impl_->psoQMatmulQ4K = impl_->psoQMatmulGeneric = nil;
         impl_->psoEmbed = impl_->psoEmbedBatch = impl_->psoRmsSimd = impl_->psoRmsSimdBatch = nil;
+        impl_->psoAttnDecode = nil;
         impl_->psoQkNormRopeKV = impl_->psoQkNormRopeKVB = impl_->psoAttnF16 = impl_->psoAttnF16Batch = nil;
         impl_->psoMoeRoute = impl_->psoMoeRouteBatch = impl_->psoMoeAccum = nil;
         impl_->psoMoeDecodeGateUp = impl_->psoMoeDecodeDown = impl_->psoMoeDecodeReduce = nil;
@@ -9503,7 +9963,8 @@ void MetalTensorOps::shutdown() {
         impl_->psoMoeBuildGroupsPar = impl_->psoMoeGroupedGateUp8 = impl_->psoMoeGroupedDown8 = nil;
         impl_->psoMoeGroupedGateUpMma = impl_->psoMoeGroupedDownMma = nil;
         impl_->psoMoeReduceRmsSimd = impl_->psoMoeBatchReduceRms = nil;
-        impl_->psoAttnF16Online = impl_->psoAttnF16OnlineB = impl_->psoResRmsSimd = impl_->psoResRmsSimdB = nil;
+        impl_->psoAttnF16Online = impl_->psoAttnF16OnlineB = impl_->psoResRmsSimd = impl_->psoResRmsSimdB = impl_->psoResRmsWide = impl_->psoMoeReduceRmsWide = nil;
+        impl_->psoMoeGateUpRow = impl_->psoMoeDownRow4 = nil;
         impl_->psoQMatmulQ8_0 = impl_->psoQMatmulMma64x32 = nil;
         impl_->psoQMatvecIQ4XS2BlkNr2 = impl_->psoQMatvecIQ4XS2BlkNr4 = nil;
         impl_->psoMoeGateUpIQ4XS2Blk = impl_->psoMoeDownIQ4XS2Blk = nil;
@@ -9512,7 +9973,7 @@ void MetalTensorOps::shutdown() {
         impl_->psoQMatvecQ8_0VecNr1 = impl_->psoRouterHiOcc = impl_->psoQkvFused = nil;
         impl_->psoArgmaxStage1 = impl_->psoArgmaxStage2 = nil;
         impl_->psoRouterSplitKNr2 = impl_->psoQMatvecQ8_0SplitKNr2 = nil;
-        impl_->psoQMatvecQ5K4BlkNr1Sg2 = impl_->psoQMatvecQ6K2BlkNr2Sg2 = nil;
+        impl_->psoQMatvecQ5K4BlkNr1Sg2 = impl_->psoQMatvecQ6K2BlkNr2Sg2 = impl_->psoQMatvecQ4K4BlkSg2 = nil;
         impl_->psoQMatvecIQ4XS2BlkNr2Sg2 = impl_->psoQMatvecIQ4XS2BlkNr4Sg2 = nil;
         impl_->psoMoeGateUpIQ4XS2BlkSg2 = impl_->psoMoeDownIQ4XS2BlkSg2 = nil;
         impl_->psoMoeDownIQ4XS1BlkSg2 = impl_->psoMoeDownReduceIQ4XSSg2 = nil;

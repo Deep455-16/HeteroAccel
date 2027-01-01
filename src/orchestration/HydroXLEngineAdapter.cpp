@@ -1340,7 +1340,8 @@ bool forwardTokenWithOps(OpsT& ops,
             hydroxl::rope_apply_ext(sc.q_buf_.data(), n_heads,
                                     sc.k_buf_.data(), n_kv,
                                     head_dim, rope_dim, pos,
-                                    rope_base, rope_scale, neox_rope);
+                                    rope_base, rope_scale, neox_rope,
+                                    hp.rope_factors.empty() ? nullptr : hp.rope_factors.data());
 
             if (!kv_cache.writeKV(l, pos, sc.k_buf_.data(), sc.v_buf_.data())) {
                 err = "KV cache write failed at layer " + std::to_string(l);
