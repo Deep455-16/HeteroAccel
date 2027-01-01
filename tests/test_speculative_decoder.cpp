@@ -4,7 +4,6 @@
 #include "mini_test.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <random>
 #include <string>
@@ -20,12 +19,13 @@ constexpr uint32_t VOCAB = 50, SEQ = 600;
 struct ToyModel {
     bool recurrent;
     uint32_t period;                 ///< Repeats itself with this period; 0 = never
-    int token_us = 0, pass_us = 0;   ///< Time per token, and per pass
+    int token_us = 0, pass_us = 0;   ///< Time per token, and per pass, on a simulated clock
     std::vector<uint32_t> fed;       ///< Like a KV cache
     uint64_t state = 1, saved = 0;   ///< Like recurrent state: cannot be truncated
     size_t saved_at = 0;
     bool broken = false;
     int fail_after = -1;
+    double clock_ms = 0;
 
     static uint64_t mix(uint64_t h, uint64_t x) { return (h ^ x) * 1099511628211ull + 7; }
 
@@ -52,10 +52,7 @@ struct ToyModel {
             state = mix(state, tokens[i]);
             if (every || i + 1 == n) row(out.data() + (every ? size_t(i) * VOCAB : 0));
         }
-        if (token_us + pass_us > 0) {  // spin: sleeping is too coarse
-            const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(pass_us + token_us * static_cast<int>(n));
-            while (std::chrono::steady_clock::now() < end) {}
-        }
+        clock_ms += (pass_us + token_us * static_cast<int>(n)) / 1000.0;
         return true;
     }
 
@@ -63,6 +60,7 @@ struct ToyModel {
         SpeculativeDecoder::Model m;
         m.vocab = VOCAB;
         m.max_seq = SEQ;
+        m.now_ms = [this] { return clock_ms; };
         m.run = [this](const uint32_t* t, uint32_t n, uint32_t p, bool e, std::vector<float>& o, std::string& err) { return run(t, n, p, e, o, err); };
         m.truncate = [this](uint32_t pos) {
             broken |= pos > fed.size() || (recurrent && pos != saved_at);

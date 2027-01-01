@@ -75,9 +75,13 @@ uint32_t SpeculativeDecoder::depthFor(uint32_t match, uint32_t available) const 
 
 bool SpeculativeDecoder::timed(const uint32_t* tokens, uint32_t n, uint32_t pos, bool every, std::vector<float>& out,
                                std::string& error) {
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto now = [&] {
+        return model_.now_ms ? model_.now_ms()
+                             : std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const double t0 = now();
     if (!model_.run(tokens, n, pos, every, out, error)) return false;
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const double ms = now() - t0;
     if (n < pass_ms_.size()) pass_ms_[n] = pass_ms_[n] > 0.0 ? pass_ms_[n] * 0.85 + ms * 0.15 : ms;
     return true;
 }

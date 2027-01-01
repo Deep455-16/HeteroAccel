@@ -28,6 +28,7 @@ public:
         uint32_t max_seq = 0;
         uint32_t max_pass = 8;  ///< Most tokens in one checking pass
         double   min_gain = 1.10;  ///< Expected speedup below which single steps are kept
+        std::function<double()> now_ms;  ///< Replaces the clock in tests
         /// Run n tokens from pos. `every`: scores after each token [n * vocab], else after the last one.
         std::function<bool(const uint32_t* tokens, uint32_t n, uint32_t pos, bool every, std::vector<float>& scores,
                            std::string& error)> run;
