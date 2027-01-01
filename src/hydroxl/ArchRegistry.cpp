@@ -92,6 +92,8 @@ ArchRegistry::ArchRegistry() {
         d.activation = FFNActivation::GEGLU;
         d.sqrt_embd_scale = true;
         d.logit_softcap = true;
+        d.attn_softcap = 50.0f;
+        d.final_softcap = 30.0f;
         d.post_norms = true;
         d.sliding_window = true;
         d.swa_period = 2;
@@ -181,7 +183,7 @@ std::vector<std::string> ArchRegistry::executableNames() const {
 bool archHasGpuGraph(const ArchDescriptor& d, bool vulkan) {
     if (d.graph == GraphKind::GATED_DELTA_HYBRID) return !vulkan;  // GatedDeltaMetal
     return d.graph == GraphKind::TRANSFORMER && !(vulkan && d.moe == MoeMode::REQUIRED) &&
-           !d.shared_expert && !d.scale_metadata && !d.swa_own_rope && d.no_rope_interval == 0;
+           !d.shared_expert && !d.scale_metadata && !(vulkan && d.swa_own_rope) && d.no_rope_interval == 0;
 }
 
 std::vector<std::string> ArchRegistry::gpuExecutableNames(bool vulkan) const {
@@ -323,8 +325,8 @@ bool parseModelHParams(const GGUFLoader& gguf, ModelHParams& hp, std::string& er
         hp.attn_scale      = f32("attention.scale", 0.0f);
     }
     if (d->logit_softcap) {
-        hp.attn_logit_softcap  = f32("attn_logit_softcapping", 0.0f);
-        hp.final_logit_softcap = f32("final_logit_softcapping", 0.0f);
+        hp.attn_logit_softcap  = f32("attn_logit_softcapping", d->attn_softcap);
+        hp.final_logit_softcap = f32("final_logit_softcapping", d->final_softcap);
     }
     if (d->attn_scale_embd_layers != 0 && hp.n_layers == d->attn_scale_embd_layers && hp.n_heads > 0) {
         hp.attn_scale = 1.0f / std::sqrt(static_cast<float>(hp.n_embd / hp.n_heads));
@@ -486,8 +488,8 @@ std::string gpuGraphGap(const ModelHParams& hp, bool vulkan, uint32_t max_seq) {
     if (vulkan && !hp.rope_factors.empty()) return "per-frequency RoPE factors (rope_freqs.weight)";
     if (hp.no_rope_interval > 0)            return "layers without RoPE";
     if (hp.residual_scale != 1.0f || hp.logit_scale != 1.0f) return "residual/logit scaling";
-    if (hp.attn_scale != 0.0f)              return "a custom attention scale";
-    if (hp.sliding_window > 0 && hp.swa_period > 0) {
+    if (vulkan && hp.attn_scale != 0.0f)    return "a custom attention scale";
+    if (vulkan && hp.sliding_window > 0 && hp.swa_period > 0) {
         if (hp.swa_own_rope) return "per-layer RoPE bases";
         // Windowed and global layers only differ once the context outgrows the window.
         if (max_seq > hp.sliding_window) return "alternating sliding-window layers";

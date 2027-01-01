@@ -37,6 +37,9 @@ static NSString* const kHydroXLMsl = @R"(
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+// Metal's own tanh returns NaN for large arguments, which real models do produce.
+template <typename T> inline T safe_tanh(T x) { return tanh(clamp(x, T(-15.0f), T(15.0f))); }
+
 constant int8_t kValuesIQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
        1,   13,  25,  38,  53,  69,  89, 113
@@ -594,7 +597,7 @@ kernel void hydroxl_elemwise(
         constexpr float SQRT_2_OVER_PI = 0.79788456080286535588f;
         constexpr float GELU_COEF_A    = 0.044715f;
         float inner = SQRT_2_OVER_PI * (va + GELU_COEF_A * va * va * va);
-        float gelu_val = 0.5f * va * (1.0f + tanh(inner));
+        float gelu_val = 0.5f * va * (1.0f + safe_tanh(inner));
         out[gid] = gelu_val * b[gid];
     } else if (pc.op_type == 4) {
         out[gid] = va * pc.scale;
@@ -1436,7 +1439,7 @@ kernel void hydroxl_gqa_attention_f16kv(
         float dot = 0.0f;
         for (uint d = 0; d < hd; ++d) dot += q_sh[d] * float(kt[d]);
         float s = dot * pc.scale;
-        if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+        if (pc.softcap > 0.0f) s = safe_tanh(s / pc.softcap) * pc.softcap;
         scores[s_base + i] = s;
         local_max = max(local_max, s);
     }
@@ -1519,7 +1522,7 @@ kernel void hydroxl_gqa_attention_f16kv_batch(
         float dot = 0.0f;
         for (uint d = 0; d < hd; ++d) dot += q_sh[d] * float(kt[d]);
         float s = dot * pc.scale;
-        if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+        if (pc.softcap > 0.0f) s = safe_tanh(s / pc.softcap) * pc.softcap;
         scores[s_base + i] = s;
         local_max = max(local_max, s);
     }
@@ -3018,7 +3021,7 @@ kernel void hydroxl_gqa_attention_f16kv_online(
             p_dot += dot(q1, float4(k1));
         }
         float s = simd_sum(p_dot) * pc.scale;
-        if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+        if (pc.softcap > 0.0f) s = safe_tanh(s / pc.softcap) * pc.softcap;
 
         float nm = max(m, s);
         float alpha = (m == -INFINITY) ? 0.0f : exp(m - nm);
@@ -3104,7 +3107,7 @@ kernel void hydroxl_gqa_attention_f16kv_online_batch(
         if (has0) p_dot += dot(q0, float4(*(device const half4*)(k_cache + row_off + d4_0)));
         if (has1) p_dot += dot(q1, float4(*(device const half4*)(k_cache + row_off + d4_1)));
         float s = simd_sum(p_dot) * pc.scale;
-        if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+        if (pc.softcap > 0.0f) s = safe_tanh(s / pc.softcap) * pc.softcap;
         float nm = max(m, s);
         float alpha = (m == -INFINITY) ? 0.0f : exp(m - nm);
         float p = exp(s - nm);
@@ -5708,7 +5711,7 @@ kernel void hydroxl_gqa_attention_f16kv_flash_s1(
         for (uint u = 0u; u < n_valid; ++u) {
             float p_dot = has0 ? dot(q0, float4(k_tile[u][lane])) : 0.0f;
             float s = simd_sum(p_dot) * pc.scale;
-            if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+            if (pc.softcap > 0.0f) s = safe_tanh(s / pc.softcap) * pc.softcap;
             scores_u[u] = s;
             tile_max = max(tile_max, s);
         }
@@ -5868,7 +5871,7 @@ kernel void hydroxl_attention_decode(
     for (; t + 4u <= stop; t += 4u, K += 4u * stride, V += 4u * stride) {
         float4 s = simd_sum(float4(dot(qr, float4(K[0])), dot(qr, float4(K[stride])), dot(qr, float4(K[2u * stride])),
                                    dot(qr, float4(K[3u * stride])))) * pc.scale;
-        if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+        if (pc.softcap > 0.0f) s = safe_tanh(s / pc.softcap) * pc.softcap;
         const float top = max(m, max(max(s.x, s.y), max(s.z, s.w)));
         const float keep = exp2((m - top) * kLog2E);
         const float4 p = exp2((s - top) * kLog2E);
@@ -5878,7 +5881,7 @@ kernel void hydroxl_attention_decode(
     }
     auto attend = [&](float4 key, float4 value) {
         float s = simd_sum(dot(qr, key)) * pc.scale;
-        if (pc.softcap > 0.0f) s = tanh(s / pc.softcap) * pc.softcap;
+        if (pc.softcap > 0.0f) s = safe_tanh(s / pc.softcap) * pc.softcap;
         const float top = max(m, s), keep = exp2((m - top) * kLog2E), p = exp2((s - top) * kLog2E);
         l = l * keep + p;
         acc = acc * keep + p * value;
@@ -6385,7 +6388,9 @@ struct MetalTensorOps::Impl {
     id<MTLBuffer> stateKCache       = nil;
     id<MTLBuffer> stateVCache       = nil;
     // M2.5+ FlashDecoding GQA + GPU sample pre-filter scratch buffers
-    id<MTLBuffer> stateRopeFreq     = nil;  ///< turn per position of every pair of a head
+    id<MTLBuffer> stateRopeFreq     = nil;  ///< turn per position of every pair of a head; two tables if windowed layers have their own
+    NSUInteger ropeTableBytes       = 0;
+    NSUInteger ropeTable(uint32_t l) const { return stateHp.swa_own_rope && stateHp.isWindowedLayer(l) ? ropeTableBytes : 0u; }
     id<MTLBuffer> stateFlashM       = nil;
     id<MTLBuffer> stateFlashL       = nil;
     id<MTLBuffer> stateFlashO       = nil;
@@ -7831,11 +7836,17 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
         constexpr uint32_t kMaxFlashSplits = 32u;
         {
             const uint32_t rot = hp.n_rope_dim > 0u ? hp.n_rope_dim : hd;
-            std::vector<float> freq(std::max<size_t>(rot / 2u, hd / 2u), 0.0f);
-            for (uint32_t i = 0; i < rot / 2u; ++i) {
-                const float factor = i < hp.rope_factors.size() ? hp.rope_factors[i] : 1.0f;
-                freq[i] = hp.rope_freq_scale / (std::pow(hp.rope_freq_base, static_cast<float>(2u * i) / static_cast<float>(rot)) * factor);
-            }
+            const size_t table = (std::max<size_t>(rot / 2u, hd / 2u) + 63u) / 64u * 64u;
+            std::vector<float> freq(table * (hp.swa_own_rope ? 2u : 1u), 0.0f);
+            const auto fill = [&](float* to, float base, float scale) {
+                for (uint32_t i = 0; i < rot / 2u; ++i) {
+                    const float factor = i < hp.rope_factors.size() ? hp.rope_factors[i] : 1.0f;
+                    to[i] = scale / (std::pow(base, static_cast<float>(2u * i) / static_cast<float>(rot)) * factor);
+                }
+            };
+            fill(freq.data(), hp.rope_freq_base, hp.rope_freq_scale);
+            if (hp.swa_own_rope) fill(freq.data() + table, hp.rope_freq_base_swa, 1.0f);
+            impl_->ropeTableBytes = table * sizeof(float);
             impl_->stateRopeFreq = [impl_->device newBufferWithBytes:freq.data() length:freq.size() * sizeof(float)
                                                              options:MTLResourceStorageModeShared];
         }
@@ -7956,9 +7967,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
         const uint32_t q_dim  = hp.n_heads * hd;
         const uint32_t kv_dim = hp.n_kv_heads * hd;
         const uint32_t seq_len = pos + 1u;
-        const uint32_t start_t = (hp.sliding_window > 0u && seq_len > hp.sliding_window)
-                                     ? (seq_len - hp.sliding_window) : 0u;
-        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const float attn_scale = hp.attn_scale != 0.0f ? hp.attn_scale : 1.0f / std::sqrt(static_cast<float>(hd));
         const bool neox = (hp.rope_type == RoPEType::NEOX);
         const uint32_t act_op = (hp.ffn_activation == FFNActivation::GEGLU) ? 3u : 2u;
 
@@ -8002,8 +8011,6 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             // Encodes the pass for one position into cb (and, split, cb0). `ahead`: its token is still being computed.
             auto encodePass = [&](const uint32_t pos, const bool ahead) {
             const uint32_t seq_len = pos + 1u;
-            const uint32_t start_t = (hp.sliding_window > 0u && seq_len > hp.sliding_window)
-                                         ? (seq_len - hp.sliding_window) : 0u;
             cb0 = nil;
             cb = newCb();
             e = newEnc(cb);
@@ -8018,7 +8025,6 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             // One pass per layer for rotation, cache and attention. Query heads that share a key/value head go into the same
             // threadgroup; the context is divided among its SIMD groups and, when long, among several threadgroups.
             const uint32_t rot_dim = hp.n_rope_dim > 0u ? hp.n_rope_dim : hd;
-            const uint32_t attn_len = seq_len - start_t;
             uint32_t attn_heads = std::min(gqa_ratio, impl_->attnHeadsPerGroup);
             while (attn_heads > 1u && gqa_ratio % attn_heads != 0u) --attn_heads;
             const uint32_t attn_max_parts = attn_heads > 0u ? static_cast<uint32_t>(std::min<NSUInteger>(
@@ -8026,10 +8032,15 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             const bool one_pass_attention = impl_->useOnePassAttention && impl_->psoAttnDecode != nil && impl_->stateFlashM != nil &&
                                             hd <= 128u && hd % 8u == 0u && rot_dim == hd && attn_max_parts > 0u &&
                                             hp.n_heads % hp.n_kv_heads == 0u;
-            const uint32_t attn_parts = std::max(1u, std::min(attn_max_parts, (attn_len + 7u) / 8u));
-            const uint32_t attn_group_tokens = std::max(1u, attn_max_parts * impl_->attnPartTokens);
-            const uint32_t attn_splits = std::min(32u, (attn_len + attn_group_tokens - 1u) / attn_group_tokens);
-            auto encodeAttentionSum = [&](uint32_t l, uint32_t n_splits) {
+            // What a layer attends to: the whole context, or a window at its end.
+            struct Span { uint32_t start_t, parts, splits; };
+            const auto spanOf = [&](uint32_t window) {
+                const uint32_t start = window > 0u && seq_len > window ? seq_len - window : 0u, len = seq_len - start;
+                const uint32_t group_tokens = std::max(1u, attn_max_parts * impl_->attnPartTokens);
+                return Span{start, std::max(1u, std::min(attn_max_parts, (len + 7u) / 8u)), std::min(32u, (len + group_tokens - 1u) / group_tokens)};
+            };
+            const Span spans[2] = {spanOf(0u), spanOf(hp.sliding_window)};
+            auto encodeAttentionSum = [&](uint32_t l, uint32_t start_t, uint32_t n_splits) {
                 AttnF16FlashPC spc{seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
                                    l, n_splits, attn_scale, hp.attn_logit_softcap};
                 [e setComputePipelineState:impl_->psoAttnF16FlashS2];
@@ -8097,6 +8108,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             for (uint32_t l = 0; l < hp.n_layers; ++l) {
                 const auto& lb = impl_->layerBindings[l];
                 const bool combined = lb.combined && !attn_norm_done;
+                const auto [start_t, attn_parts, attn_splits] = spans[hp.isWindowedLayer(l) ? 1 : 0];
 
                 if (!attn_norm_done && !combined) {
                     impl_->encodeRmsSingle(e, impl_->stateHidden, lb.attn_norm.buf, impl_->stateNormed,
@@ -8161,7 +8173,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     impl_->use(e, Impl::kAttention, impl_->psoAttnDecode);
                     for (NSUInteger i = 0; i < 10u; ++i) [e setBuffer:bufs[i] offset:0 atIndex:i];
                     [e setBytes:&apc length:sizeof(apc) atIndex:10];
-                    [e setBuffer:impl_->stateRopeFreq offset:0 atIndex:11];
+                    [e setBuffer:impl_->stateRopeFreq offset:impl_->ropeTable(l) atIndex:11];
                     [e setBuffer:impl_->stateAttnOut offset:0 atIndex:12];
                     [e setBuffer:impl_->stateFlashM offset:0 atIndex:13];
                     [e setBuffer:impl_->stateFlashL offset:0 atIndex:14];
@@ -8171,7 +8183,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     impl_->telemetryDispatches += 1;
                     if (attn_splits > 1u) {
                         barrier();
-                        encodeAttentionSum(l, attn_splits);
+                        encodeAttentionSum(l, start_t, attn_splits);
                     }
                 } else {
                 // QK norm + RoPE + KV write
@@ -8184,7 +8196,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                         lb.attn_q_bias.valid ? 1u : 0u,
                         lb.attn_k_bias.valid ? 1u : 0u,
                         lb.attn_v_bias.valid ? 1u : 0u,
-                        hp.rms_norm_eps, hp.rope_freq_base, hp.rope_freq_scale, l
+                        hp.rms_norm_eps, hp.layerRopeBase(l), hp.layerRopeScale(l), l
                     };
                     [e setComputePipelineState:impl_->psoQkNormRopeKV];
                     [e setBuffer:impl_->stateQ offset:0 atIndex:0];
@@ -8198,7 +8210,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     [e setBuffer:impl_->stateKCache offset:0 atIndex:8];
                     [e setBuffer:impl_->stateVCache offset:0 atIndex:9];
                     [e setBytes:&qpc length:sizeof(qpc) atIndex:10];
-                    [e setBuffer:impl_->stateRopeFreq offset:0 atIndex:11];
+                    [e setBuffer:impl_->stateRopeFreq offset:impl_->ropeTable(l) atIndex:11];
                     [e dispatchThreadgroups:MTLSizeMake(hp.n_heads + hp.n_kv_heads, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     impl_->telemetryDispatches += 1;
@@ -8227,7 +8239,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     impl_->telemetryDispatches += 1;
                     if (n_splits > 1u) {
                         barrier();
-                        encodeAttentionSum(l, n_splits);
+                        encodeAttentionSum(l, start_t, n_splits);
                     }
                 } else {
                     AttnF16PC apc{seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
@@ -8759,7 +8771,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     lb.attn_q_bias.valid ? 1u : 0u,
                     lb.attn_k_bias.valid ? 1u : 0u,
                     lb.attn_v_bias.valid ? 1u : 0u,
-                    hp.rms_norm_eps, hp.rope_freq_base, hp.rope_freq_scale, l
+                    hp.rms_norm_eps, hp.layerRopeBase(l), hp.layerRopeScale(l), l
                 };
                 [e setComputePipelineState:impl_->psoQkNormRopeKV];
                 [e setBuffer:impl_->stateQ offset:0 atIndex:0];
@@ -8773,7 +8785,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                 [e setBuffer:impl_->stateKCache offset:0 atIndex:8];
                 [e setBuffer:impl_->stateVCache offset:0 atIndex:9];
                 [e setBytes:&qpc length:sizeof(qpc) atIndex:10];
-                [e setBuffer:impl_->stateRopeFreq offset:0 atIndex:11];
+                [e setBuffer:impl_->stateRopeFreq offset:impl_->ropeTable(l) atIndex:11];
                 [e dispatchThreadgroups:MTLSizeMake(hp.n_heads + hp.n_kv_heads, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 impl_->telemetryDispatches += 1;
@@ -8781,7 +8793,8 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
 
             if (!runStep("gqa_attention_f16kv", "F16", "[Q:" + std::to_string(q_dim) + ",seq:" + std::to_string(seq_len) + "]",
                          "[" + std::to_string(q_dim) + "]", [&](id<MTLComputeCommandEncoder> e) {
-                AttnF16PC apc{seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
+                const uint32_t window = hp.layerWindow(l);
+                AttnF16PC apc{seq_len, window > 0u && seq_len > window ? seq_len - window : 0u, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
                               l, attn_scale, hp.attn_logit_softcap};
                 if (impl_->psoAttnF16Online && hd <= 256u && (hd % 4u) == 0u) {
                     impl_->lastSelectedKernel = "hydroxl_gqa_attention_f16kv_online";
@@ -9164,7 +9177,7 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
         const uint32_t hd = (hp.n_head_dim > 0) ? hp.n_head_dim : (hp.n_embd / hp.n_heads);
         const uint32_t q_dim  = hp.n_heads * hd;
         const uint32_t kv_dim = hp.n_kv_heads * hd;
-        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        const float attn_scale = hp.attn_scale != 0.0f ? hp.attn_scale : 1.0f / std::sqrt(static_cast<float>(hd));
         const bool neox = (hp.rope_type == RoPEType::NEOX);
         const uint32_t act_op = (hp.ffn_activation == FFNActivation::GEGLU) ? 3u : 2u;
 
@@ -9316,7 +9329,7 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                         lb.attn_q_bias.valid ? 1u : 0u,
                         lb.attn_k_bias.valid ? 1u : 0u,
                         lb.attn_v_bias.valid ? 1u : 0u,
-                        hp.rms_norm_eps, hp.rope_freq_base, hp.rope_freq_scale, l
+                        hp.rms_norm_eps, hp.layerRopeBase(l), hp.layerRopeScale(l), l
                     };
                     [e setComputePipelineState:impl_->psoQkNormRopeKVB];
                     [e setBuffer:impl_->stateBatchQ offset:0 atIndex:0];
@@ -9330,7 +9343,7 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                     [e setBuffer:impl_->stateKCache offset:0 atIndex:8];
                     [e setBuffer:impl_->stateVCache offset:0 atIndex:9];
                     [e setBytes:&qpc length:sizeof(qpc) atIndex:10];
-                    [e setBuffer:impl_->stateRopeFreq offset:0 atIndex:11];
+                    [e setBuffer:impl_->stateRopeFreq offset:impl_->ropeTable(l) atIndex:11];
                     [e dispatchThreadgroups:MTLSizeMake(hp.n_heads + hp.n_kv_heads, B, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     impl_->telemetryDispatches += 1;
@@ -9354,10 +9367,10 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                   "[" + batch_tag + "," + std::to_string(q_dim) + "]",
                                   "[" + batch_tag + "," + std::to_string(q_dim) + "]",
                                   [&](id<MTLComputeCommandEncoder> e) {
-                    AttnF16BatchPC apc{chunk_pos, B, hp.sliding_window, hp.n_heads, hp.n_kv_heads,
+                    AttnF16BatchPC apc{chunk_pos, B, hp.layerWindow(l), hp.n_heads, hp.n_kv_heads,
                                        hd, impl_->stateMaxSeq, l, attn_scale, hp.attn_logit_softcap};
                     const uint64_t key_head = uint64_t(impl_->stateMaxSeq) * hd;
-                    const MetalMatrixUnits::Attention ua{chunk_pos, B, hp.sliding_window, hp.n_heads, hp.n_kv_heads, hd,
+                    const MetalMatrixUnits::Attention ua{chunk_pos, B, hp.layerWindow(l), hp.n_heads, hp.n_kv_heads, hd,
                                                          uint64_t(l) * hp.n_kv_heads * key_head, key_head, hd, attn_scale};
                     if (B >= MetalMatrixUnits::kMinBatch && hp.attn_logit_softcap <= 0.0f && impl_->units.supports(ua)) {
                         impl_->lastSelectedKernel = "matrix_units_attend";

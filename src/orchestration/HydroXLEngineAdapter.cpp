@@ -1321,10 +1321,8 @@ bool forwardTokenWithOps(OpsT& ops,
     uint32_t rope_dim   = (hp.n_rope_dim > 0) ? hp.n_rope_dim : head_dim;
     uint32_t n_ff       = hp.n_ff;
     uint32_t vocab      = hp.vocab_size;
-    float    rope_base  = hp.rope_freq_base;
-    float    rope_scale = hp.rope_freq_scale;
     bool     neox_rope  = (hp.rope_type == hydroxl::RoPEType::NEOX);
-    float    attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    float    attn_scale = hp.attn_scale != 0.0f ? hp.attn_scale : 1.0f / std::sqrt(static_cast<float>(head_dim));
     const std::string hsh = "[" + std::to_string(n_embd) + "]";
     const std::string cpu_fb_reason = "Hybrid F32 path (<128 MiB non-mmap model): op executes on CPU host vectors";
 
@@ -1392,7 +1390,7 @@ bool forwardTokenWithOps(OpsT& ops,
             hydroxl::rope_apply_ext(sc.q_buf_.data(), n_heads,
                                     sc.k_buf_.data(), n_kv,
                                     head_dim, rope_dim, pos,
-                                    rope_base, rope_scale, neox_rope,
+                                    hp.layerRopeBase(l), hp.layerRopeScale(l), neox_rope,
                                     hp.rope_factors.empty() ? nullptr : hp.rope_factors.data());
 
             if (!kv_cache.writeKV(l, pos, sc.k_buf_.data(), sc.v_buf_.data())) {
@@ -1418,7 +1416,7 @@ bool forwardTokenWithOps(OpsT& ops,
                                           attn_scale,
                                           sc.attn_scores_.data(),
                                           hp.attn_logit_softcap,
-                                          hp.sliding_window)) {
+                                          hp.layerWindow(l))) {
                 err = "causal_attention failed at layer " + std::to_string(l);
                 return false;
             }

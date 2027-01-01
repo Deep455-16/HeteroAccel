@@ -10,6 +10,7 @@
 
 #include "generation/Completion.h"
 #include "generation/ConversationManager.h"
+#include "generation/ConversationRecall.h"
 #include "generation/GenerationBudget.h"
 #include "generation/RepetitionFilter.h"
 #include "hardware/MemoryTelemetry.h"
@@ -153,6 +154,65 @@ void testRepeatsLeftOut() {
     AGR_CHECK(filter(phrase, 3, true).shown == phrase && filter(P + P + P, 3, true).shown == P + P + P);
 }
 
+/// Lists that go round in circles with new numbers, or in another order each time
+void testLists() {
+    const std::vector<std::string> steps = {"Check that every cable is firmly connected to the board.", "Restart the router and look for the green light.",
+                                            "Open the settings and look for the network name.", "Type the password exactly as it is printed below.",
+                                            "Ask the provider whether there is an outage nearby.", "Move the router closer to the computer if possible."};
+    const auto list = [&](const std::vector<std::vector<int>>& rounds, const std::string& between = "\n") {
+        std::string s = "Try this:\n\n";
+        int number = 0;
+        for (const auto& round : rounds) for (int i : round) s += std::to_string(++number) + ". " + steps[static_cast<size_t>(i)] + between;
+        return s;
+    };
+    const std::vector<int> all = {0, 1, 2, 3, 4, 5};
+    for (const char* between : {"\n", "\n\n"}) {
+        const std::string once = list({all}, between);
+        AGR_CHECK(shows(list({all, all, all, all, all}, between), once, true));
+        AGR_CHECK(shows(list({all, {3, 1, 5, 0, 2, 4}, {2, 4, 1, 0, 5, 3}, {1, 0, 3, 5, 4, 2}}, between), once, true));
+        AGR_CHECK(shows(list({{0, 1}, {2, 3, 4, 5}, {5, 3, 4, 2}, {4, 2, 3, 5}, {2, 3, 4, 5}}, between), once, true));
+    }
+    std::string bullets = "Try this:\n";
+    for (int i : {0, 1, 2, 3, 2, 0, 3, 1, 1, 3, 0, 2, 3, 2}) bullets += "  - " + steps[static_cast<size_t>(i)] + "\n";
+    AGR_CHECK(filter(bullets, 3).looping && filter(bullets, 3).clean);
+
+    // Steps may be repeated, and the whole list after other text. Nothing is lost if something new follows or the answer ends.
+    const auto same = [](const std::string& s) { return shows(s, s); };
+    AGR_CHECK(same(list({all, {1, 2, 4, 3}}) + "11. Call a technician.\n"));
+    AGR_CHECK(same(list({all, {1, 2, 4, 3}})));
+    AGR_CHECK(same(list({all, {1, 3, 2, 4}}, "\n\n") + "That is all."));
+    AGR_CHECK(same(list({all}) + "\nFor the second router:\n\n" + list({{5, 4, 3, 2, 1, 0}}) + "\nFor the third:\n\n" + list({{3, 1, 5, 0, 2, 4}})));
+    // Plans with the same exercises on several days, as items below new ones
+    std::string plan;
+    const std::vector<std::string> exercises = {"Squats with the bar: 3 sets of 10 repetitions", "Bench press with dumbbells: 3 sets of 8 repetitions",
+                                                "Rowing on the machine for 15 minutes at a steady pace", "Plank on the forearms: 3 times 45 seconds",
+                                                "Stretching of the legs and the lower back for 10 minutes"};
+    for (int day = 1; day <= 7; ++day) {
+        plan += std::to_string(day) + ". **Day " + std::to_string(day) + "**\n";
+        for (int i = 0; i < 5; ++i) plan += "   - " + exercises[static_cast<size_t>((i * (1 + day % 4) + day) % 5)] + "\n";
+    }
+    AGR_CHECK(same(plan));
+    // A few answers to many questions
+    std::string answers;
+    const std::vector<std::string> few = {"This is true according to the text above.", "This is false according to the text above.", "The text above does not say anything about it."};
+    for (int i = 1; i <= 12; ++i) answers += std::to_string(i) + ". " + few[static_cast<size_t>(i * i + i / 3) % 3] + "\n";
+    AGR_CHECK(filter(answers, 3).shown.size() >= filter(answers, 3, true).shown.size() / 3);
+    std::string yes;
+    for (int i = 1; i <= 40; ++i) yes += std::to_string(i) + (i % 3 ? ". Yes\n" : ". No\n");
+    AGR_CHECK(same(yes));
+    AGR_CHECK(same("• one\n• two\n• one\n3.14 is pi\n12\n- \n---\n— dash\n**bold** text\n  1. x\n```\n- a b c d e f g\n- a b c d e f g\n```\n"));
+
+    // Going on in the middle of a list
+    for (const std::string shown : {"Try this:\n1. First.\n12", "Try this:\n1. First.\n  ", "Try this:\n1. First.\n2. Sec", "Try this:\n1. First.\n-"}) {
+        std::string more;
+        RepetitionFilter f([&](const std::string& s) { more += s; });
+        f.resume(shown);
+        f.feed(" something new\n");
+        f.finish();
+        AGR_CHECK(more == " something new\n");
+    }
+}
+
 void testLegitimateRepetition() {
     const auto same = [](const std::string& s) { return shows(s, s); };
     AGR_CHECK(same(P + Q));
@@ -197,7 +257,7 @@ void testLegitimateRepetition() {
 
     // Random mixtures: independent of how the text is cut, in order, and nothing is lost without being counted.
     std::mt19937 rng(7);
-    const std::vector<std::string> parts = {P, Q, CODE, minus, "## Title\n\n", "- an item\n", "word ", "A short sentence. ", "\n\n", "```\n", chorus, "1. ", "é "};
+    const std::vector<std::string> parts = {P, Q, CODE, minus, "## Title\n\n", "- an item\n", "word ", "A short sentence. ", "\n\n", "```\n", chorus, "1. ", "é ", "- a longer item that says the same again\n", "2. a longer item that says the same again\n", "• ", "  - sub\n"};
     int changed = 0;
     bool fine = true;
     for (int k = 0; k < 400 && fine; ++k) {
@@ -419,6 +479,100 @@ void testReasoning() {
 }
 
 // ---------------------------------------------------------------------------
+/// Details of a conversation that the summary has lost
+void testRecall() {
+    std::vector<ChatMessage> old;
+    const auto say = [&](const std::string& user, const std::string& assistant) {
+        old.push_back({"user", user});
+        old.push_back({"assistant", assistant});
+    };
+    say("I want to plan a trip. Some facts first. We are four people and we like to hike. My sister Zephyrine is allergic to walnuts. We start on 12 May.",
+        "Noted. A hut in the mountains would suit four people.");
+    say("The server runs at port 48211 and the deployment is done by Marek every Tuesday.", "Understood.\nThe port has to be open in the firewall as well.");
+    say("Write a function that adds two numbers.", "Here it is:\n```python\ndef add_numbers(first, second):\n    return first + second\n```\nCall it with two numbers.");
+    say("我的猫叫小雪，它今年三岁。", "很可爱的名字！");
+    say("Mein Zahnarzttermin ist am 3. März um 14 Uhr bei Frau Dr. Özdemir.", "Alles klar.");
+    for (int i = 0; i < 40; ++i) {
+        say("Tell me something about the number " + std::to_string(i) + " and about planets.", "The number " + std::to_string(i) + " is a number. Planets move around a star.");
+    }
+    const auto finds = [&](const std::string& question, const std::string& what) { return recallPassages(old, question, 1500).find(what) != std::string::npos; };
+    AGR_CHECK(finds("What is my sister called?", "Zephyrine") && finds("WHAT IS MY SISTER ALLERGIC TO?", "walnuts"));
+    AGR_CHECK(finds("Which port does the server use?", "48211") && finds("Who deploys it, and when?", "") && finds("When do we do deployments?", "Marek"));
+    AGR_CHECK(finds("Show me the add_numbers function again", "```python\ndef add_numbers(first, second):\n    return first + second\n```"));
+    AGR_CHECK(finds("我的猫叫什么名字？", "小雪") && finds("Wann ist mein Zahnarzttermin?", "14 Uhr") && finds("Wie heißt die Ärztin, Frau ÖZDEMIR?", "März"));
+    // Nothing that only looks similar, and nothing for a message that is about nothing
+    for (const char* q : {"Write a poem about the sea.", "continue", "go on please", "And now?", "?", "", "What is the capital of France?", "你好吗？"}) {
+        const std::string got = recallPassages(old, q, 1500);
+        if (!got.empty()) std::cerr << "  '" << q << "' found: " << got << "\n";
+        AGR_CHECK(got.empty());
+    }
+    AGR_CHECK(recallPassages(old, "What is my sister called?", 1500, recallPassages(old, "What is my sister called?", 1500)).find("Zephyrine") == std::string::npos);
+    AGR_CHECK(recallPassages({}, "What?", 1500).empty() && recallPassages(old, "the number and planets", 300).size() <= 300);
+    for (const auto& m : {std::string(5000, 'x'), std::string("```\nnever closed"), [] { std::string s; for (int i = 0; i < 900; ++i) s += "é"; return s; }()}) {
+        const std::string got = recallPassages({{"user", m + " walrus"}}, "walrus", 100000);
+        bool valid = got.find("walrus") != std::string::npos;
+        for (size_t i = 0; i + 1 < got.size(); ++i) {
+            if (static_cast<unsigned char>(got[i]) == 0xC3) valid = valid && static_cast<unsigned char>(got[i + 1]) == 0xA9;
+        }
+        AGR_CHECK(valid);
+    }
+
+    // In a conversation: a detail far behind the part of the message that the summary keeps.
+    const auto count = [](const std::string& t, bool) { return static_cast<int>((t.size() + 3) / 4); };
+    for (const char* arch : {"qwen3", "llama", "gemma3", "mistral"}) {
+        ConversationManager c(detectModelChatProfile(arch, ""), {});
+        ConversationConfig cfg;
+        cfg.context_tokens = 2048;
+        c.setConfig(cfg);
+        std::string facts = "Here are the notes for the project. ";
+        for (int i = 0; i < 12; ++i) facts += "Item " + std::to_string(i) + " is not important at all. ";
+        c.addUserMessage(facts + "The password of the harbour camera is tangerine-77. Everything else can wait.");
+        c.commitAssistantReply("Thanks, I have read them.");
+        for (int i = 0; i < 20; ++i) {
+            c.addUserMessage("Question " + std::to_string(i) + "? " + std::string(300, 'q'));
+            c.commitAssistantReply("Answer " + std::to_string(i) + ". " + std::string(300, 'a'));
+        }
+        c.addUserMessage("What is the password of the harbour camera?");
+        const auto a = c.buildTurnPrompt(false, count);
+        AGR_CHECK(a.fits && a.turns_evicted > 2 && a.prompt.find("tangerine-77") != std::string::npos && a.prompt.find("tangerine-77") < a.prompt.rfind("What is the password"));
+        AGR_CHECK(c.history().back().content == "What is the password of the harbour camera?");
+        AGR_CHECK(c.buildTurnPrompt(false, count).prompt == a.prompt);
+        // The next prompt begins the same way, and does not say it twice.
+        c.commitAssistantReply("It is tangerine-77.");
+        c.addUserMessage("And the camera of the harbour, what was that?");
+        const auto b = c.buildTurnPrompt(false, count);
+        const size_t alike = a.prompt.rfind("What is the password");
+        AGR_CHECK(b.newly_evicted == 0 && b.prompt.compare(0, alike, a.prompt, 0, alike) == 0);
+        AGR_CHECK(b.prompt.find("harbour camera is tangerine-77") == b.prompt.rfind("harbour camera is tangerine-77"));
+        // A message that is taken back takes what was found for it with it.
+        c.rollbackLastUserMessage();
+        c.addUserMessage("Write a poem about the sea.");
+        AGR_CHECK(c.buildTurnPrompt(false, count).prompt.find("earlier in this conversation:\n", alike) == std::string::npos);
+        c.reset();
+        c.addUserMessage("What is the password of the harbour camera?");
+        AGR_CHECK(c.buildTurnPrompt(false, count).prompt.find("tangerine") == std::string::npos);
+    }
+}
+
+void testEndings() {
+    Reply r;
+    r.sent = true;
+    r.keep = "Something";
+    const auto says = [&](Completion status, const std::string& what) {
+        r.status = status;
+        const std::string s = replyEnding(r, 200);
+        return what.empty() ? s.empty() : s.find(what) != std::string::npos;
+    };
+    AGR_CHECK(says(Completion::COMPLETED_EOS, "") && says(Completion::COMPLETED_STOP_SEQUENCE, ""));
+    AGR_CHECK(says(Completion::USER_TOKEN_LIMIT_REACHED, "incomplete: your limit of 200 tokens") && says(Completion::TIME_LIMIT_REACHED, "incomplete"));
+    AGR_CHECK(says(Completion::CONTEXT_EXHAUSTED, "incomplete") && says(Completion::REPETITION_STOPPED, "incomplete") && says(Completion::USER_INTERRUPTED, "interrupted"));
+    AGR_CHECK(says(Completion::BACKEND_ERROR, "incomplete: the backend failed") && says(Completion::TIME_LIMIT_REACHED, "continue"));
+    r.keep.clear();
+    AGR_CHECK(says(Completion::BACKEND_ERROR, "not answered") && !says(Completion::TIME_LIMIT_REACHED, "continue"));
+    r.sent = false;
+    AGR_CHECK(says(Completion::CONTEXT_EXHAUSTED, "not sent"));
+}
+
 void testContext() {
     const auto talk = [](int exchanges, size_t size) {
         ConversationManager c(detectModelChatProfile("qwen3", ""), {});
@@ -702,8 +856,11 @@ int main(int argc, char** argv) {
     testStatus();
     testRepeatsLeftOut();
     testLegitimateRepetition();
+    testLists();
     testReplies();
     testReasoning();
+    testRecall();
+    testEndings();
     testContext();
 
     const std::string model = "test_response_completion.gguf";

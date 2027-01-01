@@ -736,21 +736,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
         using agr::generation::Completion;
         const auto& res = reply.result;
         last_reply = std::string(agr::generation::completionName(reply.status)) + ", " + std::to_string(res.output_tokens) + " tokens";
-        const std::string more = reply.keep.empty() ? "" : "; say \"continue\" for more";
-        std::string ending;
-        switch (reply.status) {
-            case Completion::COMPLETED_EOS:
-            case Completion::COMPLETED_STOP_SEQUENCE:  break;
-            case Completion::USER_INTERRUPTED:         ending = "interrupted"; break;
-            case Completion::USER_TOKEN_LIMIT_REACHED: ending = "incomplete: your limit of " + std::to_string(max_tokens) + " tokens is reached" + more; break;
-            case Completion::TIME_LIMIT_REACHED:       ending = "incomplete: the time limit is reached" + more; break;
-            case Completion::CONTEXT_EXHAUSTED:        ending = (reply.sent ? "incomplete: " : "not sent: ") + reply.detail + more; break;
-            case Completion::REPETITION_STOPPED:       ending = "incomplete: stopped because " + reply.detail; break;
-            case Completion::BACKEND_ERROR:
-                ending = (reply.keep.empty() ? "not answered: " : "incomplete: ") +
-                         std::string(reply.detail == agr::kGpuOutOfMemory ? "" : "the backend failed: ") + reply.detail + more;
-                break;
-        }
+        const std::string ending = agr::orchestration::replyEnding(reply, max_tokens);
         if (reply.passages_left_out > 0) {
             std::cout << term::dim() << "[" << reply.passages_left_out << (reply.passages_left_out == 1 ? " repeated passage" : " repeated passages")
                       << " left out]\n" << term::reset();

@@ -50,5 +50,8 @@ struct Reply {
 Reply generateReply(IInferenceEngine& engine, generation::ConversationManager& conversation,
                     const ReplyOptions& options, const ReplyEvents& events = {});
 
+/// What to tell the user about how the reply ended, in words. Empty if it is complete. `limit`: max_new_tokens.
+std::string replyEnding(const Reply& reply, int limit);
+
 } // namespace orchestration
 } // namespace agr

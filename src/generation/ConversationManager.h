@@ -17,6 +17,7 @@
 #include "generation/ModelChatAdapter.h"
 
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -90,12 +91,17 @@ private:
     /// The newest answer among them keeps its last `tail_chars`, so that "continue" has something to go on from.
     static std::string condenseTurns(const std::vector<ChatMessage>& evicted, size_t max_chars, size_t tail_chars);
     int countTokens(const std::string& text, const TokenCounterFn& counter) const;
+    /// What was said about the newest message in the turns before `start`, unless the model sees it anyway.
+    std::string recall(size_t start, size_t max_chars, const std::string& summary) const;
 
     ModelChatProfile profile_;
     ConversationConfig config_;
     std::vector<ChatMessage> turns_;
     std::string evicted_summary_;
     size_t evicted_ = 0;  ///< Messages at the beginning that no longer fit
+    /// Passages of these that were put in front of a later message, by its place in turns_. They stay there, so that the
+    /// next prompt begins the same way and the engine can reuse its cache.
+    std::map<size_t, std::string> recalled_;
 };
 
 } // namespace generation

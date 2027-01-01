@@ -154,7 +154,7 @@ Full specifications and test coverage are documented in [docs/SUPPORTED_MODELS_A
 | `internlm2`, `xverse`, `ernie4_5`, `seed_oss`, `smollm3` | InternLM2, XVERSE, ERNIE 4.5, Seed-OSS, SmolLM3 | Standard RMSNorm | GQA, Normal RoPE (`seed_oss`: NeoX; `smollm3`: none on every 4th layer) | SwiGLU | None |
 | `qwen3next` | Qwen3-Next / Qwen3-Coder-Next | Standard RMSNorm | Gated DeltaNet recurrence; gated QK-Norm attention every 4th layer | Top-K MoE + gated shared expert | None |
 
-`llama` files with experts (Mixtral) are also supported. `granite`, `granitemoe`, `gemma3`, `qwen2moe` and `smollm3` run on `hydroxl_cpu` only, `qwen3next` on `hydroxl_cpu` and `hydroxl_metal`. Llama 3.1+ files (`rope_freqs.weight`) run on `hydroxl_cpu` and `hydroxl_metal`; the Vulkan graph does not implement per-frequency RoPE factors. Architectures are defined in [`ArchRegistry.cpp`](src/hydroxl/ArchRegistry.cpp); see [docs/ARCHITECTURE_REGISTRY.md](docs/ARCHITECTURE_REGISTRY.md).
+`llama` files with experts (Mixtral) are also supported. `granite`, `granitemoe`, `qwen2moe` and `smollm3` run on `hydroxl_cpu` only, `gemma3` and `qwen3next` on `hydroxl_cpu` and `hydroxl_metal`. Llama 3.1+ files (`rope_freqs.weight`) run on `hydroxl_cpu` and `hydroxl_metal`; the Vulkan graph does not implement per-frequency RoPE factors. Architectures are defined in [`ArchRegistry.cpp`](src/hydroxl/ArchRegistry.cpp); see [docs/ARCHITECTURE_REGISTRY.md](docs/ARCHITECTURE_REGISTRY.md).
 
 ### Supported GGML Quantization Types (15 Reference-Validated Decoders / 16 Registry IDs)
 

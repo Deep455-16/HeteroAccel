@@ -9,6 +9,7 @@
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLKVCache.h"
 #include "hydroxl/HydroXLModel.h"
+#include "hydroxl/HydroXLOps.h"
 #include "hydroxl/HydroXLSampler.h"
 #include "hydroxl/KernelSelector.h"
 #include "hydroxl/MetalTensorOps.h"
@@ -272,6 +273,34 @@ void testEveryWeightFormat() {
     fs::remove(plain);
 }
 
+/// Metal's tanh is not a number beyond about 88, and the GELU gate of a real Gemma 3 gets there.
+void testLargeActivations() {
+    MetalTensorOps ops;
+    std::string err;
+    if (!ops.initialize(err)) {
+        std::cout << "  [SKIP] No usable Metal GPU in this environment: " << err << "\n";
+        return;
+    }
+    std::vector<float> gate, up;
+    for (float x : {0.0f, 0.01f, 0.5f, 1.0f, 2.5f, 5.0f, 9.0f, 14.9f, 20.0f, 88.0f, 120.0f, 1000.0f, 10000.0f}) {
+        for (float sign : {1.0f, -1.0f}) {
+            gate.push_back(sign * x);
+            up.push_back(1.5f - 0.25f * static_cast<float>(up.size() % 7));
+        }
+    }
+    const uint32_t n = static_cast<uint32_t>(gate.size());
+    std::vector<float> got(n), want(n);
+    geglu(gate.data(), up.data(), want.data(), n);
+    CHECK(ops.elemwise(gate.data(), up.data(), got.data(), n, 3), "GELU gate runs on the GPU");
+    bool same = true;
+    for (uint32_t i = 0; i < n; ++i) {
+        const bool ok = std::fabs(got[i] - want[i]) <= 1e-4f * std::max(1.0f, std::fabs(want[i]));  // false if not a number
+        if (!ok) std::cerr << "  gate " << gate[i] << ": " << got[i] << " instead of " << want[i] << "\n";
+        same &= ok;
+    }
+    CHECK(same, "GELU gate is right for large values as well");
+}
+
 void testM2MetalParity() {
     MetalTensorOps probe;
     std::string err;
@@ -525,6 +554,7 @@ int main() {
     std::cout << "=== test_m1_m2_metal_kernels ===\n";
     testM2KernelSelector();
 #if defined(AGR_HAVE_METAL) && AGR_HAVE_METAL
+    testLargeActivations();
     testM2MetalParity();
     testEveryWeightFormat();
 #else

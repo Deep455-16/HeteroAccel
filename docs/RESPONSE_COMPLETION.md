@@ -6,10 +6,12 @@
 
 ```
 ConversationManager   prompt from the conversation; older turns are condensed when it gets too long
+  ConversationRecall  finds what the condensed turns said about the newest message
 ResponseGenerator     generateReply(): runs the engine, several times if necessary, and decides how the reply ended
   IInferenceEngine    any backend; reports a finish reason and never cuts anything silently
   ReasoningStreamParser   separates reasoning from the answer
   RepetitionFilter    keeps repeated text out of the answer
+    ListLoop          notices lists that go round in circles
     LoopGuard         notices loops of any other shape
 Completion            the meaning of each finish reason
 ```
@@ -54,6 +56,8 @@ All of this goes through one value, `InferenceRequest::max_new_tokens`, where `g
 
 Terms, headings, table rows, verse, short code, lines within a code block and single sentences may repeat. So may paragraphs in a section that begins with something new, like letters to several people.
 
+A list can also go round in circles with new numbers, or in another order each time. Items that the same list had before are therefore held back until something new follows. Then they are shown: steps may be repeated, and so may lists under different headings. If the same items come yet again instead (four or more different ones, of six words or more), it is a loop, and none of the repeats has been on the screen.
+
 If nothing but repeats comes, the model is in a loop. The run is stopped and the model goes on after what was shown, with a slightly higher repetition penalty and another seed; the repeated text is not part of its prompt. This happens at most twice per answer, and only if the text has grown since the last time. Otherwise the status is `REPETITION_STOPPED`. If you ask for repetition ("repeat", "ten times"), nothing is left out.
 
 ## A full context
@@ -62,13 +66,19 @@ If nothing but repeats comes, the model is in a loop. The run is stopped and the
 - During an answer: older exchanges are condensed and the answer goes on. With nothing left to condense it ends as `CONTEXT_EXHAUSTED`.
 - A message that does not fit is not sent, and the chat says how many tokens it has.
 
-Condensed turns keep only the beginning of each message, and the end of the newest answer, so that "continue" works after an answer has filled the context. Details from long conversations can be lost. A larger `--n-ctx` avoids that.
+Condensed turns keep only the beginning of each message, and the end of the newest answer, so that "continue" works after an answer has filled the context. The messages themselves are not lost. For each new message, `ConversationRecall` looks through the condensed turns for passages that share rare words with it, and puts up to six of them, word for word, in front of the message. This takes no run of the model and at most 1,600 characters, and it stays in the prompt so that the next turn can reuse the cache.
+
+It compares words, in any language, but not meanings: "Where do I live?" does not find "My home is in Lisbon". Mention a word of what you are looking for, or use a larger `--n-ctx`.
 
 ## A full GPU
 
 Another program, such as a second model, can take the memory that the GPU needs. The step that failed is then repeated, after a short pause and a few times at most. Models with Gated DeltaNet layers (Qwen3-Next, Qwen3-Coder-Next) also give back half of the experts that they keep in memory each time and rebuild their state from the tokens so far, so the answer stays the same and only takes longer. The chat mentions it after the answer.
 
 If that does not help, the answer ends as `BACKEND_ERROR` and the chat says that the GPU is out of memory and what to do about it. The model stays loaded; the next message works as soon as there is room.
+
+## The older tool
+
+`adaptive-gpu chat` has no limit of its own either; `--max-tokens N` sets one. With `--single-engine` it works as described here, with `--n-ctx` (4,096 tokens by default) for the context. In the collaborative mode each model writes its part until it is done, its context of 2,048 tokens is full, or the time of the task is over, and the chat says which part is incomplete.
 
 ## Programs
 

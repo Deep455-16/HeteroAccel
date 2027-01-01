@@ -329,6 +329,11 @@ std::vector<Case> cases() {
         w.kvU32(a + "attention.sliding_window", 8);
         w.kvF32(a + "attn_logit_softcapping", 50.0f); w.kvF32(a + "final_logit_softcapping", 30.0f); };
     add(c);
+    // Scores far above the cap, where Metal's own tanh is not a number
+    c = {}; c.label = "gemma2_low_cap"; c.arch = "gemma2"; c.layers = 3; c.post_norms = c.tied = true;
+    c.extra = [](fixture::GgufWriter& w, const std::string& a) {
+        w.kvU32(a + "attention.sliding_window", 8); w.kvF32(a + "attn_logit_softcapping", 0.0005f); };
+    add(c);
     c = {}; c.label = "gemma3_window"; c.arch = "gemma3"; c.layers = 7; c.post_norms = c.tied = c.qk_norm = true;
     c.rope_base = 1000000.0f;
     c.extra = [](fixture::GgufWriter& w, const std::string& a) {

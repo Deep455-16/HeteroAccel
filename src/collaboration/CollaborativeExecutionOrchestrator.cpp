@@ -5,6 +5,7 @@
 #include "collaboration/ColibriVerifier.h"
 #include "colibri/ColibriEngine.h"
 #include "engine/ExecutionEngineRegistry.h"
+#include "generation/Completion.h"
 #include "generation/GenerationBudget.h"
 #include "hydroxl/HydroXLEngine.h"
 #include "orchestration/EngineOrchestrator.h"
@@ -80,7 +81,7 @@ std::string CollaborativeResult::formatTelemetryReport() const {
 
     out << "\n--- Generation Budget & Prompt Templates ---\n";
     out << "  Budget            : Context=" << effective_budget.context_tokens
-        << ", MaxOut=" << effective_budget.max_output_tokens
+        << ", MaxOut=" << generation::tokenLimitText(effective_budget.max_output_tokens)
         << ", TimeBudget=" << effective_budget.time_budget_ms << " ms"
         << ", MaxRetries=" << effective_budget.max_retries << "\n";
     if (!prompt_template_summary.empty()) {
@@ -302,7 +303,7 @@ IntermediateResult CollaborativeExecutionOrchestrator::runEngineBackend(
     ireq.prompt = !task.assembled_prompt.empty()
                       ? task.assembled_prompt
                       : (task.input_context.empty() ? req.prompt : task.input_context);
-    ireq.max_new_tokens = plan.effective_budget.max_output_tokens > 0
+    ireq.max_new_tokens = plan.effective_budget.max_output_tokens != 0
                               ? plan.effective_budget.max_output_tokens
                               : (req.max_new_tokens_per_task > 0 ? req.max_new_tokens_per_task : 64);
     ireq.temperature = req.temperature;
@@ -513,6 +514,8 @@ CollaborativeResult CollaborativeExecutionOrchestrator::executeStreaming(
 
     const auto& hw = orchestration::HardwareDetector::instance();
     PartitionPlan plan = WorkloadPartitioner::createPlan(req, model_profile, resource_mgr_, hw);
+    // The plan has reserved room for the prompts with the profile's limit. The engines' context and the time still apply.
+    if (req.max_new_tokens_per_task < 0) plan.effective_budget.max_output_tokens = generation::kUntilDone;
     auto t_plan1 = std::chrono::steady_clock::now();
 
     result.planning_ms = std::chrono::duration<double, std::milli>(t_plan1 - t_plan0).count();

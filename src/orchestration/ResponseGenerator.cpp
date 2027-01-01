@@ -5,6 +5,7 @@
 #include "generation/LoopGuard.h"
 #include "generation/ReasoningParser.h"
 #include "generation/RepetitionFilter.h"
+#include "hardware/MemoryTelemetry.h"
 
 #include <algorithm>
 
@@ -173,6 +174,22 @@ Reply generateReply(IInferenceEngine& engine, generation::ConversationManager& c
     reply.passages_left_out = answer.passagesLeftOut();
     reply.code_blocks_left_out = answer.codeBlocksLeftOut();
     return reply;
+}
+
+std::string replyEnding(const Reply& reply, int limit) {
+    const std::string more = reply.keep.empty() ? "" : "; say \"continue\" for more";
+    switch (reply.status) {
+        case Completion::COMPLETED_EOS:
+        case Completion::COMPLETED_STOP_SEQUENCE:  return "";
+        case Completion::USER_INTERRUPTED:         return "interrupted";
+        case Completion::USER_TOKEN_LIMIT_REACHED: return "incomplete: your limit of " + std::to_string(limit) + " tokens is reached" + more;
+        case Completion::TIME_LIMIT_REACHED:       return "incomplete: the time limit is reached" + more;
+        case Completion::CONTEXT_EXHAUSTED:        return (reply.sent ? "incomplete: " : "not sent: ") + reply.detail + more;
+        case Completion::REPETITION_STOPPED:       return "incomplete: stopped because " + reply.detail;
+        case Completion::BACKEND_ERROR:            break;
+    }
+    return (reply.keep.empty() ? "not answered: " : "incomplete: ") + std::string(reply.detail == kGpuOutOfMemory ? "" : "the backend failed: ") +
+           reply.detail + more;
 }
 
 } // namespace orchestration

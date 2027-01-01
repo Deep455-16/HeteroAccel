@@ -2,6 +2,7 @@
 #include "generation/RepetitionFilter.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace agr {
 namespace generation {
@@ -16,6 +17,9 @@ constexpr size_t kCodeLines = 4, kCodeBytes = 100;
 constexpr size_t kNothingNew = 400;    // words left out in a row before the reply counts as looping
 constexpr size_t kLabel = 12;          // words in a line that may begin a section
 constexpr size_t kUnits = 4000;        // units remembered
+constexpr size_t kItemWords = 6;       // words that make a list item more than "Yes" or "Easy to read"
+constexpr size_t kLoopItems = 4;       // so many of them, and so many of these once more, are a loop
+constexpr size_t kFewItems = 8, kManyItems = 32;  // repeats held back: without enough different ones, and at most
 
 bool isSpace(char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; }
 
@@ -47,6 +51,119 @@ bool endsSentence(const std::string& norm) {
 }
 
 } // namespace
+
+std::string ListLoop::feed(const std::string& text, bool replay) {
+    for (char c : text) {
+        take(c, replay);
+        if (looping_) break;
+    }
+    return replay ? finish() : std::exchange(out_, {});
+}
+
+std::string ListLoop::finish() {
+    if (!looping_) show();
+    open_ = kind_ == Line::ITEM;
+    return std::exchange(out_, {});
+}
+
+void ListLoop::show() {
+    out_ += held_ + line_;
+    held_.clear();
+    line_.clear();
+    repeats_.clear();
+    held_items_ = 0;
+}
+
+void ListLoop::endsList() {
+    items_.clear();
+    show();
+}
+
+void ListLoop::take(char c, bool replay) {
+    line_ += c;
+    if (c == '\n') return endLine();
+    if (!fence_.empty()) {
+        text_ += c;
+        return show();
+    }
+    if (kind_ == Line::BEGINS || kind_ == Line::NUMBER) {
+        if (start_.empty() && (c == ' ' || c == '\t')) {
+            ++indent_;
+            return;
+        }
+        start_ += c;
+        if (kind_ == Line::NUMBER) {
+            kind_ = c == ' ' ? Line::ITEM : Line::OTHER;  // other than "- " or "3. ": "**bold", "3.14", "---"
+        } else {
+            static const std::string bullet = "\xE2\x80\xA2";  // •
+            const bool digits = start_.find_first_not_of("0123456789") == std::string::npos;
+            const bool numbered = start_.size() > 1 && start_.find_first_not_of("0123456789") == start_.size() - 1 && (c == '.' || c == ')');
+            if (start_ == "-" || start_ == "*" || start_ == "+" || start_ == bullet || numbered) kind_ = Line::NUMBER;
+            else if (!digits && bullet.compare(0, start_.size(), start_) != 0) kind_ = Line::OTHER;
+        }
+        if (kind_ != Line::OTHER) return;
+        text_ = start_;
+        if (indent_ == 0) endsList();
+        return show();
+    }
+    text_ += c;
+    if (kind_ == Line::ITEM && !open_) {
+        open_ = replay || std::none_of(items_.begin(), items_.end(), [&](const Item& i) { return !i.may_repeat && i.text.compare(0, text_.size(), text_) == 0; });
+    }
+    if (kind_ != Line::ITEM || open_) show();
+}
+
+void ListLoop::endLine() {
+    if (!fence_.empty()) {
+        const size_t a = text_.find_first_not_of(" \t");
+        if (a != std::string::npos && text_.compare(a, fence_.size(), fence_) == 0) fence_.clear();
+        show();
+    } else if (kind_ == Line::ITEM) {
+        text_.erase(text_.find_last_not_of(" \t\r") + 1);
+        const auto item = std::find_if(items_.begin(), items_.end(), [&](const Item& i) { return i.text == text_; });
+        const bool known = item != items_.end();
+        if (!known || open_ || item->may_repeat) {
+            show();
+            if (!known) {
+                // What was below the item before may come below this one as well.
+                items_.erase(std::remove_if(items_.begin(), items_.end(), [&](const Item& i) { return i.indent > indent_; }), items_.end());
+                items_.push_back({text_, indent_, false});
+            }
+        } else {
+            held_ += line_;
+            line_.clear();
+            ++held_items_;
+            ++repeats_[text_];
+            size_t different = 0, again = 0;
+            for (const auto& [text, times] : repeats_) {
+                if (countWords(text) < kItemWords) continue;
+                ++different;
+                again += static_cast<size_t>(times - 1);
+            }
+            if (different >= kLoopItems && again >= kLoopItems) {
+                looping_ = true;
+                held_.clear();
+            } else if (held_items_ >= (different < kLoopItems ? kFewItems : kManyItems)) {
+                // A few answers to many questions: these may come as often as they like.
+                for (Item& i : items_) i.may_repeat = i.may_repeat || repeats_.count(i.text) > 0;
+                show();
+            }
+        }
+    } else if (kind_ == Line::OTHER) {
+        if (text_.compare(0, 3, "```") == 0 || text_.compare(0, 3, "~~~") == 0) fence_ = text_.substr(0, 3);
+        show();
+    } else if (line_.find_first_not_of(" \t\r\n") != std::string::npos || held_.empty()) {
+        show();  // "12", or a blank line with nothing held back before it
+    } else {
+        held_ += line_;
+        line_.clear();
+    }
+    text_.clear();
+    start_.clear();
+    indent_ = 0;
+    kind_ = Line::BEGINS;
+    open_ = false;
+}
 
 bool RepetitionFilter::feed(const std::string& chunk) {
     if (looping_ || chunk.empty()) return looping_;
@@ -255,7 +372,7 @@ void RepetitionFilter::leaveOut() {
     for (const Unit& h : held_) {
         if (h.code) {
             ++code_blocks_;
-            show();
+            show(true);
             if (on_left_out_) on_left_out_("code");
         }
         words = words || h.words > 0;
@@ -264,7 +381,7 @@ void RepetitionFilter::leaveOut() {
     }
     if (words && !leaving_out_) {
         ++passages_;
-        show();
+        show(true);
         if (on_left_out_ && !units_.empty() && (units_.back().title || units_.back().label)) on_left_out_("text");
     }
     if (again_words_ >= kNothingNew) looping_ = true;
@@ -274,10 +391,14 @@ void RepetitionFilter::leaveOut() {
     held_raw_.clear();
 }
 
-void RepetitionFilter::show() {
-    if (out_.empty()) return;
-    const std::string s = std::move(out_);
-    out_.clear();
+void RepetitionFilter::show(bool last) {
+    std::string s = lists_.feed(std::exchange(out_, {}), replay_);
+    if (last) s += lists_.finish();
+    if (lists_.looping()) {
+        looping_ = true;
+        reason_ = "the same list items kept repeating";
+    }
+    if (s.empty()) return;
     if (guard_.feed(s)) {
         looping_ = true;
         reason_ = guard_.reason();
@@ -317,7 +438,7 @@ void RepetitionFilter::finish() {
     held_raw_.clear();
     held_.clear();
     raw_.clear();
-    show();
+    show(true);
     if (looping_ || waiting_.empty()) return;
     shown_ += waiting_;
     if (emit_) emit_(waiting_);
@@ -331,6 +452,8 @@ void RepetitionFilter::resume(const std::string& shown) {
     f.code_blocks_ = code_blocks_;
     f.replay_ = true;
     f.feed(shown);
+    f.out_ += std::exchange(f.raw_, {});  // spaces at the end, which the user has seen as well
+    f.show();
     f.replay_ = false;
     f.shown_ = shown;
     f.waiting_.clear();

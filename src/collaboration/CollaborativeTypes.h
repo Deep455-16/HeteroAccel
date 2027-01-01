@@ -277,7 +277,7 @@ struct CollaborativeRequest {
     std::string model_path;
     std::string prompt;
     std::vector<std::pair<std::string, std::string>> conversation_history; ///< (role, content)
-    int         max_new_tokens_per_task = 0;  ///< 0 = use TaskProfile default
+    int         max_new_tokens_per_task = 0;  ///< 0 = use TaskProfile default, generation::kUntilDone = no limit of its own
     float       temperature = 0.0f;
     float       top_p = 0.95f;
     int         n_ctx = 0;                    ///< 0 = use TaskProfile default

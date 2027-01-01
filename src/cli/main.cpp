@@ -34,6 +34,8 @@
 #include "orchestration/MultiGpuPlanner.h"
 #include "orchestration/IInferenceEngine.h"
 #include "orchestration/HardwareDetector.h"
+#include "orchestration/ResponseGenerator.h"
+#include "generation/LoopGuard.h"
 #include "collaboration/CollaborativeResourceManager.h"
 #include "compat/CapabilityRegistry.h"
 #include "compat/ModelValidator.h"
@@ -1280,19 +1282,82 @@ int runInferenceCommand(const std::vector<std::string>& args) {
     return 0;
 }
 
+/// A conversation with one engine, which the orchestrator chooses. The model is asked in its own chat format and decides
+/// itself when a reply is over.
+int chatWithOneEngine(const std::string& model_path, int max_tokens, int n_ctx) {
+    using namespace agr::orchestration;
+    EngineOrchestrator& orch = EngineOrchestrator::instance();
+    registerAllEcosystemBackends(orch, agr::orchestration::HardwareDetector::instance());
+    EngineOrchestrator::SelectionRequest req;
+    req.model_path = model_path;
+    req.n_ctx = static_cast<size_t>(n_ctx);
+    req.context_size_override = n_ctx;
+    req.allow_cpu_fallback = true;
+    (void)EngineOrchestrator::describe_model(req);
+    std::string error;
+    const auto engine = orch.create_engine(orch.select_backend(req), req, error);
+    if (!engine) {
+        std::cerr << "ERROR: Failed to load the model: " << error << "\n";
+        return 1;
+    }
+    agr::hydroxl::GGUFLoader header;
+    std::string arch = req.model_arch, chat_template;
+    if (header.open(model_path)) {
+        arch = header.kvString("general.architecture", arch);
+        chat_template = header.kvString("tokenizer.chat_template", "");
+    }
+    agr::generation::ConversationManager conversation(agr::generation::detectModelChatProfile(arch, chat_template), {});
+    std::cout << "HeteroAccel Interactive Chat\n"
+              << "Engine: " << engine->backend_id() << " | context " << engine->context_size() << " tokens | replies: "
+              << agr::generation::tokenLimitText(max_tokens) << "\n"
+              << "Type 'exit' or 'quit' to stop.\n\n";
+
+    std::string input;
+    for (;;) {
+        std::cout << "\nYou: " << std::flush;
+        if (!std::getline(std::cin, input) || input == "exit" || input == "quit") break;
+        if (input.empty()) continue;
+        std::cout << "\nAssistant:\n" << std::flush;
+        conversation.addUserMessage(input);
+        ReplyOptions options;
+        options.repetition_requested = agr::generation::LoopGuard::asksForRepetition(input);
+        options.request.max_new_tokens = max_tokens;
+        options.request.temperature = 0.7f;
+        ReplyEvents events;
+        events.on_text = [](const std::string& text) { std::cout << text << std::flush; };
+        events.on_note = [](const std::string& what) { std::cout << "\n[" << what << "]\n" << std::flush; };
+        const Reply reply = generateReply(*engine, conversation, options, events);
+        std::cout << "\n";
+        if (const std::string ending = replyEnding(reply, max_tokens); !ending.empty()) std::cout << "[" << ending << "]\n";
+        if (reply.keep.find_first_not_of(" \t\r\n") != std::string::npos) conversation.commitAssistantReply(reply.keep);
+        else conversation.rollbackLastUserMessage();
+    }
+    return 0;
+}
+
 int runChatCommand(const std::vector<std::string>& args) {
-    std::string model_path;
-    agr::GenerationOptions opts;
-    opts.max_tokens = 512;
+    std::string model_path, limit;
+    int max_tokens = agr::generation::kUntilDone, n_ctx = 4096;
     bool collaborative_mode = true;
 
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == "--help" || args[i] == "-h") {
-            std::cout << "Usage: adaptive-gpu chat --model <path.gguf> [--collaborate|--single-engine] [--max-tokens <N>]\n";
+            std::cout << "Usage: adaptive-gpu chat --model <path.gguf> [--collaborate|--single-engine] [--max-tokens <N>|unlimited] [--n-ctx <N>]\n"
+                         "  --max-tokens  longest reply (default: unlimited, the model decides when it is done)\n"
+                         "  --n-ctx       context of --single-engine in tokens (default: 4096)\n";
             return 0;
         }
-        if (parseStringArg(args, i, "--model",      model_path))  continue;
-        if (parseIntArg(args, i,    "--max-tokens", opts.max_tokens)) continue;
+        if (parseStringArg(args, i, "--model", model_path)) continue;
+        if (parseStringArg(args, i, "--max-tokens", limit)) {
+            if (agr::generation::parseTokenLimit(limit, max_tokens)) continue;
+            std::cerr << "ERROR: --max-tokens needs a positive number or 'unlimited', not '" << limit << "'\n";
+            return 1;
+        }
+        if (parseIntArg(args, i, "--n-ctx", n_ctx)) {
+            if (n_ctx >= 256) continue;
+            std::cerr << "ERROR: --n-ctx needs at least 256 tokens\n";
+            return 1;
+        }
         if (args[i] == "--single-engine") { collaborative_mode = false; continue; }
         if (args[i] == "--collaborate" || args[i] == "--collaborative") { collaborative_mode = true; continue; }
     }
@@ -1307,6 +1372,7 @@ int runChatCommand(const std::vector<std::string>& args) {
         std::cerr << "  Usage: adaptive-gpu chat --model <path.gguf>\n";
         return 1;
     }
+    if (!collaborative_mode) return chatWithOneEngine(model_path, max_tokens, n_ctx);
 
     agr::HeteroRuntime runtime;
     if (!runtime.initialize()) {
@@ -1327,34 +1393,33 @@ int runChatCommand(const std::vector<std::string>& args) {
         if (input.empty()) continue;
 
         std::cout << "\nAssistant:\n";
-        if (collaborative_mode) {
-            agr::collaboration::CollaborativeRequest creq;
-            creq.model_path = model_path;
-            creq.prompt = input;
-            creq.conversation_history = history;
-            creq.max_new_tokens_per_task = opts.max_tokens > 0 ? opts.max_tokens : 24;
+        agr::collaboration::CollaborativeRequest creq;
+        creq.model_path = model_path;
+        creq.prompt = input;
+        creq.conversation_history = history;
+        creq.max_new_tokens_per_task = max_tokens;
 
-            auto cb = [](const std::string& chunk, int) -> bool {
-                std::cout << chunk << std::flush;
-                return true;
-            };
-            auto cres = runtime.generateCollaborativeStreaming(creq, cb);
-            if (!cres.success) {
-                std::cerr << "\n[Error: " << cres.error << "]\n";
-            } else {
-                history.push_back({"User", input});
-                history.push_back({"Assistant", cres.unified_response});
-                std::cout << "\n" << cres.formatTelemetryReport() << "\n";
-            }
+        auto cb = [](const std::string& chunk, int) -> bool {
+            std::cout << chunk << std::flush;
+            return true;
+        };
+        auto cres = runtime.generateCollaborativeStreaming(creq, cb);
+        if (!cres.success) {
+            std::cerr << "\n[Error: " << cres.error << "]\n";
         } else {
-            auto cb = [](const std::string& piece) {
-                std::cout << piece << std::flush;
-            };
-            agr::InferenceResult res = runtime.generateStreaming(model_path, input, cb, opts);
-            if (!res.success) {
-                std::cerr << "\n[Error: " << res.error << "]\n";
+            for (const auto& t : cres.tasks) {
+                if (t.output.finish_reason.empty()) continue;  // not written by a model
+                agr::orchestration::Reply part;
+                part.status = agr::generation::completionOf(t.output.finish_reason, t.output.success);
+                part.sent = true;
+                part.detail = part.status == agr::generation::Completion::CONTEXT_EXHAUSTED ? "its context is full" : t.output.error;
+                if (const std::string ending = replyEnding(part, max_tokens); !ending.empty()) {
+                    std::cout << "\n[the part by " << agr::collaboration::engineIdToString(t.assigned_engine) << " is " << ending << "]\n";
+                }
             }
-            std::cout << "\n";
+            history.push_back({"User", input});
+            history.push_back({"Assistant", cres.unified_response});
+            std::cout << "\n" << cres.formatTelemetryReport() << "\n";
         }
     }
 

@@ -1,5 +1,6 @@
 // src/generation/ConversationManager.cpp
 #include "generation/ConversationManager.h"
+#include "generation/ConversationRecall.h"
 #include "generation/GenerationBudget.h"
 #include "generation/PromptTemplates.h"
 #include "generation/ReasoningParser.h"
@@ -83,6 +84,7 @@ void ConversationManager::commitAssistantReply(const std::string& clean_answer) 
 void ConversationManager::rollbackLastUserMessage() {
     if (!turns_.empty() && turns_.back().role == "user") {
         turns_.pop_back();
+        recalled_.erase(turns_.size());
     }
 }
 
@@ -90,12 +92,14 @@ void ConversationManager::reset() {
     turns_.clear();
     evicted_summary_.clear();
     evicted_ = 0;
+    recalled_.clear();
 }
 
 void ConversationManager::setHistory(const std::vector<ChatMessage>& messages) {
     turns_.clear();
     evicted_summary_.clear();
     evicted_ = 0;
+    recalled_.clear();
     turns_.reserve(messages.size());
     for (const auto& m : messages) {
         if (m.role == "assistant") {
@@ -153,6 +157,15 @@ int ConversationManager::countTokens(const std::string& text, const TokenCounter
     return estimateTokens(text);
 }
 
+std::string ConversationManager::recall(size_t start, size_t max_chars, const std::string& summary) const {
+    if (start == 0 || turns_.back().role != "user") return "";
+    std::string known = summary;
+    for (const auto& [at, text] : recalled_) {
+        if (at >= start) known += '\n' + text;
+    }
+    return recallPassages({turns_.begin(), turns_.begin() + static_cast<std::ptrdiff_t>(start)}, turns_.back().content, max_chars, known);
+}
+
 int ConversationManager::promptBudget() const {
     const int context = config_.context_tokens;
     const int reply = config_.max_output_tokens > 0 ? std::min(config_.max_output_tokens, context / 2) : std::min(context / 4, 2048);
@@ -168,11 +181,18 @@ PreparedTurn ConversationManager::buildTurnPrompt(bool enable_thinking, TokenCou
 
     const int budget = promptBudget();
     const std::string reply = sanitizeControlTokens(begun, nullptr);
+    std::string summary;
     const auto render = [&](size_t start, bool digest) {
         const auto first = turns_.begin() + static_cast<std::ptrdiff_t>(start);
-        const std::string summary = digest ? condenseTurns({turns_.begin(), first}, static_cast<size_t>(std::clamp(budget / 2, 200, 2400)),
-                                                           static_cast<size_t>(std::clamp(budget, 200, 1600))) : "";
-        out.prompt = renderConversation(profile_, effectiveSystemPrompt(summary), {first, turns_.end()}, think) + reply;
+        summary = digest ? condenseTurns({turns_.begin(), first}, static_cast<size_t>(std::clamp(budget / 2, 200, 2400)),
+                                         static_cast<size_t>(std::clamp(budget, 200, 1600))) : "";
+        std::vector<ChatMessage> shown(first, turns_.end());
+        for (const auto& [at, text] : recalled_) {
+            if (at >= start && at < turns_.size() && !text.empty()) {
+                shown[at - start].content = "(What we said about this earlier in this conversation:\n" + text + ")\n\n" + shown[at - start].content;
+            }
+        }
+        out.prompt = renderConversation(profile_, effectiveSystemPrompt(summary), shown, think) + reply;
         out.estimated_prompt_tokens = countTokens(out.prompt, counter);
     };
     // An exchange is a question and what was answered.
@@ -191,7 +211,21 @@ PreparedTurn ConversationManager::buildTurnPrompt(bool enable_thinking, TokenCou
         start = next;
         render(start, true);
     }
-    if (out.estimated_prompt_tokens > budget && start > 0) render(start, false);
+    const bool digest = out.estimated_prompt_tokens <= budget || start == 0;
+    if (!digest) render(start, false);
+
+    // Details that the summary has lost, if the newest message is about them. Looked up once, when it is new.
+    recalled_.erase(recalled_.begin(), recalled_.lower_bound(start));
+    if (digest && start > 0 && !recalled_.count(turns_.size() - 1)) {
+        const auto without = out;
+        recalled_[turns_.size() - 1] = recall(start, static_cast<size_t>(std::clamp(budget / 2, 200, 1600)), summary);
+        render(start, true);
+        // It may take a little of what is kept free for the reply: before the next message, older turns make room.
+        if (out.estimated_prompt_tokens > budget + (config_.context_tokens - budget) / 4) {
+            out = without;
+            recalled_[turns_.size() - 1].clear();
+        }
+    }
 
     evicted_ = start;
     out.turns_evicted = static_cast<int>(start);

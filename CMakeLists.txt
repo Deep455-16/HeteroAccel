@@ -288,6 +288,7 @@ add_library(agr_generation STATIC
     src/generation/ModelChatAdapter.cpp
     src/generation/ReasoningParser.cpp
     src/generation/ConversationManager.cpp
+    src/generation/ConversationRecall.cpp
     src/generation/Calculator.cpp
     src/generation/MathText.cpp
     src/generation/Completion.cpp

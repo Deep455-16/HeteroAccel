@@ -19,7 +19,9 @@
 
 #include <heteroaccel/heteroaccel.h>
 #include <heteroaccel/HeteroAccel.hpp>
+#include "generation/Completion.h"
 #include "inference/HeteroRuntime.h"
+#include <algorithm>
 
 #include <cstdio>
 #include <cstring>
@@ -166,6 +168,17 @@ int main() {
         AGR_CHECK(cres.fusion.deduplicated_findings_count > 0);
 
         std::cout << "\n" << cres.formatTelemetryReport() << "\n";
+
+        // Without a limit the models write until they are done or their context is full, and the report says so.
+        req.max_new_tokens_per_task = agr::generation::kUntilDone;
+        cres = runtime.generateCollaborative(req);
+        AGR_CHECK(cres.success && cres.formatTelemetryReport().find("MaxOut=unlimited") != std::string::npos);
+        int longest = 0;
+        for (const auto& t : cres.tasks) {
+            longest = std::max(longest, t.output.tokens_generated);
+            AGR_CHECK(t.output.finish_reason != agr::generation::finish::kMaxTokens);
+        }
+        AGR_CHECK(longest > 24);
         runtime.shutdown();
         std::cout << "  [OK] HeteroRuntime collaborative multi-turn synthesis verified\n";
     }

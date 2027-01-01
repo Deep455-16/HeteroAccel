@@ -53,6 +53,8 @@ struct ArchDescriptor {
     bool     sqrt_embd_scale     = false; ///< embeddings scaled by sqrt(n_embd)
     bool     scale_metadata      = false; ///< reads embedding/residual/logit/attention scale keys
     bool     logit_softcap       = false; ///< reads attn/final logit softcapping keys
+    float    attn_softcap        = 0.0f;  ///< of files without these keys (0 = none)
+    float    final_softcap       = 0.0f;
     bool     post_norms          = false; ///< post-attention and post-FFN RMSNorm
     bool     sliding_window      = false; ///< reads attention.sliding_window
     uint32_t swa_period          = 0;     ///< every Nth layer is global; 0 = window on all layers

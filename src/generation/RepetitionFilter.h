@@ -10,7 +10,7 @@
 // Anything less is shown: terms, headings, short phrases, verse, table rows, lines within a code block, and a paragraph
 // or list that only has some sentences or items in common with an earlier one.
 // So may whole paragraphs in a section that began with something new: letters to several people share most of their text.
-// LoopGuard watches what is shown for loops of any other shape.
+// ListLoop and LoopGuard watch what is shown for loops of other shapes.
 //
 // One repeat is only left out. looping() means that nothing new comes any more, so the caller should stop.
 #pragma once
@@ -24,6 +24,38 @@
 
 namespace agr {
 namespace generation {
+
+/// Recognizes a list that goes round in circles although its items come with new numbers or in another order.
+///
+/// Items that were in the same list before are held back. A new item, or anything else, brings them back: steps may be
+/// repeated. Only when the same ones come yet again is it a loop, and then none of the repeats has been shown.
+class ListLoop {
+public:
+    /// Returns what can be shown. `replay`: the text was shown before, so nothing is held back.
+    std::string feed(const std::string& text, bool replay);
+    /// What is still held back.
+    std::string finish();
+    bool looping() const { return looping_; }
+
+private:
+    struct Item { std::string text; size_t indent = 0; bool may_repeat = false; };
+    enum class Line { BEGINS, NUMBER, ITEM, OTHER };
+
+    void take(char c, bool replay);
+    void endLine();
+    void show();
+    void endsList();
+
+    std::vector<Item> items_;            ///< Of the list so far
+    std::string out_, held_;
+    std::string line_;                   ///< Of the current line, what is held back
+    std::string start_, text_, fence_;   ///< Its number, and what follows
+    std::map<std::string, int> repeats_; ///< Held back, and how often
+    size_t held_items_ = 0, indent_ = 0;
+    Line kind_ = Line::BEGINS;
+    bool open_ = false;                  ///< The line is shown as it comes
+    bool looping_ = false;
+};
 
 class RepetitionFilter {
 public:
@@ -75,13 +107,14 @@ private:
     bool inNewSection(size_t earlier) const;
     void differs();
     void leaveOut();
-    void show();
+    void show(bool last = false);
     Unit current(bool newline) const;
     bool closesCode() const;
 
     Emit emit_;
     std::function<void(const char*)> on_left_out_;
     bool off_ = false, replay_ = false, looping_ = false;
+    ListLoop lists_;
     LoopGuard guard_;
     const char* reason_ = "";
     std::string shown_, out_, waiting_;

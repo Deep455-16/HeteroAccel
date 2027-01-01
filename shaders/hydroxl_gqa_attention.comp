@@ -58,7 +58,7 @@ void main() {
         }
         if (tid == 0u) {
             float s = red[0] * pc.scale;
-            if (pc.softcap > 0.0) s = tanh(s / pc.softcap) * pc.softcap;
+            if (pc.softcap > 0.0) s = tanh(clamp(s / pc.softcap, -15.0, 15.0)) * pc.softcap;  // some drivers' tanh is NaN beyond
             score_sh = s;
         }
         barrier();
