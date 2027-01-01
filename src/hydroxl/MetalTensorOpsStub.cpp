@@ -44,7 +44,8 @@ bool MetalTensorOps::registerMappedRegion(const void*, size_t) { return false; }
 bool MetalTensorOps::uploadQuantTensor(const std::string&, const QuantTensorView&) { return false; }
 bool MetalTensorOps::matvecQuantHost(const std::string&, uint32_t, const float*, float*, uint32_t, uint32_t) { return false; }
 bool MetalTensorOps::prepareTransformerState(const Qwen2HParams&, uint32_t, uint32_t, bool) { return false; }
-bool MetalTensorOps::forwardTokenGpu(const HydroXLModel&, uint32_t, uint32_t, float*, bool, bool, uint32_t*, GpuSampleFilter*) { return false; }
+bool MetalTensorOps::forwardTokenGpu(const HydroXLModel&, uint32_t, uint32_t, float*, bool, bool, uint32_t*, GpuSampleFilter*, bool) { return false; }
+void MetalTensorOps::finishAhead() {}
 bool MetalTensorOps::forwardBatchGpu(const HydroXLModel&, const uint32_t*, uint32_t, uint32_t, float*, bool, uint32_t*, GpuSampleFilter*) { return false; }
 size_t MetalTensorOps::kvCacheMemoryBytes() const { return 0; }
 uint32_t MetalTensorOps::maxBatchLen() const { return 1; }

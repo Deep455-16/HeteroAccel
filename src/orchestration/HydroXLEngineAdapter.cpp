@@ -2266,7 +2266,8 @@ bool HydroXLMetalEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
                                               bool compute_logits,
                                               uint32_t* greedy_token_out,
                                               hydroxl::ExecutionTransparencyReport* trace_out,
-                                              hydroxl::GpuSampleFilter* sample_filter) {
+                                              hydroxl::GpuSampleFilter* sample_filter,
+                                              bool greedy_continues) {
     if (!model_ || !kv_cache_) {
         err = "Model or KV cache not ready";
         return false;
@@ -2277,7 +2278,8 @@ bool HydroXLMetalEngineAdapter::forward_token(uint32_t token_id, uint32_t pos,
         }
         if (!metal_ops_.forwardTokenGpu(*model_, token_id, pos,
                                         (compute_logits && greedy_token_out == nullptr) ? logits.data() : nullptr,
-                                        compute_logits, !unbatched_, greedy_token_out, sample_filter)) {
+                                        compute_logits, !unbatched_, greedy_token_out, sample_filter,
+                                        greedy_continues)) {
             err = metal_ops_.lastError();
             return false;
         }
@@ -2340,11 +2342,14 @@ bool HydroXLMetalEngineAdapter::run_stream(const InferenceRequest& req,
     bool ok = runHydroXLStreamLoopEx(
         "hydroxl_metal", true, use_batch, can_greedy_argmax,
         *tokenizer_, *kv_cache_, req, std::move(cb), res,
-        [this, &res, &sample_filter](uint32_t tok, uint32_t p, std::vector<float>& lg, std::string& e,
-                                     bool cl, uint32_t* greedy_out, const std::string&) {
+        [&](uint32_t tok, uint32_t p, std::vector<float>& lg, std::string& e,
+            bool cl, uint32_t* greedy_out, const std::string& phase) {
+            // The reply's last token is chosen but never fed, so the last position fed is two before its end.
+            const int64_t last_fed = static_cast<int64_t>(res.prompt_tokens) + (req.max_new_tokens > 0 ? req.max_new_tokens : 16) - 2;
+            const bool continues = phase == "decode" && static_cast<int64_t>(p) < last_fed && req.feed_token_ids.empty();
             return forward_token(tok, p, lg, e, cl, greedy_out,
                                  use_quant_gpu_ ? nullptr : &res.transparency,
-                                 sample_filter.enabled ? &sample_filter : nullptr);
+                                 sample_filter.enabled ? &sample_filter : nullptr, continues);
         },
         [this, &sample_filter](const uint32_t* toks, uint32_t n, uint32_t sp, std::vector<float>& lg,
                                std::string& e, bool cl, uint32_t* greedy_out) {
@@ -2353,6 +2358,7 @@ bool HydroXLMetalEngineAdapter::run_stream(const InferenceRequest& req,
         },
         &kv_prefix_tokens_,
         &sample_filter);
+    metal_ops_.finishAhead();
 
     metal_ops_.consumeTelemetry(res.transparency);
     res.transparency.sys_mem_before = sys_before;

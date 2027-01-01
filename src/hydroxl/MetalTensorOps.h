@@ -94,7 +94,10 @@ public:
                          float* logits_out, bool compute_logits,
                          bool batched = true,
                          uint32_t* greedy_token_out = nullptr,
-                         GpuSampleFilter* sample_filter = nullptr);
+                         GpuSampleFilter* sample_filter = nullptr,
+                         bool greedy_continues = false);
+    /// Waits for a pass that `greedy_continues` queued and nobody asked for.
+    void finishAhead();
     /// Prompt tokens per pass for the uploaded model: as many as this GPU gains from, but not so many that one pass
     /// keeps it from drawing the screen for long.
     uint32_t preferredBatch(const Qwen2HParams& hp) const;

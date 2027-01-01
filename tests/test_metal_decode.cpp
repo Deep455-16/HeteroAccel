@@ -177,6 +177,42 @@ Scores onCpu(const std::string& path) {
     return out;
 }
 
+/// Queueing the next token's pass early must not change a single token: not when the caller follows the greedy choice,
+/// and not when it feeds something else, starts over or reads a prompt in between.
+void checkRunAhead(const Spec& s, const HydroXLModel& m, MetalTensorOps& ops) {
+    auto generate = [&](bool ahead) {
+        std::vector<uint32_t> out;
+        uint32_t token = 3, best = 0;
+        for (uint32_t p = 0; p < 120; ++p) {
+            if (p == 50) {  // a prompt that replaces part of the context
+                const std::vector<uint32_t> prompt = {5, 9, 2, 40, 41, 7};
+                check(ops.forwardBatchGpu(m, prompt.data(), 6, 20, nullptr, true, &best), s.label + ": " + ops.lastError());
+                out.push_back(best);
+                token = best;
+                p = 25;
+                for (uint32_t q = 26; q < 50; ++q) {
+                    check(ops.forwardTokenGpu(m, token, q, nullptr, true, true, &best, nullptr, ahead), ops.lastError());
+                    out.push_back(token = best);
+                }
+                p = 50;
+            }
+            check(ops.forwardTokenGpu(m, token, p, nullptr, true, true, &best, nullptr, ahead), s.label + ": " + ops.lastError());
+            out.push_back(best);
+            token = p % 7 == 6 ? (best + 1) % kVocab : best;
+            if (p % 31 == 30) {  // scores in between, for the token that was not expected
+                std::vector<float> scores(kVocab);
+                check(ops.forwardTokenGpu(m, token, ++p, scores.data(), true, true, nullptr), s.label + ": " + ops.lastError());
+                token = static_cast<uint32_t>(std::max_element(scores.begin(), scores.end()) - scores.begin());
+                out.push_back(token);
+            }
+        }
+        ops.finishAhead();
+        return out;
+    };
+    const auto plain = generate(false), ahead = generate(true);
+    check(plain.size() > 120 && plain == ahead, s.label + ": the same tokens with and without queueing ahead");
+}
+
 /// False if there is no GPU to test on.
 bool onMetal(const Spec& s, const std::string& path, Scores& out) {
     HydroXLModel m;
@@ -222,6 +258,7 @@ bool onMetal(const Spec& s, const std::string& path, Scores& out) {
         }
         if (wanted(p)) out[p] = scores;
     }
+    checkRunAhead(s, m, ops);
     ops.shutdown();
     return true;
 }

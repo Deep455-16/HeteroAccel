@@ -6256,6 +6256,18 @@ struct MetalTensorOps::Impl {
     uint32_t splitCbLayer   = 6;
     bool useFuseMoeRms      = false;
     bool useOnePassAttention = false;
+    bool useRunAhead = false;
+    /// The pass for the token after the current one, queued while the current one was still running.
+    struct Ahead {
+        id<MTLCommandBuffer> cb = nil;
+        uint32_t pos = 0;
+        CFTimeInterval previous_end = 0.0;
+    } ahead;
+    /// Waits for a queued pass and forgets it. What it wrote lies past the context and is written again when needed.
+    void dropAhead() {
+        if (ahead.cb != nil) [ahead.cb waitUntilCompleted];
+        ahead.cb = nil;
+    }
     uint32_t attnHeadsPerGroup = 4;  ///< query heads per threadgroup
     uint32_t attnPartTokens = 64;    ///< tokens per SIMD group up to which a threadgroup takes the whole context
     bool m25MoeRow          = false;
@@ -6324,11 +6336,6 @@ struct MetalTensorOps::Impl {
     // M1.1: Lightweight fast-path decode summary counters (no heap allocs per token)
     uint64_t fastDecodeTokens = 0;
     uint64_t fastDecodeLayers = 0;
-    bool     fastSawWarp32 = false;
-    bool     fastSawOnlineGqa = false;
-    bool     fastSawResRms = false;
-    bool     fastSawMoeGateUpNr2 = false;
-    bool     fastSawMoeDownNr2 = false;
     const char* fastLmHeadKernel = "";
     const char* fastLmHeadReason = "";
 
@@ -6419,7 +6426,18 @@ struct MetalTensorOps::Impl {
                   (error ? std::string([[error localizedDescription] UTF8String]) : "unknown");
             return nil;
         }
+        kernelNames[(__bridge const void*)pso] = name;
         return pso;
+    }
+
+    /// The kernel that decoding used for a step, for the report.
+    enum DecodeStep { kAttention, kChooseExperts, kResidualNorm, kExpertsUp, kExpertsDown, kDecodeSteps };
+    std::map<const void*, const char*> kernelNames;
+    const char* decodeKernel[kDecodeSteps] = {};
+    void use(id<MTLComputeCommandEncoder> enc, DecodeStep step, id<MTLComputePipelineState> pso) {
+        [enc setComputePipelineState:pso];
+        const auto it = kernelNames.find((__bridge const void*)pso);
+        decodeKernel[step] = it != kernelNames.end() ? it->second : "";
     }
 
     id<MTLBuffer> allocStateBuf(size_t bytes) {
@@ -6458,6 +6476,7 @@ struct MetalTensorOps::Impl {
     }
 
     void clearTransformerBuffers() {
+        dropAhead();
         releaseResidencySet();
         statePrepared = false;
         layerBindings.clear();
@@ -7016,7 +7035,7 @@ struct MetalTensorOps::Impl {
                            id<MTLBuffer> w_buf, id<MTLBuffer> out_buf, uint32_t n, float eps) {
         RmsPC pc{n, eps};
         const bool wide = psoResRmsWide != nil && (n % 4u) == 0u;
-        [enc setComputePipelineState:(wide ? psoResRmsWide : psoResRmsSimd)];
+        use(enc, kResidualNorm, wide ? psoResRmsWide : psoResRmsSimd);
         [enc setBuffer:hidden offset:0 atIndex:0];
         [enc setBuffer:delta offset:0 atIndex:1];
         [enc setBuffer:w_buf offset:0 atIndex:2];
@@ -7655,6 +7674,7 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
         impl_->useParArgmax     = envFlag("HETEROACCEL_METAL_PAR_ARGMAX",      true);
         impl_->useFlashGqa      = envFlag("HETEROACCEL_METAL_FLASH_GQA",       true);
         impl_->useOnePassAttention = envFlag("HETEROACCEL_METAL_ONE_PASS_ATTENTION", true);
+        impl_->useRunAhead         = envFlag("HETEROACCEL_METAL_RUN_AHEAD",          true);
         if (const char* v = std::getenv("HETEROACCEL_METAL_ATTENTION_PART")) {  // tests use it to divide short contexts
             impl_->attnPartTokens = static_cast<uint32_t>(std::clamp(std::atoi(v), 1, 1024));
         }
@@ -7879,7 +7899,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                      float* logits_out, bool compute_logits,
                                      bool batched,
                                      uint32_t* greedy_token_out,
-                                     GpuSampleFilter* sample_filter) {
+                                     GpuSampleFilter* sample_filter, bool greedy_continues) {
     @autoreleasepool {
         if (sample_filter) sample_filter->clearOutputs();
         if (!impl_->ready || !impl_->statePrepared || pos >= impl_->stateMaxSeq) {
@@ -7924,12 +7944,25 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                             : [cbuf computeCommandEncoder];
             };
             id<MTLCommandBuffer> cb0 = nil;
-            id<MTLCommandBuffer> cb = newCb();
-            id<MTLComputeCommandEncoder> e = newEnc(cb);
+            id<MTLCommandBuffer> cb = nil;
+            id<MTLComputeCommandEncoder> e = nil;
             auto barrier = [&]() {
                 if (conc) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
             };
-            auto t_enc0 = std::chrono::steady_clock::now();
+            // A greedy token lands in the slot of its position, where the pass for the next position can pick it up.
+            const bool greedy_only = want_head && greedy_token_out != nullptr && logits_out == nullptr &&
+                                     (sample_filter == nullptr || !sample_filter->enabled);
+            auto tokenSlot = [](uint32_t p) -> NSUInteger { return (p & 3u) * sizeof(uint32_t); };
+            bool sf_ran_penalty = false, sf_ran_greedy = false, sf_ran_filter = false;
+
+            // Encodes the pass for one position into cb (and, split, cb0). `ahead`: its token is still being computed.
+            auto encodePass = [&](const uint32_t pos, const bool ahead) {
+            const uint32_t seq_len = pos + 1u;
+            const uint32_t start_t = (hp.sliding_window > 0u && seq_len > hp.sliding_window)
+                                         ? (seq_len - hp.sliding_window) : 0u;
+            cb0 = nil;
+            cb = newCb();
+            e = newEnc(cb);
 
             const uint32_t gqa_ratio = (hp.n_kv_heads > 0u) ? (hp.n_heads / hp.n_kv_heads) : 0u;
             const bool use_flash_gqa = impl_->useFlashGqa &&
@@ -7974,7 +8007,17 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             const bool use_moe_d_nr2  = (impl_->psoMoeDecodeDownNr2 != nil);
 
             // 1. Token embedding lookup
-            {
+            if (ahead) {
+                EmbedBatchPC epc{impl_->bindTokenEmbd.byte_offset, impl_->bindTokenEmbd.row_bytes, 1u, hp.n_embd,
+                                 static_cast<uint32_t>(impl_->bindTokenEmbd.type), hp.embedding_scale};
+                [e setComputePipelineState:impl_->psoEmbedBatch];
+                [e setBuffer:impl_->bindTokenEmbd.buf offset:0 atIndex:0];
+                [e setBuffer:impl_->stateBestToken offset:tokenSlot(pos - 1u) atIndex:1];
+                [e setBuffer:impl_->stateHidden offset:0 atIndex:2];
+                [e setBytes:&epc length:sizeof(epc) atIndex:3];
+                [e dispatchThreads:MTLSizeMake(hp.n_embd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                impl_->telemetryDispatches += 1;
+            } else {
                 EmbedPC epc{impl_->bindTokenEmbd.byte_offset, impl_->bindTokenEmbd.row_bytes,
                             token_id, hp.n_embd, static_cast<uint32_t>(impl_->bindTokenEmbd.type),
                             hp.embedding_scale};
@@ -8051,7 +8094,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     id<MTLBuffer> bufs[] = {impl_->stateQ, impl_->stateK, impl_->stateV, orDummy(lb.attn_q_norm), orDummy(lb.attn_k_norm),
                                             orDummy(lb.attn_q_bias), orDummy(lb.attn_k_bias), orDummy(lb.attn_v_bias),
                                             impl_->stateKCache, impl_->stateVCache};
-                    [e setComputePipelineState:impl_->psoAttnDecode];
+                    impl_->use(e, Impl::kAttention, impl_->psoAttnDecode);
                     for (NSUInteger i = 0; i < 10u; ++i) [e setBuffer:bufs[i] offset:0 atIndex:i];
                     [e setBytes:&apc length:sizeof(apc) atIndex:10];
                     [e setBuffer:impl_->stateRopeFreq offset:0 atIndex:11];
@@ -8106,7 +8149,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                                   : std::min<uint32_t>(32u, (active_len + 31u) / 32u);
                     AttnF16FlashPC fpc{seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
                                        l, n_splits, attn_scale, hp.attn_logit_softcap};
-                    [e setComputePipelineState:impl_->psoAttnF16FlashS1];
+                    impl_->use(e, Impl::kAttention, impl_->psoAttnF16FlashS1);
                     [e setBuffer:impl_->stateQ offset:0 atIndex:0];
                     [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
                     [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
@@ -8126,14 +8169,14 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     AttnF16PC apc{seq_len, start_t, hp.n_heads, hp.n_kv_heads, hd, impl_->stateMaxSeq,
                                   l, attn_scale, hp.attn_logit_softcap};
                     if (use_online_gqa) {
-                        [e setComputePipelineState:impl_->psoAttnF16Online];
+                        impl_->use(e, Impl::kAttention, impl_->psoAttnF16Online);
                         [e setBuffer:impl_->stateQ offset:0 atIndex:0];
                         [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
                         [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
                         [e setBuffer:impl_->stateAttnOut offset:0 atIndex:3];
                         [e setBytes:&apc length:sizeof(apc) atIndex:4];
                     } else {
-                        [e setComputePipelineState:impl_->psoAttnF16];
+                        impl_->use(e, Impl::kAttention, impl_->psoAttnF16);
                         [e setBuffer:impl_->stateQ offset:0 atIndex:0];
                         [e setBuffer:impl_->stateKCache offset:0 atIndex:1];
                         [e setBuffer:impl_->stateVCache offset:0 atIndex:2];
@@ -8183,7 +8226,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     {
                         RouteTopKPC rpc{hp.n_experts, hp.n_experts_used,
                                         hp.norm_expert_weights ? 1u : 0u, hp.expert_weights_scale};
-                        [e setComputePipelineState:(use_warp32 ? impl_->psoMoeRouteWarp32 : impl_->psoMoeRoute)];
+                        impl_->use(e, Impl::kChooseExperts, use_warp32 ? impl_->psoMoeRouteWarp32 : impl_->psoMoeRoute);
                         [e setBuffer:impl_->stateRouterLogits offset:0 atIndex:0];
                         [e setBuffer:impl_->stateTopExperts offset:0 atIndex:1];
                         [e setBuffer:impl_->stateTopWeights offset:0 atIndex:2];
@@ -8212,10 +8255,10 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                                      lb.ffn_gate_exps.type == GGMLType::IQ4_XS &&
                                                      lb.ffn_up_exps.type == GGMLType::IQ4_XS &&
                                                      (hp.n_embd % 256u) == 0u;
-                        [e setComputePipelineState:(use_moe_gu_row ? impl_->psoMoeGateUpRow
+                        impl_->use(e, Impl::kExpertsUp, (use_moe_gu_row ? impl_->psoMoeGateUpRow
                                                   : use_moe_gu_2blk_sg2 ? impl_->psoMoeGateUpIQ4XS2BlkSg2
                                                   : (use_moe_gu_2blk ? impl_->psoMoeGateUpIQ4XS2Blk
-                                                  : (use_moe_gu_nr2 ? impl_->psoMoeDecodeGateUpNr2 : impl_->psoMoeDecodeGateUp)))];
+                                                  : (use_moe_gu_nr2 ? impl_->psoMoeDecodeGateUpNr2 : impl_->psoMoeDecodeGateUp))));
                         [e setBuffer:lb.ffn_gate_exps.buf offset:0 atIndex:0];
                         [e setBuffer:impl_->stateNormed offset:0 atIndex:1];
                         [e setBuffer:impl_->stateMoeAct offset:0 atIndex:2];
@@ -8236,7 +8279,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                             lb.ffn_down_exps.byte_offset, lb.ffn_down_exps.slice_bytes, lb.ffn_down_exps.row_bytes,
                             hp.n_embd, hp.n_ff_exp, hp.n_experts_used
                         };
-                        [e setComputePipelineState:impl_->psoMoeDownReduceIQ4XSSg2];
+                        impl_->use(e, Impl::kExpertsDown, impl_->psoMoeDownReduceIQ4XSSg2);
                         [e setBuffer:lb.ffn_down_exps.buf offset:0 atIndex:0];
                         [e setBuffer:impl_->stateMoeAct offset:0 atIndex:1];
                         [e setBuffer:impl_->stateHidden offset:0 atIndex:2];
@@ -8267,11 +8310,11 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                                                         lb.ffn_down_exps.type == GGMLType::IQ4_XS &&
                                                         (hp.n_ff_exp % 256u) == 0u;
                             const bool d_sg2 = use_moe_d_1blk_sg2 || use_moe_d_2blk_sg2;
-                            [e setComputePipelineState:(use_moe_d_row4 ? impl_->psoMoeDownRow4
+                            impl_->use(e, Impl::kExpertsDown, (use_moe_d_row4 ? impl_->psoMoeDownRow4
                                                       : use_moe_d_1blk_sg2 ? impl_->psoMoeDownIQ4XS1BlkSg2
                                                       : (use_moe_d_2blk_sg2 ? impl_->psoMoeDownIQ4XS2BlkSg2
                                                       : (use_moe_d_2blk ? impl_->psoMoeDownIQ4XS2Blk
-                                                      : (use_moe_d_nr2 ? impl_->psoMoeDecodeDownNr2 : impl_->psoMoeDecodeDown))))];
+                                                      : (use_moe_d_nr2 ? impl_->psoMoeDecodeDownNr2 : impl_->psoMoeDecodeDown)))));
                             [e setBuffer:lb.ffn_down_exps.buf offset:0 atIndex:0];
                             [e setBuffer:impl_->stateMoeAct offset:0 atIndex:1];
                             [e setBuffer:impl_->stateMoeOut offset:0 atIndex:2];
@@ -8341,7 +8384,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                 }
 
                 // S1.2: 2-CB early-commit overlap so GPU starts cb0 while CPU encodes cb1
-                if (do_split_cb && cb0 == nil && (l + 1u == impl_->splitCbLayer)) {
+                if (do_split_cb && !ahead && cb0 == nil && (l + 1u == impl_->splitCbLayer)) {
                     [e endEncoding];
                     [cb commit];
                     impl_->telemetryCmdBuffers += 1;
@@ -8352,9 +8395,6 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             }
 
             // 3. Final output RMSNorm + optional LM head + optional greedy argmax / GPU sample filter
-            bool sf_ran_penalty = false;
-            bool sf_ran_greedy  = false;
-            bool sf_ran_filter  = false;
             if (want_head) {
                 if (!output_norm_done) {
                     impl_->encodeRmsSingle(e, impl_->stateHidden, impl_->bindOutputNorm.buf, impl_->stateNormed,
@@ -8457,7 +8497,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                         [e setComputePipelineState:impl_->psoArgmaxStage2];
                         [e setBuffer:impl_->stateArgmaxVals offset:0 atIndex:0];
                         [e setBuffer:impl_->stateArgmaxIdxs offset:0 atIndex:1];
-                        [e setBuffer:impl_->stateBestToken offset:0 atIndex:2];
+                        [e setBuffer:impl_->stateBestToken offset:tokenSlot(pos) atIndex:2];
                         [e setBytes:&apc2 length:sizeof(apc2) atIndex:3];
                         [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kArgmaxTg, 1, 1)];
                         impl_->telemetryDispatches += 1;
@@ -8465,7 +8505,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                         ArgmaxPC apc{hp.vocab_size};
                         [e setComputePipelineState:impl_->psoArgmaxF32];
                         [e setBuffer:impl_->stateLogits offset:0 atIndex:0];
-                        [e setBuffer:impl_->stateBestToken offset:0 atIndex:1];
+                        [e setBuffer:impl_->stateBestToken offset:tokenSlot(pos) atIndex:1];
                         [e setBytes:&apc length:sizeof(apc) atIndex:2];
                         [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         impl_->telemetryDispatches += 1;
@@ -8474,44 +8514,60 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             }
 
             [e endEncoding];
-            auto t_enc1 = std::chrono::steady_clock::now();
-            double enc_ms = std::chrono::duration<double, std::milli>(t_enc1 - t_enc0).count();
-            if (cb0 != nil) {
-                auto t_wait0 = std::chrono::steady_clock::now();
+            };
+
+            auto& next = impl_->ahead;
+            const bool adopted = next.cb != nil && next.pos == pos && greedy_only &&
+                                 static_cast<const uint32_t*>([impl_->stateBestToken contents])[(pos - 1u) & 3u] == token_id;
+            if (next.cb != nil && !adopted) impl_->dropAhead();
+
+            double enc_ms = 0.0;
+            id<MTLCommandBuffer> first = nil, last = nil;
+            if (adopted) {
+                last = next.cb;
+                next.cb = nil;
+            } else {
+                const auto t_enc0 = std::chrono::steady_clock::now();
+                encodePass(pos, false);
+                enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
+                first = cb0;
+                last = cb;
+                [last commit];
+            }
+            const auto t_wait0 = std::chrono::steady_clock::now();
+            if (greedy_only && greedy_continues && impl_->useRunAhead && impl_->psoEmbedBatch != nil && pos + 1u < impl_->stateMaxSeq) {
+                encodePass(pos + 1u, true);
                 [cb commit];
-                [cb waitUntilCompleted];
-                auto t_wait1 = std::chrono::steady_clock::now();
-                impl_->telemetryCmdBuffers += 1;
-                CFTimeInterval gs0 = [cb0 GPUStartTime], ge0 = [cb0 GPUEndTime];
-                CFTimeInterval gs1 = [cb  GPUStartTime], ge1 = [cb  GPUEndTime];
-                double gpu_ms = 0.0;
-                if (ge0 > gs0 && ge0 > 0.0 && ge1 > gs1 && ge1 > 0.0) {
-                    gpu_ms = (std::max(ge0, ge1) - std::min(gs0, gs1)) * 1000.0;
-                } else if (ge1 > gs1 && ge1 > 0.0) {
-                    gpu_ms = (ge1 - gs1) * 1000.0;
-                }
-                double wait_wall_ms = std::chrono::duration<double, std::milli>(t_wait1 - t_wait0).count();
-                impl_->telemetryGpuHwMs += gpu_ms;
-                impl_->telemetryDecodeGpuHwMs += gpu_ms;
-                impl_->telemetryHostSyncMs += enc_ms + std::max(0.0, wait_wall_ms - gpu_ms);
-                if ([cb0 status] != MTLCommandBufferStatusCompleted || [cb status] != MTLCommandBufferStatusCompleted) {
-                    NSError* err = ([cb0 status] != MTLCommandBufferStatusCompleted) ? [cb0 error] : [cb error];
+                next.cb = cb;
+                next.pos = pos + 1u;
+            }
+            cb = cb0 = nil;
+            e = nil;
+            [last waitUntilCompleted];
+            const double wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wait0).count();
+            for (id<MTLCommandBuffer> done : {first, last}) {
+                if (done != nil && [done status] != MTLCommandBufferStatusCompleted) {
+                    NSError* err = [done error];
                     impl_->lastErr = std::string("Metal command buffer error: ") +
                                      (err ? std::string([[err localizedDescription] UTF8String]) : "unknown");
+                    impl_->dropAhead();
                     return false;
                 }
-            } else {
-                if (!impl_->commitAndWait(cb, false, enc_ms)) return false;
             }
+            impl_->telemetryCmdBuffers += 1;
+            const CFTimeInterval gpu_end = [last GPUEndTime];
+            const CFTimeInterval gpu_start = std::max(first != nil && [first GPUStartTime] > 0.0 ? [first GPUStartTime] : [last GPUStartTime],
+                                                      adopted ? next.previous_end : 0.0);
+            const double gpu_ms = gpu_end > gpu_start && gpu_start > 0.0 ? (gpu_end - gpu_start) * 1000.0 : 0.0;
+            impl_->telemetryGpuHwMs += gpu_ms;
+            impl_->telemetryDecodeGpuHwMs += gpu_ms;
+            impl_->telemetryHostSyncMs += adopted ? std::max(0.0, (gpu_start - next.previous_end) * 1000.0)
+                                                  : enc_ms + std::max(0.0, wait_ms - gpu_ms);
+            next.previous_end = gpu_end;
 
             impl_->fastDecodeTokens += 1;
             impl_->fastDecodeLayers += hp.n_layers;
             impl_->telemetryGpuOpCalls += (1u + static_cast<uint64_t>(hp.n_layers) * 12u + (want_head ? 3u : 0u));
-            if (use_online_gqa) impl_->fastSawOnlineGqa = true;
-            if (use_warp32)     impl_->fastSawWarp32 = true;
-            if (use_res_rms)    impl_->fastSawResRms = true;
-            if (use_moe_gu_nr2) impl_->fastSawMoeGateUpNr2 = true;
-            if (use_moe_d_nr2)  impl_->fastSawMoeDownNr2 = true;
 
             if (want_head) {
                 if (sample_filter != nullptr && (sf_ran_greedy || sf_ran_filter || sf_ran_penalty)) {
@@ -8538,7 +8594,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     }
                 } else {
                     if (greedy_token_out != nullptr) {
-                        *greedy_token_out = *static_cast<const uint32_t*>([impl_->stateBestToken contents]);
+                        *greedy_token_out = static_cast<const uint32_t*>([impl_->stateBestToken contents])[pos & 3u];
                     }
                     if (logits_out != nullptr) {
                         std::memcpy(logits_out, [impl_->stateLogits contents],
@@ -8549,6 +8605,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             return true;
         }
 
+        impl_->dropAhead();
         id<MTLCommandBuffer> cb = per_op_trace ? nil : [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = per_op_trace ? nil : [cb computeCommandEncoder];
         auto t_enc0 = std::chrono::steady_clock::now();
@@ -9026,6 +9083,7 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                    greedy_token_out, sample_filter);
         }
 
+        impl_->dropAhead();
         const auto& hp = impl_->stateHp;
         const uint32_t hd = (hp.n_head_dim > 0) ? hp.n_head_dim : (hp.n_embd / hp.n_heads);
         const uint32_t q_dim  = hp.n_heads * hd;
@@ -9802,10 +9860,15 @@ void MetalTensorOps::setOpTraceEnabled(bool enabled) {
     impl_->opTraceEnabled = enabled;
 }
 
+void MetalTensorOps::finishAhead() {
+    @autoreleasepool { impl_->dropAhead(); }
+}
+
 void MetalTensorOps::resetTelemetry() {
     impl_->opAccums.clear();
     impl_->opAccumIndex.clear();
     impl_->telemetryCmdBuffers = 0;
+    std::fill(std::begin(impl_->decodeKernel), std::end(impl_->decodeKernel), nullptr);
     impl_->telemetryDispatches = 0;
     impl_->telemetryGpuOpCalls = 0;
     impl_->telemetryGpuHwMs = 0.0;
@@ -9816,40 +9879,24 @@ void MetalTensorOps::resetTelemetry() {
     impl_->telemetryPrefillBatchUsed = 1;
     impl_->fastDecodeTokens = 0;
     impl_->fastDecodeLayers = 0;
-    impl_->fastSawWarp32 = false;
-    impl_->fastSawOnlineGqa = false;
-    impl_->fastSawResRms = false;
-    impl_->fastSawMoeGateUpNr2 = false;
-    impl_->fastSawMoeDownNr2 = false;
 }
 
 void MetalTensorOps::consumeTelemetry(ExecutionTransparencyReport& report_out) {
     // M1.1: Materialize lightweight fast-path decode summary records once per generation
     if (!impl_->opTraceEnabled && impl_->fastDecodeTokens > 0) {
-        if (impl_->fastSawOnlineGqa) {
-            impl_->recordOp("gqa_attention_f16kv", "decode", "[Q]", "[Q]", "F16",
-                            impl_->fastDecodeLayers, 0.0, 0.0,
-                            "hydroxl_gqa_attention_f16kv_online", "Coalesced half4 online-softmax GQA");
-        }
-        if (impl_->fastSawWarp32) {
-            impl_->recordOp("moe_topk_route", "decode", "[E]", "[k]", "F32",
-                            impl_->fastDecodeLayers, 0.0, 0.0,
-                            "hydroxl_moe_route_topk_warp32", "Barrier-free 32-lane SIMD top-k");
-        }
-        if (impl_->fastSawResRms) {
-            impl_->recordOp("residual_add_ffn_rmsnorm", "decode", "[H]", "[H]", "F32",
-                            impl_->fastDecodeLayers, 0.0, 0.0,
-                            "hydroxl_residual_rmsnorm_simd", "Fused attn residual add + FFN RMSNorm");
-        }
-        if (impl_->fastSawMoeGateUpNr2) {
-            impl_->recordOp("moe_decode_gate_up_swiglu", "decode", "[k,H]", "[k,FF]", "QUANT",
-                            impl_->fastDecodeLayers, 0.0, 0.0,
-                            "hydroxl_moe_decode_gate_up_swiglu_nr2", "NR0=2 fused MoE gate+up+SwiGLU");
-        }
-        if (impl_->fastSawMoeDownNr2) {
-            impl_->recordOp("moe_decode_down", "decode", "[k,FF]", "[k,H]", "QUANT",
-                            impl_->fastDecodeLayers, 0.0, 0.0,
-                            "hydroxl_moe_decode_down_nr2", "NR0=2 specialized MoE down");
+        static constexpr struct { const char *op, *in, *out, *dtype, *what; } kSteps[Impl::kDecodeSteps] = {
+            {"gqa_attention_f16kv", "[Q]", "[Q]", "F16", "Attention over the half-precision cache"},
+            {"moe_topk_route", "[E]", "[k]", "F32", "Choosing the experts"},
+            {"residual_add_ffn_rmsnorm", "[H]", "[H]", "F32", "Residual add with the norm after it"},
+            {"moe_decode_gate_up_swiglu", "[k,H]", "[k,FF]", "QUANT", "Gate and up of the chosen experts"},
+            {"moe_decode_down", "[k,FF]", "[k,H]", "QUANT", "Down of the chosen experts"},
+        };
+        for (int s = 0; s < Impl::kDecodeSteps; ++s) {
+            const char* kernel = impl_->decodeKernel[s];
+            if (kernel && *kernel) {
+                impl_->recordOp(kSteps[s].op, "decode", kSteps[s].in, kSteps[s].out, kSteps[s].dtype, impl_->fastDecodeLayers, 0.0, 0.0,
+                                kernel, kSteps[s].what);
+            }
         }
         if (impl_->fastLmHeadKernel && impl_->fastLmHeadKernel[0] != '\0') {
             impl_->recordOp("lm_head", "decode", "[H]", "[vocab]", "QUANT",

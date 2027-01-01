@@ -368,13 +368,17 @@ void testMetalPhase39ParityAndStability(const std::string& moe_path, const std::
         ExecutionTransparencyReport rep;
         mtl.consumeTelemetry(rep);
         CHECK(rep.fallback_count == 0, "Metal Phase 39 zero fallbacks");
-        bool saw_kernel_name = false, saw_mma = false, saw_warp32 = false, saw_online = false, saw_units = false;
+        bool saw_kernel_name = false, saw_mma = false, saw_warp32 = false, saw_attention = false, saw_units = false;
+        std::string other_attention;
         for (const auto& r : rep.op_records) {
             if (!r.selected_kernel.empty() && !r.kernel_reason.empty()) saw_kernel_name = true;
             if (r.selected_kernel == "hydroxl_qmatmul_mma_64x32") saw_mma = true;
             if (r.selected_kernel == "matrix_units_multiply") saw_units = true;
             if (r.selected_kernel == "hydroxl_moe_route_topk_warp32") saw_warp32 = true;
-            if (r.selected_kernel == "hydroxl_gqa_attention_f16kv_online") saw_online = true;
+            if (r.op_name == "gqa_attention_f16kv" && r.stage == "decode") {
+                if (r.selected_kernel == "hydroxl_attention_decode") saw_attention = true;
+                else other_attention = r.selected_kernel;
+            }
         }
         CHECK(saw_kernel_name, "Telemetry records selected_kernel and kernel_reason");
         const bool on_units = mtl.matrixUnits() == "in use";
@@ -383,7 +387,7 @@ void testMetalPhase39ParityAndStability(const std::string& moe_path, const std::
         if (on_units) CHECK(saw_units, "Telemetry confirms the matrix units were used for batch=35");
         else CHECK(saw_mma, "Telemetry confirms hydroxl_qmatmul_mma_64x32 dispatched for batch=32");
         CHECK(saw_warp32, "Telemetry confirms hydroxl_moe_route_topk_warp32 dispatched");
-        CHECK(saw_online, "Telemetry confirms hydroxl_gqa_attention_f16kv_online dispatched");
+        CHECK(saw_attention && other_attention.empty(), "Telemetry names the attention kernel that decoding used " + other_attention);
 
         // 6A-bis. Phase 39 Finalization: batch=20 exercises moe_grouped_*_mma + double-buffered MMA + fused cross-layer reduce+RMSNorm
         {

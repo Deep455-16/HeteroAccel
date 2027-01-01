@@ -155,7 +155,8 @@ private:
                        std::string& err, bool compute_logits = true,
                        uint32_t* greedy_token_out = nullptr,
                        hydroxl::ExecutionTransparencyReport* trace_out = nullptr,
-                       hydroxl::GpuSampleFilter* sample_filter = nullptr);
+                       hydroxl::GpuSampleFilter* sample_filter = nullptr,
+                       bool greedy_continues = false);
     bool forward_batch(const uint32_t* token_ids, uint32_t n_tokens, uint32_t start_pos,
                        std::vector<float>& logits, std::string& err,
                        bool compute_logits = true, uint32_t* greedy_token_out = nullptr,
