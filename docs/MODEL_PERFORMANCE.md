@@ -12,6 +12,9 @@ decoding, context 2048. Only models that were actually run are listed. Raw resul
 | Qwen3-30B-A3B IQ4_XS (15.3 GiB) | Metal | **100.4 tok/s** (95.0 over 1024 tokens) | 100.5 | 95, goal 110 | TARGET ACHIEVED |
 | | CPU | 63–71 tok/s, new prompts | 75.8 | 50 | TARGET ACHIEVED |
 
+These are the last complete sessions of both models. Decoding and prompts were improved after them and the full models have not
+been measured again yet, see [Since then](#since-then).
+
 *Sustained* is all tokens divided by all the time, over 3 to 9 runs. *New prompts* means a different prompt in every run.
 
 ## Targets
@@ -21,7 +24,7 @@ a factor of ten.
 
 - **Floor:** 50 tok/s, 35 for models of the 120B class that exceed the memory.
 - **Models that fit into memory** get a target and a goal from the bytes they read per token, the bandwidth of the machine
-  (240 GB/s for the GPU of this Mac) and a cost per layer.
+  (280 GB/s for the GPU of this Mac, reached by its matrix products) and a cost per layer.
 - **`docs/benchmarks/targets.json`** can name a model. Qwen3-30B-A3B is set to at least 95, goal 110.
 - **HARDWARE LIMITED** is reported if the memory or the disk rules the target out. Targets are not lowered for that.
 
@@ -47,11 +50,23 @@ The table shows the latest session. An earlier one of the 80B model on Metal gav
 
 ### What the hardware allows for the 30B model
 
-- **Decoding:** one token reads 1.85 GB. At 240 GB/s that is 130 tok/s at most, for any program that runs one pass per token.
-  1.5 times llama.cpp would be 140. Going beyond 130 needs several tokens per pass.
+- **Decoding:** one token reads 1.85 GB. At 280 GB/s that takes 6.6 ms, which would be 150 tok/s if the GPU did nothing else.
+  A copy with the first 8 layers, run without any wait between steps (which gives wrong answers), points to about 147 for the
+  whole model. 1.5 times llama.cpp would be 140.
+  Earlier versions of this page said 130 at most. That was wrong: it rested on a simple read test that reached only 240 GB/s.
 - **Short prompts:** even 32 random tokens need most of the experts, so most of the file is read for one small batch. That
   limits them to roughly 580 tok/s. This is an estimate, not a measurement.
 - **Long prompts** are limited by arithmetic. There is still room.
+
+### Since then
+
+- **Decoding, 30B:** [117.7 tok/s](benchmarks/hydroxl_bench_20270101_145059.json) with 128 tokens (two runs) and
+  [111.0](benchmarks/hydroxl_bench_20270101_145230.json) with 1,024 (one run), taken while tuning commit `f4c1fbd`. That is about
+  1.26 times llama.cpp. These runs answer a prompt greedily, while the table above feeds random tokens.
+- **Queueing the next token early** (`5a6012b`) came later and saves about 0.24 ms per token when decoding greedily. Its effect on
+  the full 30B model is not measured.
+- **Prompts** of a copy of the 30B model with only its first 8 layers, against llama.cpp on the same copy: 1.36 times as fast
+  with 32 tokens, 1.43 with 128, 1.48 with 512 and 1.79 with 1,024. The full model is not measured.
 
 ## Qwen3-Coder-Next 80B Q4_1
 
@@ -75,14 +90,15 @@ The table shows the latest session. An earlier one of the 80B model on Metal gav
 
 ### Can it reach 90 tok/s on this Mac?
 
-Not with this file. A token reads 2.65 GB of weights, so 90 tok/s would take the full bandwidth of the GPU with nothing left for
-computing or for reading experts from disk. More memory bandwidth or a smaller quantization changes that.
+Not with this file. A token reads 2.65 GB of weights, so 90 tok/s would take 239 GB/s, 85% of what the GPU reads at best. That
+leaves 1.6 ms per token for everything else, and waiting for experts from disk alone takes 5 to 6 ms now. More memory, more
+bandwidth or a smaller quantization changes that.
 
 ## Qwen3-30B-A3B IQ4_XS
 
-`qwen3moe`, 128 experts, 8 per token, fits into memory.
+`qwen3moe`, 128 experts, 8 per token, fits into memory. Newer decode figures are [above](#since-then).
 
-| | Before M18 | Now |
+| | Before M18 | M24 |
 |---|---:|---:|
 | Metal decode, 256 tokens (tok/s) | 100.6 | 100.4 |
 | Metal decode, 1024 tokens (tok/s) | 95.2 | 95.0 |
@@ -92,10 +108,29 @@ computing or for reading experts from disk. More memory bandwidth or a smaller q
 
 Prompts are faster because they run on the GPU's matrix units: see [MATRIX_UNITS.md](MATRIX_UNITS.md).
 
+## Small models
+
+Measured to check that the work above holds for dense models too. They fit into memory easily and are not the focus.
+HydroXL Metal / llama.cpp Metal, tok/s, three runs each, `bench --standard` and `llama-bench`. For llama.cpp the faster result of
+running with and without flash attention counts ([raw results](benchmarks/llama_bench_small_models_20270101.json)).
+
+| Model | pp32 | pp128 | pp512 | pp1024 | tg128 |
+|---|---:|---:|---:|---:|---:|
+| Qwen3 0.6B Q4_K_M | 4461 / 2913, 1.53× | 10730 / 9444, 1.14× | 16183 / 12712, 1.27× | 15638 / 11007, 1.42× | 445 / 349, 1.28× |
+| Qwen3 0.6B Q8_0 | 4590 / 2869, 1.60× | 11852 / 9212, 1.29× | 16502 / 12701, 1.30× | 15913 / 11009, 1.45× | 344 / 284, 1.21× |
+| Qwen3 1.7B Q4_K_M | 2446 / 1305, 1.87× | 4957 / 4131, 1.20× | 6118 / 5382, 1.14× | 6620 / 5045, 1.31× | 202 / 188, 1.07× |
+| Llama 3.2 1B Q4_K_M | 3527 / 1936, 1.82× | 7134 / 6133, 1.16× | 8972 / 8147, 1.10× | 9583 / 7746, 1.24× | 285 / 269, 1.06× |
+| Llama 3.2 3B Q4_K_M | 1557 / 782, 1.99× | 2559 / 2456, 1.04× | 3232 / 2778, 1.16× | 3490 / 2669, 1.31× | 122 / 116, 1.06× |
+
+- **The aim of 1.5 times is met only for prompts of 32 tokens.** Everything else is below it.
+- **Greedy answers** of 256 tokens, five runs: 485, 367, 210, 302 and 125 tok/s in the order above. They are faster than `tg128`
+  because the next token is queued before the current one is finished, which random tokens do not allow.
+- **Limit for decoding:** with every wait left out, these models would reach 1.2 to 1.9 times llama.cpp. The rest is memory.
+
 ## Published llama.cpp figures for other models
 
 Supplied by the project owner as a reference for an M5 Pro. They were **not measured here**, the source and the meaning of the
-asterisks were not given, and an M5 Pro also exists with 20 GPU cores. HydroXL has not run these files yet.
+asterisks were not given, and an M5 Pro also exists with 20 GPU cores.
 
 | Model | Quantization | tg128 | pp512 | HydroXL |
 |---|---|---:|---:|---|
@@ -106,10 +141,10 @@ asterisks were not given, and an M5 Pro also exists with 20 GPU cores. HydroXL h
 | Qwen3-30B-A3B | Q6_K | 78.9* | 1,646* | NOT BENCHMARKED |
 | Qwen3.6-35B-A3B | Q3_K_M | 67.5* | 1,737* | NOT BENCHMARKED |
 | Qwen3.6-35B-A3B | Q5_K_M | 61.5* | 1,533* | NOT BENCHMARKED |
-| Qwen3 0.6B | Q4_K_M | 358.3 | 14,509 | NOT BENCHMARKED |
-| Qwen3 0.6B | Q8_0 | 283.0 | 14,942 | NOT BENCHMARKED |
+| Qwen3 0.6B | Q4_K_M | 358.3 | 14,509 | 445 / 16,183, see [above](#small-models) |
+| Qwen3 0.6B | Q8_0 | 283.0 | 14,942 | 344 / 16,502, see [above](#small-models) |
 
-The list also names Mixtral, DeepSeek MoE, Llama 3.2 1B and 3B, and Qwen3 1.7B, without verified figures.
+The list also names Mixtral and DeepSeek MoE, without verified figures.
 
 ## History: the CPU path before M18
 

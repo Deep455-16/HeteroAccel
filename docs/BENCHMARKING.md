@@ -2,7 +2,7 @@
 
 > **Latest Apple Silicon M2.5 Results (`470c692`):** Native HydroXL Metal (`hydroxl_metal`) on Apple M5 Pro (`24 GiB` unified memory, `Qwen3-30B-A3B-IQ4_XS.gguf`, `n_ctx=2048`, `256` tokens, greedy) reached **`95.87 tok/s` median** (`mean=95.83 ± 0.11`, `NORMAL` memory pressure, `0.00 MiB` swap delta) — see [`docs/benchmarks/README.md`](benchmarks/README.md) and [`hydroxl_bench_20261231_003638.json`](benchmarks/hydroxl_bench_20261231_003638.json).
 >
-> **Newer results:** [MODEL_PERFORMANCE.md](MODEL_PERFORMANCE.md) has the current figures, targets and the comparison with llama.cpp for each model. `hydroxl bench --standard` measures like `llama-bench`, `--check` repeats the baselines, `--report` lists all models ([CLI.md](CLI.md#benchmarking)).
+> **Newer results (1 January 2027):** the same model now decodes at about **`118 tok/s`** ([2 runs of 128 tokens](benchmarks/hydroxl_bench_20270101_145059.json)), and Qwen3-Coder-Next 80B at `51–54 tok/s`. [MODEL_PERFORMANCE.md](MODEL_PERFORMANCE.md) has the current figures, targets and the comparison with llama.cpp for each model. `hydroxl bench --standard` measures like `llama-bench`, `--check` repeats the baselines, `--report` lists all models ([CLI.md](CLI.md#benchmarking)).
 >
 > Reproduce on macOS Metal:
 > ```bash

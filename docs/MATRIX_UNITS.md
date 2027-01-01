@@ -16,9 +16,15 @@ and waits for memory, so it does not use them.
 | Attention | yes, with an exact softmax |
 | Embedding, norms, rotary positions, choosing experts, output scores | ordinary kernels |
 
-Weights stay packed in memory and are unpacked straight into the registers that feed the units: IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0
-and F32. Other formats, batches below 16 tokens and matrices of unusual shape use the ordinary kernels. Reports name the kernels
+Weights stay packed in memory. Up to 319 tokens, and for experts always, they are unpacked straight into the registers that feed
+the units: IQ4_XS, Q4_K, Q5_K, Q6_K, Q8_0 and F32. Other formats, batches below 16 tokens and matrices of unusual shape use the ordinary kernels. Reports name the kernels
 that ran (`matrix_units_*`).
+
+- **Long prompts:** from 320 tokens on, a dense matrix is unpacked once per pass into one of two reused buffers, the next one while
+  the current one is multiplied. Groups of 64 tokens would otherwise unpack it again each time. Q8_0 is quick to unpack and is not
+  buffered.
+- **Short prompts:** tokens are handled in groups of 64, or of 32 or 16 if the GPU would otherwise not be busy.
+- **8-bit integer products** would be twice as fast again. They were tried and not kept: 4% of the most likely next tokens changed.
 
 A pass takes up to 1,024 tokens, but only as many as it can finish in about half a second, so that the screen stays responsive,
 and only if its buffers leave the model room in memory.
@@ -37,6 +43,9 @@ tile, uneven expert groups, sliding windows and contexts that do not start at ze
 On Qwen3-30B-A3B, with prompts of 17 to 1,400 tokens, the most likely next token was the same as with the ordinary kernels in all
 eight cases (KL divergence at most 0.004).
 
+On Qwen3 1.7B and Llama 3.2 1B, both Q4_K_M, prompts of 191 different lengths always gave the same most likely token as feeding
+the tokens one by one (mean KL divergence 0.00001).
+
 ## Measured
 
 Qwen3-30B-A3B IQ4_XS on an M5 Pro, `hydroxl bench --standard`:
@@ -47,5 +56,8 @@ Qwen3-30B-A3B IQ4_XS on an M5 Pro, `hydroxl bench --standard`:
 | 128 tokens | 214 tok/s | 1,187 tok/s | 950 tok/s |
 | 512 tokens | 210 tok/s | 2,169 tok/s | 1,552 tok/s |
 | 1,024 tokens | 200 tok/s | 2,372 tok/s | 1,470 tok/s |
+
+This table was measured before weights were unpacked once and before the smaller groups. Newer figures for a shortened copy of the
+model and for small models are in [MODEL_PERFORMANCE.md](MODEL_PERFORMANCE.md#since-then).
 
 Qwen3-Next (`GatedDeltaMetal`) does not use them yet.

@@ -20,9 +20,69 @@
       "tests": {
         "pp32": 14.08,
         "pp128": 23.56,
-        "pp512": 24.40,
+        "pp512": 24.4,
         "pp1024": 24.07,
         "tg128": 15.72
+      }
+    },
+    {
+      "model": "Qwen_Qwen3-0.6B-Q4_K_M.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, Metal, the faster of -fa 0 and -fa 1",
+      "tests": {
+        "pp32": 2912.81,
+        "pp128": 9444.4,
+        "pp512": 12712.44,
+        "pp1024": 11007.32,
+        "tg128": 348.75
+      }
+    },
+    {
+      "model": "Qwen_Qwen3-0.6B-Q8_0.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, Metal, the faster of -fa 0 and -fa 1",
+      "tests": {
+        "pp32": 2869.4,
+        "pp128": 9212.49,
+        "pp512": 12700.85,
+        "pp1024": 11008.91,
+        "tg128": 283.86
+      }
+    },
+    {
+      "model": "Qwen_Qwen3-1.7B-Q4_K_M.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, Metal, the faster of -fa 0 and -fa 1",
+      "tests": {
+        "pp32": 1305.04,
+        "pp128": 4131.39,
+        "pp512": 5381.87,
+        "pp1024": 5045.41,
+        "tg128": 187.84
+      }
+    },
+    {
+      "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, Metal, the faster of -fa 0 and -fa 1",
+      "tests": {
+        "pp32": 1936.32,
+        "pp128": 6132.71,
+        "pp512": 8147.03,
+        "pp1024": 7745.67,
+        "tg128": 268.85
+      }
+    },
+    {
+      "model": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, Metal, the faster of -fa 0 and -fa 1",
+      "tests": {
+        "pp32": 782.05,
+        "pp128": 2456.38,
+        "pp512": 2777.88,
+        "pp1024": 2668.78,
+        "tg128": 115.59
       }
     }
   ]

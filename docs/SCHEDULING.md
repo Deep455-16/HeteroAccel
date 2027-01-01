@@ -39,5 +39,7 @@ Measured on an M5 Pro (24 GB), reading memory:
 | CPU alone | 250 GB/s | – | 250 GB/s |
 | Both | 105 GB/s | 183 GB/s | 288 GB/s |
 
-Both together read at most 20% faster than either alone. Only the experts' share of a token could be split, which
+The matrix products written later read up to 286 GB/s on the GPU alone, which leaves even less to gain from sharing.
+
+In this test, both together read at most 20% faster than either alone. Only the experts' share of a token could be split, which
 would save an estimated 0.8 ms of 12 ms, minus 48 more hand-overs. That is an estimate; the split was not built.

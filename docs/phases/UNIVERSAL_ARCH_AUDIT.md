@@ -13,7 +13,7 @@
 
    | Defect | Now |
    |---|---|
-   | Llama 3.1+ `rope_freqs.weight` ignored | Applied on CPU; refused on Metal and Vulkan |
+   | Llama 3.1+ `rope_freqs.weight` ignored | Applied on CPU and Metal; refused on Vulkan |
    | YaRN / LongRoPE treated as linear scaling | Refused |
    | Gemma 2 sliding window applied to every layer | Alternates; 27B attention scale added |
    | Mixtral (`llama` with experts) not handled | Executes |
