@@ -51,6 +51,7 @@ struct ProcessMemorySnapshot {
     uint64_t anonymous_resident_bytes = 0;
     uint64_t file_backed_resident_bytes = 0;
     uint64_t compressed_bytes = 0;
+    uint64_t decompressed_bytes = 0;  ///< Since the process started; 0 where the system does not say
 };
 
 struct MappedRegionResidency {
@@ -115,6 +116,8 @@ public:
     static void setSimulatedAvailableBytesForTesting(uint64_t bytes,
                                                      SystemMemoryPressure pressure_override = SystemMemoryPressure::NORMAL);
     static void clearSimulatedAvailableBytesForTesting();
+    /// Adds to what captureProcess() reports as decompressed. Pass 0 to stop.
+    static void setSimulatedDecompressedBytesForTesting(uint64_t bytes);
 };
 
 } // namespace agr

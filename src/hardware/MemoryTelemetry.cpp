@@ -50,6 +50,7 @@ namespace {
 
 std::atomic<uint64_t> g_sim_avail_bytes{0};
 std::atomic<int>      g_sim_pressure{0};
+std::atomic<uint64_t> g_sim_decompressed{0};
 
 std::string fmtMiB(uint64_t bytes) {
     char buf[48];
@@ -69,6 +70,10 @@ void MemoryTelemetry::setSimulatedAvailableBytesForTesting(uint64_t bytes,
                                                            SystemMemoryPressure pressure_override) {
     g_sim_avail_bytes.store(bytes, std::memory_order_release);
     g_sim_pressure.store(static_cast<int>(pressure_override), std::memory_order_release);
+}
+
+void MemoryTelemetry::setSimulatedDecompressedBytesForTesting(uint64_t bytes) {
+    g_sim_decompressed.store(bytes, std::memory_order_release);
 }
 
 void MemoryTelemetry::clearSimulatedAvailableBytesForTesting() {
@@ -259,6 +264,11 @@ ProcessMemorySnapshot MemoryTelemetry::captureProcess() {
         p.anonymous_resident_bytes = static_cast<uint64_t>(vm.internal);
         p.file_backed_resident_bytes = static_cast<uint64_t>(vm.external);
         p.compressed_bytes = static_cast<uint64_t>(vm.compressed);
+#if defined(TASK_VM_INFO_REV5_COUNT)
+        if (count >= TASK_VM_INFO_REV5_COUNT) {
+            p.decompressed_bytes = static_cast<uint64_t>(static_cast<uint32_t>(vm.decompressions)) * static_cast<uint64_t>(vm.page_size);
+        }
+#endif
     } else {
         struct rusage ru{};
         if (getrusage(RUSAGE_SELF, &ru) == 0) {
@@ -298,6 +308,7 @@ ProcessMemorySnapshot MemoryTelemetry::captureProcess() {
         }
     }
 #endif
+    p.decompressed_bytes += g_sim_decompressed.load(std::memory_order_acquire);
     return p;
 }
 

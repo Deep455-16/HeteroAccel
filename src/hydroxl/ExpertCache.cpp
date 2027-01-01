@@ -25,6 +25,10 @@ namespace hydroxl {
 
 namespace {
 
+/// More than this decompressed per token means that the system compresses the cache to keep other things. Measured:
+/// about 1.5 MB when it fits, 110 to 160 MB when it does not, which more than halves the speed.
+constexpr uint64_t kMaxDecompressedPerToken = 16ull << 20;
+constexpr uint32_t kSqueezeHoldTokens = 4096;    ///< No regrowth after that for
 constexpr uint32_t kPressureCheckTokens = 16;   ///< How often tick() looks at the system
 constexpr uint32_t kShrinkHoldTokens    = 512;  ///< No regrowth for this long after shrinking
 constexpr uint32_t kPrefetchReviewTokens = 64;
@@ -64,6 +68,18 @@ void freePages(uint8_t* p, size_t bytes) {
     VirtualFree(p, 0, MEM_RELEASE);
 #else
     ::munmap(p, bytes);
+#endif
+}
+
+/// Asks the system not to compress or swap these pages out in favour of its file cache; freePages() undoes it. Where
+/// that is not permitted, nothing changes and tick() watches for compression.
+bool keepResident(uint8_t* p, size_t bytes) {
+#if defined(_WIN32)
+    (void)p;
+    (void)bytes;
+    return false;
+#else
+    return ::mlock(p, bytes) == 0;
 #endif
 }
 
@@ -158,7 +174,7 @@ uint64_t ExpertCache::recommendedBudget(uint64_t other_bytes) {
     const uint64_t left = sys.available_reclaimable_bytes > spoken_for ? sys.available_reclaimable_bytes - spoken_for : 0;
     // Short of memory, a small cache still beats letting the system page the experts.
     const uint64_t least = std::min(sys.total_physical_bytes / 16, sys.available_reclaimable_bytes / 3);
-    return std::min(std::max(left, least), sys.total_physical_bytes / 100 * 62);
+    return std::min(std::max(left, least), sys.total_physical_bytes / 2);
 }
 
 bool ExpertCache::open(Layout layout, const Config& cfg, std::string& error) {
@@ -194,6 +210,7 @@ bool ExpertCache::open(Layout layout, const Config& cfg, std::string& error) {
         return false;
     }
     limit_slots_ = max_slots_;
+    decompressed_ = MemoryTelemetry::captureProcess().decompressed_bytes;
     for (const auto& path : layout_.files) {
         files_.push_back(std::make_unique<DirectFile>(path));
         if (!files_.back()->ok()) {
@@ -243,7 +260,9 @@ void ExpertCache::pushFront(uint32_t i) {
 // ---------------------------------------------------------------- arena
 
 bool ExpertCache::grow() {
-    if (!growth_allowed_ || live_slots_ >= limit_slots_ || hook_refused_ || token_ < grow_after_) return false;
+    if (!growth_allowed_ || live_slots_ >= limit_slots_ || hook_refused_) return false;
+    // What one layer may need is not optional, whatever the system reports: a model can be started under pressure.
+    if (token_ < grow_after_ && live_slots_ >= floor_slots_) return false;
     const uint32_t count = std::min(cfg_.chunk_slots, limit_slots_ - live_slots_);
     Chunk c;
     c.id = static_cast<uint32_t>(chunks_.size());
@@ -258,6 +277,7 @@ bool ExpertCache::grow() {
         }
     }
     c.data = allocPages(c.bytes);
+    if (c.data && !(cfg_.pin && (chunk_added_ || keepResident(c.data, c.bytes)))) compressible_ = true;
     if (c.data && chunk_added_ && !chunk_added_(c)) {
         freePages(c.data, c.bytes);
         c.data = nullptr;
@@ -656,7 +676,11 @@ void ExpertCache::tick(uint32_t tokens) {
     if (!cfg_.watch_pressure || token_ < next_check_) return;
     next_check_ = token_ + kPressureCheckTokens;
     const auto pressure = MemoryTelemetry::captureSystem().pressure;
-    if (pressure == SystemMemoryPressure::NORMAL) {
+    const uint64_t decompressed = MemoryTelemetry::captureProcess().decompressed_bytes;
+    const bool squeezed = compressible_ && live_slots_ > floor_slots_ && decompressed > decompressed_ && (decompressed - decompressed_) / (token_ - last_check_) > kMaxDecompressedPerToken;
+    decompressed_ = decompressed;
+    last_check_ = token_;
+    if (pressure == SystemMemoryPressure::NORMAL && !squeezed) {
         if (token_ >= grow_after_) limit_slots_ = max_slots_;
         return;
     }
@@ -665,7 +689,7 @@ void ExpertCache::tick(uint32_t tokens) {
     bool freed = false;
     while (live_slots_ > target && freeOneChunk()) freed = true;
     limit_slots_ = std::max(live_slots_, floor_slots_);
-    grow_after_ = token_ + kShrinkHoldTokens;
+    grow_after_ = std::max(grow_after_, token_ + (squeezed ? kSqueezeHoldTokens : kShrinkHoldTokens));
     s_.pressure_shrinks += freed;
 }
 

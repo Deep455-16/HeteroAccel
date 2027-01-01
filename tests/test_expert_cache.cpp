@@ -307,6 +307,27 @@ void testReadErrors() {
     }
 }
 
+/// A model can be started while the system reports pressure. Everything one layer needs must still fit.
+void testStartUnderPressure(const Fixture& f) {
+    for (SystemMemoryPressure p : {SystemMemoryPressure::WARNING, SystemMemoryPressure::CRITICAL}) {
+        ExpertCache c;
+        std::string err;
+        auto cfg = config(f, 120);
+        cfg.watch_pressure = true;
+        MemoryTelemetry::setSimulatedAvailableBytesForTesting(1ull << 30, p);
+        AGR_CHECK(c.open(f.layout, cfg, err));
+        std::vector<uint32_t> all(EXPERTS);
+        for (uint32_t i = 0; i < EXPERTS; ++i) all[i] = i;
+        bool ok = true;
+        for (uint32_t l = 0; l < LAYERS; ++l) {
+            c.tick(1);  // before the first layer, as in a forward pass
+            ok &= use(c, f, l, all);
+        }
+        AGR_CHECK(ok && c.stats().resident_bytes < 120 * c.slotBytes());
+    }
+    MemoryTelemetry::clearSimulatedAvailableBytesForTesting();
+}
+
 /// Memory given back must count at once: the next model's cache is sized right after the last one is closed.
 void testReleasedMemoryCounts() {
 #if defined(__APPLE__)
@@ -332,6 +353,7 @@ void testMemoryPressure(const Fixture& f) {
     std::string err;
     auto cfg = config(f, 120);
     cfg.watch_pressure = true;
+    cfg.pin = false;
     MemoryTelemetry::setSimulatedAvailableBytesForTesting(64ull << 30, SystemMemoryPressure::NORMAL);
     AGR_CHECK(c.open(f.layout, cfg, err));
     std::map<uint32_t, ExpertCache::Chunk> live;
@@ -361,6 +383,14 @@ void testMemoryPressure(const Fixture& f) {
     MemoryTelemetry::setSimulatedAvailableBytesForTesting(64ull << 30, SystemMemoryPressure::NORMAL);
     AGR_CHECK(run(700));
     AGR_CHECK(c.stats().resident_bytes == full);
+    // The system may report no pressure and still compress the cache. That makes it smaller, too, and for longer.
+    MemoryTelemetry::setSimulatedDecompressedBytesForTesting(64ull << 30);
+    AGR_CHECK(run(20));
+    const uint64_t squeezed = c.stats().resident_bytes;
+    AGR_CHECK(squeezed < full && squeezed >= full * 3 / 4);
+    AGR_CHECK(run(700) && c.stats().resident_bytes == squeezed);
+    AGR_CHECK(run(4000) && c.stats().resident_bytes == full);
+    MemoryTelemetry::setSimulatedDecompressedBytesForTesting(0);
     uint64_t hooked = 0;
     for (const auto& kv : live) hooked += kv.second.bytes;
     AGR_CHECK(hooks_ok && hooked == full);
@@ -403,6 +433,7 @@ int main() {
     testBatchesDoNotJudgePrefetching(f);
     testPrefetchingFollowsNeed(f);
     std::printf("=== Memory pressure ===\n");
+    testStartUnderPressure(f);
     testReleasedMemoryCounts();
     testMemoryPressure(f);
     std::printf("=== Single reader thread ===\n");

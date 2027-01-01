@@ -56,6 +56,7 @@ public:
         uint32_t io_threads   = 8;
         uint32_t chunk_slots  = 64;         ///< Experts per arena allocation
         bool     watch_pressure = true;
+        bool     pin = true;                ///< Keep the arena in memory where the system permits; a GPU does so itself
     };
     /// One arena allocation. `id` is unique over the cache's lifetime.
     struct Chunk {
@@ -177,9 +178,12 @@ private:
     std::vector<std::vector<uint32_t>> wanted_, predicted_;  ///< Per layer
     uint32_t head_ = kNone, tail_ = kNone;  ///< Most and least recently used
     uint32_t token_ = 0, next_check_ = 0, grow_after_ = 0;
+    uint32_t last_check_ = 0;
+    uint64_t decompressed_ = 0;             ///< By this process, at the last check
     uint32_t reads_active_ = 0, prefetch_active_ = 0;
     Clock::time_point io_since_;
     bool     stop_ = false, hook_refused_ = false, growth_allowed_ = true;
+    bool     compressible_ = false;         ///< Part of the arena could not be pinned
     std::function<bool(const Chunk&)> chunk_added_;
     std::function<void(const Chunk&)> chunk_removed_;
     std::vector<std::thread> workers_;

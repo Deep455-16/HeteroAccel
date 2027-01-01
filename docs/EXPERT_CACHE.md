@@ -13,11 +13,15 @@ can spare. Models that fit are not affected.
 ## Memory
 
 - **Limit:** available memory as the system reports it, minus the weights every token needs, the
-  context and a reserve of 1/8 of RAM, and never more than 62% of RAM. If that leaves almost nothing, a small cache
+  context and a reserve of 1/8 of RAM, and never more than half of RAM. If that leaves almost nothing, a small cache
   (at most 1/16 of RAM and a third of what is available) is used.
 - **Growth:** in chunks, only as experts are needed, and not while the system reports memory pressure.
 - **Under pressure:** the cache gives back 1/8 (warning) or 1/2 (critical) of its memory and does not
   grow again for 512 tokens. It never shrinks below one layer's experts.
+- **Pinned:** the CPU's cache is pinned in memory where the system permits it, as the GPU's always is. Otherwise macOS
+  may compress it in favour of its file cache without reporting pressure: a cache of 14.5 GiB on a 24 GiB Mac ran at
+  13 to 16 tokens per second, one of 11 to 13 GiB at 26 to 28. If pinning is refused and more than 16 MB per token are
+  decompressed, the cache gives back 1/8 and does not grow again for 4096 tokens.
 - Reads bypass the system's file cache where possible, so an expert is not held in memory twice.
 
 `HYDROXL_EXPERT_CACHE_MB` sets a different limit.
