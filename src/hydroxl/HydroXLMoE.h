@@ -33,6 +33,11 @@ struct MoeRouting {
 bool moe_ffn_batch(const ModelHParams& hp, const TransformerLayerWeights& w, const float* x,
                    uint32_t count, float* out, std::string& error, MoeRouting* last_routing = nullptr);
 
+/// Guess which experts layer `next` will select and let its cache start reading them. `hidden` is the
+/// residual stream [count, n_embd] on entry to the FFN of the layer before it, which is close to
+/// what `next` will see. No effect unless experts are paged, and never on results.
+void moe_prefetch(const ModelHParams& hp, const TransformerLayerWeights& next, const float* hidden, uint32_t count);
+
 /// Add the shared expert's output to `out`; no-op when the model has none.
 void moe_add_shared_expert(const ModelHParams& hp, const TransformerLayerWeights& w, const float* x,
                            uint32_t count, float* out);

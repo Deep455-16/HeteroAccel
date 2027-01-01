@@ -138,6 +138,39 @@ void moe_add_shared_expert(const ModelHParams& hp, const TransformerLayerWeights
     }
 }
 
+void moe_prefetch(const ModelHParams& hp, const TransformerLayerWeights& next, const float* hidden, uint32_t count) {
+    if (!next.expert_cache || next.router_q8.empty() || !next.expert_cache->prefetchWorthwhile()) return;
+    ExpertCache& cache = *next.expert_cache;
+    const uint32_t n_embd = hp.n_embd, n_exp = hp.n_experts;
+    // A few more than will be used: on Qwen3-Coder-Next this finds 90% of them instead of 84%.
+    const uint32_t width = std::min(n_exp, hp.n_experts_used + std::max(1u, hp.n_experts_used / 5));
+    thread_local std::vector<float> normed, score;
+    thread_local std::vector<BlockQ8_0> act;
+    thread_local std::vector<uint32_t> order, votes;
+    normed.resize(n_embd);
+    score.resize(n_exp);
+    act.resize(n_embd / 32);
+    order.resize(n_exp);
+    votes.assign(n_exp, 0);
+    const size_t row_bytes = static_cast<size_t>(n_embd) / 32 * 34;
+    for (uint32_t t = 0; t < count; ++t) {
+        rms_norm(hidden + static_cast<size_t>(t) * n_embd, next.ffn_norm.data(), normed.data(), n_embd, hp.rms_norm_eps);
+        quantize_row_q8_0(normed.data(), act.data(), n_embd);
+        for (uint32_t e = 0; e < n_exp; ++e) {
+            score[e] = dot_quant_row_q8(GGMLType::Q8_0, next.router_q8.data() + e * row_bytes, act.data(), n_embd);
+        }
+        std::iota(order.begin(), order.end(), 0u);
+        std::nth_element(order.begin(), order.begin() + width - 1, order.end(), [&](uint32_t a, uint32_t b) { return score[a] > score[b]; });
+        for (uint32_t i = 0; i < width; ++i) ++votes[order[i]];
+    }
+    // For a batch, the experts most tokens agree on. The rest of the cache stays as it is.
+    std::iota(order.begin(), order.end(), 0u);
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return votes[a] != votes[b] ? votes[a] > votes[b] : a < b; });
+    uint32_t n = 0;
+    while (n < n_exp && n < cache.capacity() / 4 && votes[order[n]] > 0) ++n;
+    cache.prefetch(next.index, order.data(), n);
+}
+
 bool moe_ffn_batch(const ModelHParams& hp, const TransformerLayerWeights& w, const float* x,
                    uint32_t count, float* out, std::string& error, MoeRouting* last_routing) {
     const uint32_t n_embd = hp.n_embd;

@@ -27,6 +27,18 @@ can spare. Models that fit are not affected.
 The least recently used expert is replaced first. On recorded routing of five different prompts
 (250 tokens each) this missed fewer experts than every frequency-based variant tried.
 
+## Reading ahead
+
+While a layer runs, the next layer's router is applied to the current hidden state, which is close to what
+the next layer will see. The best 12 candidates are read in the background.
+
+- Reads for experts needed now always go first; two reader threads are kept for them.
+- Guesses whose reading has not begun when their layer runs, and which it does not need, are cancelled.
+- Reading ahead stops while fewer than 35% of fetched experts are used.
+- It also stops when it is not needed. A list of expert ids tracks what a cache of the same size would hold
+  without reading ahead. If fewer than 4% of selections would miss, wrong guesses would mostly displace useful
+  experts, so none are fetched.
+
 ## Seeing what it does
 
 `hydroxl bench` prints the profile of the decode phase and writes it to the JSON report under `"experts"`.
@@ -37,6 +49,7 @@ The least recently used expert is replaced first. On recorded routing of five di
 | Cache | Selected experts that were in memory, still loading, or read on demand |
 | Disk | Megabytes read per token, throughput while reading, time from request to ready |
 | Time | Inference waiting for experts, and multiplying with them |
+| Prefetch | Share of selected experts predicted, experts fetched ahead per token, share of those used |
 | Use | Distinct experts used, and the share of selections that went to the busiest 10% |
 | Reuse | Tokens since the same expert was last used (`4:` means 4 to 7) |
 | Pressure | Shown only if memory was given back or growth was refused |

@@ -522,6 +522,34 @@ void testPagedExperts() {
     }
     AGR_CHECK(ran >= 10);
     std::cout << "  " << ran << " runs with paged experts are bit-identical\n";
+
+    // The compact router used for predictions ranks experts like the real one.
+    Case c = findCase("qwen3next");
+    c.experts = 32;
+    const std::string path = "test_arch_parity_paged.gguf";
+    build(c).write(path);
+    HydroXLModel m;
+    std::string err;
+    AGR_CHECK(m.load(path) && m.enableExpertPaging(64u << 20, err));
+    const auto& hp = m.hparams();
+    std::vector<float> x(hp.n_embd), normed(hp.n_embd), router(hp.n_experts);
+    uint32_t right = 0, asked = 0;
+    for (uint32_t i = 0; i < 200; ++i) {
+        for (uint32_t j = 0; j < hp.n_embd; ++j) x[j] = std::sin(static_cast<float>(i * 131 + j * j * 7));
+        const auto& w = m.layer(i % hp.n_layers);
+        rms_norm(x.data(), w.ffn_norm.data(), normed.data(), hp.n_embd, hp.rms_norm_eps);
+        matvec(w.ffn_gate_inp.data(), normed.data(), router.data(), hp.n_experts, hp.n_embd);
+        const uint32_t best = static_cast<uint32_t>(argmax(router));
+        moe_prefetch(hp, w, x.data(), 1);
+        m.expertCache()->resetStats();
+        ExpertWeights e;
+        AGR_CHECK(m.expertCache()->acquire(w.index, &best, 1, &e, err));
+        m.expertCache()->release(w.index, &best, 1);
+        right += static_cast<uint32_t>(m.expertCache()->stats().predicted_right);
+        ++asked;
+    }
+    AGR_CHECK(right == asked);
+    std::remove(path.c_str());
 }
 
 void testMetal() {

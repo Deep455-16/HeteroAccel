@@ -59,6 +59,8 @@ bool dequant_q5_1(const void* raw_data, float* dst, uint64_t n_elements) noexcep
 // 32 elements per block, 34 bytes per block
 void dequant_q8_0_block(const uint8_t* raw, float* dst) noexcept;
 bool dequant_q8_0(const void* raw_data, float* dst, uint64_t n_elements) noexcept;
+/// The reverse, for weights derived at load time. Writes n_elements / 32 blocks of 34 bytes.
+void encode_q8_0(const float* src, uint8_t* raw, uint64_t n_elements) noexcept;
 
 // Q2_K dequantization (GGML_TYPE_Q2_K = 10)
 // 256 elements per block, 84 bytes per block

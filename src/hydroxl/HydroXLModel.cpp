@@ -218,6 +218,10 @@ bool HydroXLModel::enableExpertPaging(uint64_t budget_bytes, std::string& error)
     for (uint32_t l = 0; l < layers_.size(); ++l) {
         layers_[l].expert_cache = expert_cache_.get();
         layers_[l].index = l;
+        if (hparams_.n_embd % 32 == 0) {
+            layers_[l].router_q8.resize(static_cast<size_t>(hparams_.n_experts) * hparams_.n_embd / 32 * 34);
+            encode_q8_0(layers_[l].ffn_gate_inp.data(), layers_[l].router_q8.data(), layers_[l].ffn_gate_inp.size());
+        }
     }
     return true;
 }

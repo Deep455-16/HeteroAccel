@@ -306,6 +306,31 @@ bool dequant_q8_0(const void* raw_data, float* dst, uint64_t n_elements) noexcep
                             dequant_q8_0_block);
 }
 
+namespace {
+/// Normal and zero results only: callers pass scales of ordinary weight blocks.
+uint16_t half_from_float(float f) noexcept {
+    uint32_t b;
+    std::memcpy(&b, &f, 4);
+    const uint32_t sign = (b >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((b >> 23) & 0xFFu) - 127 + 15;
+    if (exp <= 0) return static_cast<uint16_t>(sign);
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+    const uint32_t rounded = (static_cast<uint32_t>(exp) << 10 | ((b >> 13) & 0x3FFu)) + ((b >> 12) & 1u);
+    return static_cast<uint16_t>(sign | std::min(rounded, 0x7BFFu));
+}
+} // namespace
+
+void encode_q8_0(const float* src, uint8_t* raw, uint64_t n_elements) noexcept {
+    for (uint64_t b = 0; b < n_elements / 32; ++b, src += 32, raw += Q8_0_BLOCK_BYTES) {
+        float peak = 0.0f;
+        for (int i = 0; i < 32; ++i) peak = std::max(peak, std::fabs(src[i]));
+        const float d = peak / 127.0f, inv = d > 0.0f ? 1.0f / d : 0.0f;
+        const uint16_t h = half_from_float(d);
+        std::memcpy(raw, &h, 2);
+        for (int i = 0; i < 32; ++i) raw[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(std::lround(src[i] * inv)));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Q2_K block dequantization — reference: dequantize_row_q2_K (ggml-quants.c)
 //

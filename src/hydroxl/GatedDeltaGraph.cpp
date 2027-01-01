@@ -233,6 +233,7 @@ bool GatedDeltaGraph::run(const uint32_t* tokens, uint32_t count, uint32_t pos_s
             return false;
         }
         residual_add(hidden.data(), out.data(), count * E);
+        if (l + 1 < hp.n_layers) moe_prefetch(hp, model_->layer(l + 1), hidden.data(), count);
         normAll(w.ffn_norm);
         if (!moe_ffn_batch(hp, w, normed.data(), count, out.data(), error)) return false;
         residual_add(hidden.data(), out.data(), count * E);

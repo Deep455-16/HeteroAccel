@@ -122,6 +122,7 @@ struct Qwen2LayerWeights {
     std::vector<float> shexp_gate_inp;       ///< [n_embd] sigmoid gate, optional
     ExpertCache* expert_cache = nullptr;  ///< Set when the model exceeds memory: read experts through it
     uint32_t     index = 0;               ///< This layer's number
+    std::vector<uint8_t> router_q8;       ///< ffn_gate_inp as Q8_0, for predicting only
     QuantTensorView shexp_gate_view, shexp_up_view, shexp_down_view;
 
     // Gated DeltaNet layer (qwen3next recurrent layers; attn_* stay empty)

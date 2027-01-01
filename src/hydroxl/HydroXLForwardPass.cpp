@@ -216,6 +216,7 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
         }
 
         if (hp.is_moe) {
+            if (l + 1 < hp.n_layers) moe_prefetch(hp, model_->layer(l + 1), hidden_.data(), 1);
             MoeRouting routing;
             if (!moe_ffn_batch(hp, w, normed_.data(), 1, ffn_out_.data(), last_error_, trace_layer ? &routing : nullptr)) return false;
             if (trace_layer) {
@@ -449,6 +450,7 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
         }
 
         if (hp.is_moe) {
+            if (l + 1 < hp.n_layers) moe_prefetch(hp, model_->layer(l + 1), hidden_b.data(), count);
             MoeRouting routing;
             if (!moe_ffn_batch(hp, w, normed_b.data(), count, ffn_out_b.data(), last_error_, trace_layer ? &routing : nullptr)) return false;
             if (trace_layer) {
