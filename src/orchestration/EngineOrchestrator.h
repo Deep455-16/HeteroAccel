@@ -44,6 +44,10 @@ public:
         std::vector<std::string> required_ops;
         size_t workload_tokens = 128;
         double measured_host_bw_gbps = 0.0;
+
+        size_t expert_bytes = 0;      ///< Part of model_size_bytes that is mixture-of-experts weights
+        std::string model_hash;       ///< PerfProfile::compute_model_hash; speeds are then compared for this model only
+        std::string engine_family;    ///< Consider only this family ("HydroXL", "llama.cpp"); empty = all
     };
 
     struct CandidateEvaluation {
@@ -91,6 +95,10 @@ public:
 
     SelectionResult select_backend(const SelectionRequest& req) const;
 
+    /// Fills in everything select_backend needs to know about the model file req.model_path.
+    /// False if it is not a readable GGUF; req then only has the file's size.
+    static bool describe_model(SelectionRequest& req);
+
     // Create and initialize the selected engine
     // Returns nullptr + populates error on failure
     std::shared_ptr<IInferenceEngine> create_engine(
@@ -104,7 +112,8 @@ public:
     // Record observed performance for future selection decisions
     void record_performance(const std::string& backend_id,
                             float tokens_per_second,
-                            size_t peak_rss_bytes);
+                            size_t peak_rss_bytes,
+                            const std::string& model_hash = "");
 
     void print_diagnostics(std::ostream& out) const;
 
@@ -118,6 +127,7 @@ private:
 
     std::vector<BackendCapabilities> backends_;
     std::map<std::string, float> perf_history_;  // backend_id -> best observed tok/s
+    std::map<std::string, std::map<std::string, float>> model_history_;  // model hash -> backend_id -> tok/s
     std::map<std::string, size_t> rss_history_;   // backend_id -> peak rss
     std::map<std::string, EngineFactory> factories_;
     CreationReport last_report_;

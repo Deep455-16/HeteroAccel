@@ -5,10 +5,12 @@
 #include "orchestration/HydroXLEngineAdapter.h"
 #include "orchestration/LlamaCppEngineAdapter.h"
 #include "orchestration/MemoryEstimator.h"
+#include "collaboration/CollaborativeResourceManager.h"
 #include "hardware/MemoryDetector.h"
 #include "colibri/ColibriEngine.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <iomanip>
 #include <sstream>
 
@@ -130,6 +132,7 @@ void EngineOrchestrator::load_perf_profile(const PerfProfile& profile) {
     for (const auto& rec : profile.records()) {
         if (rec.tokens_per_second > 0.0f) {
             perf_history_[rec.backend_id] = (std::max)(perf_history_[rec.backend_id], rec.tokens_per_second);
+            if (!rec.model_hash.empty()) model_history_[rec.model_hash][rec.backend_id] = rec.tokens_per_second;
         }
     }
 }
@@ -143,6 +146,7 @@ void EngineOrchestrator::reset() {
     std::lock_guard<std::mutex> lk(mu_);
     backends_.clear();
     perf_history_.clear();
+    model_history_.clear();
     rss_history_.clear();
     factories_.clear();
     register_builtin_factories(factories_);
@@ -300,7 +304,37 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
         return nullptr;
     };
 
+    // What a backend should reach relative to the others, from its class and the device's bandwidth.
+    const auto expected = [&](const BackendCapabilities& b, const DeviceInfo* dev) {
+        float throughput = b.relative_throughput;
+        if (!dev) return throughput;
+        if (dev->is_software_emulated) return throughput * 0.15f;  // e.g. llvmpipe is slower than the native CPU
+        if ((b.requires_vulkan || b.requires_cuda || b.requires_metal) && dev->estimated_memory_bandwidth_gbps > 0.0) {
+            const double ref_bw = (req.measured_host_bw_gbps > 0.0) ? req.measured_host_bw_gbps : 50.0;
+            throughput *= (std::min)(4.0f, (std::max)(0.5f, static_cast<float>(dev->estimated_memory_bandwidth_gbps / ref_bw)));
+        }
+        return throughput;
+    };
+    // With speeds measured for this very model, those decide. Backends not tried yet are put on the
+    // same scale, so that one which should be faster still gets its turn.
+    const std::map<std::string, float>* measured = nullptr;
+    float tokens_per_unit = 0.0f;
+    if (const auto it = model_history_.find(req.model_hash); !req.model_hash.empty() && it != model_history_.end()) {
+        uint32_t n = 0;
+        for (const auto& b : backends_) {
+            const auto m = it->second.find(b.backend_id);
+            if (m == it->second.end() || m->second <= 0.0f) continue;
+            tokens_per_unit += m->second / expected(b, targetDeviceFor(b));
+            ++n;
+        }
+        if (n > 0) {
+            measured = &it->second;
+            tokens_per_unit /= static_cast<float>(n);
+        }
+    }
+
     for (const auto& b : backends_) {
+        if (!req.engine_family.empty() && b.engine_family != req.engine_family) continue;
         CandidateEvaluation eval;
         eval.backend_id = b.backend_id;
 
@@ -315,6 +349,16 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
             const double weight_mult = is_zero_copy_unified ? 1.00 : 1.20;
             const size_t kv_effective = is_zero_copy_unified ? (kv_only_bytes / 2) : kv_only_bytes;
             backend_mem_needed = static_cast<size_t>(req.model_size_bytes * weight_mult) + kv_effective + (64ULL * 1024 * 1024);
+        }
+
+        // A backend that pages experts holds everything else plus at least a small cache of them.
+        const size_t ram = hw.is_mocked() ? hw.available_system_ram()
+                                          : static_cast<size_t>(MemoryDetector::detect().total_physical_mb) * 1024ULL * 1024ULL;
+        const bool pages = b.pages_experts(req.model_arch) && req.expert_bytes > 0 && req.model_size_bytes >= req.expert_bytes &&
+                           req.model_size_bytes > ram / 10 * 7;
+        if (pages) {
+            backend_mem_needed = req.model_size_bytes - req.expert_bytes + kv_only_bytes + (64ULL * 1024 * 1024) +
+                                 (std::min)(req.expert_bytes, (std::min)(ram / 16, avail_ram / 3));
         }
 
         size_t mem_ceiling = avail_ram;
@@ -409,20 +453,17 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
 
         // Hardware-grounded, vendor-neutral scoring:
         // 1. Observed execution history takes precedence when available.
-        float throughput = b.relative_throughput;
+        float throughput = expected(b, dev);
         bool used_hist = false;
-        auto hist_it = perf_history_.find(b.backend_id);
-        if (hist_it != perf_history_.end() && hist_it->second > 0.0f) {
-            throughput = hist_it->second;
-            used_hist = true;
-        } else if (dev) {
-            if (dev->is_software_emulated) {
-                // Software-emulated Vulkan (e.g., llvmpipe) is slower than native CPU.
-                throughput *= 0.15f;
-            } else if (is_gpu && dev->estimated_memory_bandwidth_gbps > 0.0) {
-                double ref_bw = (req.measured_host_bw_gbps > 0.0) ? req.measured_host_bw_gbps : 50.0;
-                float bw_factor = static_cast<float>(dev->estimated_memory_bandwidth_gbps / ref_bw);
-                throughput *= (std::min)(4.0f, (std::max)(0.5f, bw_factor));
+        if (measured) {
+            const auto m = measured->find(b.backend_id);
+            used_hist = m != measured->end() && m->second > 0.0f;
+            throughput = used_hist ? m->second : throughput * tokens_per_unit;
+        } else if (req.model_hash.empty()) {  // the caller does not say which model: any observation counts
+            const auto hist_it = perf_history_.find(b.backend_id);
+            if (hist_it != perf_history_.end() && hist_it->second > 0.0f) {
+                throughput = hist_it->second;
+                used_hist = true;
             }
         }
 
@@ -459,7 +500,7 @@ EngineOrchestrator::SelectionResult EngineOrchestrator::select_backend(const Sel
             << ", headroom=" << ram_headroom_factor
             << ", overhead_f=" << init_cost_factor
             << ", transfer_ms=" << transfer_ms
-            << ", mem_mb=" << (backend_mem_needed / (1024 * 1024));
+            << ", mem_mb=" << (backend_mem_needed / (1024 * 1024)) << (pages ? " (pages experts)" : "");
 
         eval.eligible = true;
         eval.score = score;
@@ -605,14 +646,34 @@ std::shared_ptr<IInferenceEngine> EngineOrchestrator::create_engine(
     return nullptr;
 }
 
+bool EngineOrchestrator::describe_model(SelectionRequest& req) {
+    const auto m = collaboration::CollaborativeResourceManager::estimateModelMemory(req.model_path, static_cast<uint32_t>(req.n_ctx));
+    if (m.file_size_bytes == 0) return false;
+    req.model_size_bytes = m.file_size_bytes;
+    req.expert_bytes = m.expert_bytes;
+    req.model_hash = PerfProfile::compute_model_hash(req.model_path);
+    if (m.arch.empty()) return false;
+    req.model_arch = m.arch;
+    req.quant_type = m.quant_type;
+    req.n_layers   = m.n_layers;
+    req.n_embd     = m.n_embd;
+    req.n_heads    = m.n_heads;
+    req.n_kv_heads = m.n_kv_heads;
+    req.n_ff       = m.n_ff;
+    req.vocab_size = m.vocab_size;
+    return true;
+}
+
 EngineOrchestrator::CreationReport EngineOrchestrator::last_creation_report() const {
     std::lock_guard<std::mutex> lk(mu_);
     return last_report_;
 }
 void EngineOrchestrator::record_performance(const std::string& backend_id,
                                             float tokens_per_second,
-                                            size_t peak_rss_bytes) {
+                                            size_t peak_rss_bytes,
+                                            const std::string& model_hash) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!model_hash.empty() && tokens_per_second > 0.0f) model_history_[model_hash][backend_id] = tokens_per_second;
     float current = perf_history_[backend_id];
     perf_history_[backend_id] = (std::max)(current, tokens_per_second);
     rss_history_[backend_id] = (std::max)(rss_history_[backend_id], peak_rss_bytes);

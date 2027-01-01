@@ -70,6 +70,7 @@ struct HaModel_ {
     uint32_t n_kv_heads = 0;
     uint32_t n_ff = 0;
     std::string model_hash;
+    size_t expert_bytes = 0;
     mutable std::string last_notes;
 };
 
@@ -120,11 +121,7 @@ HaRuntime ha_runtime_create(void) {
         rt->perf_profile = agr::orchestration::PerfProfile::load(rt->perf_profile_path);
 
         // Seed orchestrator benchmark history with known records from profile
-        for (const auto& rec : rt->perf_profile.records()) {
-            if (rec.tokens_per_second > 0.0f) {
-                rt->orch->record_performance(rec.backend_id, rec.tokens_per_second, 0);
-            }
-        }
+        rt->orch->load_perf_profile(rt->perf_profile);
 
         return rt;
     } catch (...) {
@@ -246,6 +243,9 @@ HaModel ha_model_load(HaRuntime rt, const char* path, HaError* err_out) {
         model->n_heads = n_heads;
         model->n_kv_heads = n_kv_heads;
         model->n_ff = n_ff;
+        for (const auto& t : loader.tensors()) {
+            if (t.name.find("_exps.") != std::string::npos) model->expert_bytes += static_cast<size_t>(t.n_bytes);
+        }
         model->model_hash = agr::orchestration::PerfProfile::compute_model_hash(path);
 
         return model;
@@ -327,6 +327,8 @@ HaSession ha_session_create(HaModel model, HaError* err_out) {
         sel_req.model_arch = model->arch;
         sel_req.quant_type = model->quant_type;
         sel_req.model_size_bytes = model->model_size_bytes;
+        sel_req.expert_bytes = model->expert_bytes;
+        sel_req.model_hash = model->model_hash;
         sel_req.n_ctx = (model->context_length > 0) ? (std::min)(model->context_length, 2048u) : 512;
         sel_req.prefer_latency = false;
         sel_req.allow_cpu_fallback = true;
@@ -1076,6 +1078,8 @@ HaSession ha_session_create_ex(HaModel model, const HaSessionOptions* opts, HaEr
         sel_req.model_arch = model->arch;
         sel_req.quant_type = model->quant_type;
         sel_req.model_size_bytes = model->model_size_bytes;
+        sel_req.expert_bytes = model->expert_bytes;
+        sel_req.model_hash = model->model_hash;
         const uint32_t req_ctx = (opts && opts->n_ctx > 0)
                                      ? opts->n_ctx
                                      : ((model->context_length > 0) ? (std::min)(model->context_length, 2048u) : 512u);

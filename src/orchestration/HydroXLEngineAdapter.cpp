@@ -2137,6 +2137,10 @@ bool HydroXLMetalEngineAdapter::run_delta(const InferenceRequest& req, StreamCal
     t.expert_decode = experts.stats();
     t.pipeline_mode = delta_->sharedSignalling() ? "batched_prefill+single_cb_decode+cpu_expert_selection"
                                                  : "command_buffer_per_layer+cpu_expert_selection";
+    if (!delta_->fallbackReason().empty()) {
+        t.fallback_count += 1;
+        t.fallback_reasons.push_back(delta_->fallbackReason());
+    }
     t.op_timing_mode = "batched_command_buffer_hw_timestamps";
     t.command_buffers_submitted += prefill.command_buffers + decode.command_buffers;
     t.gpu_kernel_dispatches += prefill.dispatches + decode.dispatches;

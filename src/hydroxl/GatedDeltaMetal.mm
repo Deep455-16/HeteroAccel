@@ -495,7 +495,7 @@ constexpr uint32_t kTile = 32;
 constexpr uint32_t kAhead = 2;             ///< Layers ahead whose experts are guessed
 constexpr uint32_t kRowsPerGroup = 4;
 constexpr uint32_t kGiveUp = UINT32_MAX;
-constexpr uint32_t kWaitLoops = 1u << 24;
+constexpr uint32_t kWaitLoops = 1u << 24;  ///< The GPU gives up waiting for the CPU after this many polls
 constexpr double   kCpuWaitMs = 5000.0;
 
 inline void spinPause() {
@@ -566,6 +566,10 @@ struct GatedDeltaMetal::Impl {
     NSUInteger scores_stride = 0, pairs_stride = 0;
     uint32_t max_seq = 0, next_pos = 0, serial = 0, predict_width = 0;
     bool signalling = false, can_signal = false;
+    bool signal_failed = false;           ///< The last failure was the signalling itself
+    uint32_t wait_loops = kWaitLoops;
+    std::string fallback;                 ///< Why signalling was given up, if it was
+    std::vector<uint32_t> fed;            ///< Every token since position 0, to rebuild the state from
     Stats st;
     std::vector<float> probs;
     std::vector<uint32_t> order, ids, order2;
@@ -1261,7 +1265,7 @@ GatedDeltaMetal::Impl::Token GatedDeltaMetal::Impl::encodeToken(uint32_t pos, bo
     Pass& p = k.pass;
     const auto signal = [&](bool wait) {
         barrier(p);
-        const uint32_t v[2] = {++serial, kWaitLoops};
+        const uint32_t v[2] = {++serial, wait_loops};
         [p.enc setComputePipelineState:pipe("signal")];
         [p.enc setBuffer:mail offset:0 atIndex:0];
         [p.enc setBytes:v length:4 atIndex:1];
@@ -1337,9 +1341,9 @@ bool GatedDeltaMetal::Impl::runSignalled(uint32_t pos, bool logits, std::string&
         });
     }
 
-    bool ok = true;
+    bool ok = true, served = true;
     for (uint32_t l = 0; l < hp.n_layers && ok; ++l) {
-        ok = await(now.pass, now.first + l) && serve(l, 1, error);
+        ok = await(now.pass, now.first + l) && (served = serve(l, 1, error));
         // After a failure every remaining wait has to end as well.
         box[32].store(ok ? now.first + l : kGiveUp, std::memory_order_release);
     }
@@ -1348,6 +1352,7 @@ bool GatedDeltaMetal::Impl::runSignalled(uint32_t pos, bool logits, std::string&
         ok = false;
         error = "The GPU gave up waiting for expert weights";
     }
+    signal_failed = !ok && served;
     if (ok) {
         // All results are in shared memory; the command buffer itself completes in a moment.
         if (running.cb) st.gpu_ms += (running.cb.GPUEndTime - running.cb.GPUStartTime) * 1000.0;
@@ -1381,6 +1386,7 @@ bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t
         settle();
         std::memset(state.contents, 0, state.length);
         next_pos = 0;
+        fed.clear();
     }
     if (pos != next_pos) {
         error = "Recurrent state is at position " + std::to_string(next_pos) + " and cannot resume at " + std::to_string(pos);
@@ -1425,7 +1431,14 @@ bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t
             }
             if (!(whole ? runSignalled(pos + done, want && last, error) : runSplit(T, pos + done, want && last, error))) {
                 releaseHeld();
-                return false;
+                if (!whole || !signal_failed) return false;
+                // The recurrent state is half updated. Rebuild it the slower, documented way and go on like that.
+                fallback = error + "; using a command buffer per layer";
+                error.clear();
+                signalling = false;
+                std::vector<uint32_t> all = fed;
+                all.insert(all.end(), tokens, tokens + count);
+                return run(all.data(), static_cast<uint32_t>(all.size()), 0, logits, want, error);
             }
         }
         cache->tick(T);
@@ -1433,6 +1446,7 @@ bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t
         done += T;
     }
     next_pos = pos + count;
+    fed.insert(fed.end(), tokens, tokens + count);
     if (want) {
         const float* l = reinterpret_cast<const float*>(base + s_logits);
         logits.assign(l, l + hp.vocab_size);
@@ -1463,7 +1477,11 @@ uint64_t GatedDeltaMetal::gpuBytes() const {
     return impl_->weights.length + impl_->state.length + impl_->work.length + impl_->shared.length + impl_->mail.length;
 }
 bool GatedDeltaMetal::sharedSignalling() const { return impl_->signalling; }
-void GatedDeltaMetal::setSharedSignalling(bool on) { impl_->signalling = on && impl_->can_signal && impl_->residency; }
+void GatedDeltaMetal::setSharedSignalling(bool on, uint32_t gpu_wait_polls) {
+    impl_->signalling = on && impl_->can_signal && impl_->residency;
+    impl_->wait_loops = gpu_wait_polls;
+}
+const std::string& GatedDeltaMetal::fallbackReason() const { return impl_->fallback; }
 GatedDeltaMetal::Stats GatedDeltaMetal::stats() const { return impl_->st; }
 void GatedDeltaMetal::resetStats() { impl_->st = Stats{}; }
 uint64_t GatedDeltaMetal::workingSetLimit() {

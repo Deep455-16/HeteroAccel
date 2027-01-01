@@ -621,6 +621,27 @@ void testGatedDeltaMetal() {
         AGR_CHECK(ok && worst < 1e-3);
     }
 
+    // If the GPU gives up waiting in the middle of a sequence, the state is rebuilt and the answer is the same.
+    {
+        const Case c = findCase("qwen3next");
+        build(c).write(path);
+        std::vector<float> ref, got;
+        HydroXLModel m;
+        std::string err;
+        GatedDeltaMetal gpu;
+        AGR_CHECK(hydroxlLogits(path, toks, 1, ref) && m.load(path) && gpu.init(m, CTX, 64u << 20, err));
+        if (gpu.sharedSignalling()) {
+            bool ok = true;
+            for (uint32_t p = 0; p < n; ++p) {
+                if (p == n / 2) gpu.setSharedSignalling(true, 0);  // the next command buffers give up at once
+                ok = ok && gpu.run(&toks[p], 1, p, got, true, err);
+            }
+            std::cout << "  recovered from: " << gpu.fallbackReason() << "\n";
+            AGR_CHECK(ok && !gpu.sharedSignalling() && !gpu.fallbackReason().empty() && gpu.nextPosition() == n);
+            AGR_CHECK(ok && maxDiff(got, ref) / spread(ref) < 1e-3);
+        }
+    }
+
     // A file that becomes unreadable ends the token with an error instead of hanging the GPU.
     build(findCase("qwen3next")).write(path);
     for (const bool signal : {false, true}) {

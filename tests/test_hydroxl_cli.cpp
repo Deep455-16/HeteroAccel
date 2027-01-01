@@ -122,6 +122,7 @@ void testBackendNormalization() {
     CHECK(normalizeBackendName("metal") == "hydroxl_metal", "metal -> hydroxl_metal");
     CHECK(normalizeBackendName("HYDROXL_METAL") == "hydroxl_metal", "case-insensitive metal");
     CHECK(normalizeBackendName("cpu") == "hydroxl_cpu", "cpu -> hydroxl_cpu");
+    CHECK(normalizeBackendName("Auto") == "auto", "auto stays a choice to be made");
     CHECK(normalizeBackendName("llama.cpp") == "metal", "llama.cpp -> metal");
     CHECK(normalizeBackendName("vulkan") == "hydroxl_vulkan", "vulkan -> hydroxl_vulkan");
     CHECK(normalizeBackendName("cuda") == "cuda", "cuda -> cuda");

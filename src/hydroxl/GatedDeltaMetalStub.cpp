@@ -21,7 +21,11 @@ uint32_t GatedDeltaMetal::maxBatch() const { return 1; }
 std::string GatedDeltaMetal::deviceName() const { return std::string(); }
 uint64_t GatedDeltaMetal::gpuBytes() const { return 0; }
 bool GatedDeltaMetal::sharedSignalling() const { return false; }
-void GatedDeltaMetal::setSharedSignalling(bool) {}
+void GatedDeltaMetal::setSharedSignalling(bool, uint32_t) {}
+const std::string& GatedDeltaMetal::fallbackReason() const {
+    static const std::string none;
+    return none;
+}
 GatedDeltaMetal::Stats GatedDeltaMetal::stats() const { return {}; }
 void GatedDeltaMetal::resetStats() {}
 uint64_t GatedDeltaMetal::workingSetLimit() { return 0; }

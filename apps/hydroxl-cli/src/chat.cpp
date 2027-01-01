@@ -3,6 +3,7 @@
 // footer, multiline input, graceful Ctrl+C cancellation, conversation history
 // management, strict no-silent-fallback backend handling, and all slash commands.
 #include "chat.h"
+#include "backend_choice.h"
 #include "benchmark.h"
 #include "commands.h"
 #include "terminal.h"
@@ -238,6 +239,7 @@ private:
 };
 
 struct ActiveRuntime {
+    const HydroXLConfig& cfg;
     std::shared_ptr<agr::orchestration::IInferenceEngine> engine;
     std::string model_path;
     std::string backend_id;
@@ -258,7 +260,7 @@ struct ActiveRuntime {
         std::string canonical = normalizeBackendName(requested_backend);
         if (canonical.empty()) {
             err = "Unsupported backend '" + requested_backend +
-                  "'. Valid options: metal, cpu, llama.cpp, vulkan, cuda.";
+                  "'. Valid options: auto, metal, cpu, llama.cpp, vulkan, cuda.";
             return false;
         }
         DiscoveredModel dm = inspectGgufModel(mpath);
@@ -276,6 +278,16 @@ struct ActiveRuntime {
         auto& orch = agr::orchestration::EngineOrchestrator::instance();
         orch.reset();
         agr::orchestration::register_default_backends(orch, hw);
+
+        if (canonical == "auto") {
+            std::string reason;
+            canonical = chooseBackend(cfg, orch, mpath, ctx_len, reason);
+            if (canonical.empty()) {
+                err = "Cannot choose a backend: " + reason;
+                return false;
+            }
+            std::cout << term::dim() << "Chose " << canonical << ": " << reason << term::reset() << "\n";
+        }
 
         agr::orchestration::EngineOrchestrator::SelectionRequest sreq;
         sreq.model_path = mpath;
@@ -319,7 +331,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
     int max_tokens = (cmd.max_tokens > 0) ? cmd.max_tokens : cfg.max_tokens;
     float temperature = (cmd.temperature >= 0.0f) ? cmd.temperature : cfg.temperature;
 
-    ActiveRuntime rt;
+    ActiveRuntime rt{cfg, nullptr, "", "", "", {}, n_ctx};
     std::string err;
     if (!rt.load(model_path, backend_req, n_ctx, err)) {
         std::cerr << term::red() << "Error: " << err << term::reset() << "\n";
@@ -733,6 +745,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
         s.output_tokens = res.output_tokens;
         s.prefill_tps = res.prompt_tokens_per_second;
         s.decode_tps = res.tokens_per_second;
+        if (res.output_tokens >= 32) rememberSpeed(cfg, res.backend_used, rt.model_path, res.tokens_per_second);
         s.ttft_ms = res.ttft_ms;
         s.ms_per_token = mpt;
         s.generation_ms = res.generation_ms;

@@ -34,6 +34,7 @@ void register_default_backends(EngineOrchestrator& orch, const HardwareDetector&
     cpu.supported_dtypes = {"F32", "F16", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ4_NL", "IQ4_XS"};
     cpu.execution_features = {"streaming", "cancellation", "time_budget", "stop_sequences", "thread_pool", "mmap_quantized"};
     cpu.uses_quantized_weights = true;
+    cpu.expert_paging_arch = hydroxl::ArchRegistry::instance().expertPagingNames(/*metal=*/false);
     cpu.requires_cuda = false;
     cpu.requires_vulkan = false;
     cpu.requires_metal = false;
@@ -85,6 +86,7 @@ void register_default_backends(EngineOrchestrator& orch, const HardwareDetector&
         hmtl.execution_features = {"streaming", "cancellation", "time_budget", "msl_compute", "unified_memory_zero_copy", "mmap_quantized", "moe_routing"};
         hmtl.requires_metal = true;
         hmtl.uses_quantized_weights = true;
+        hmtl.expert_paging_arch = hydroxl::ArchRegistry::instance().expertPagingNames(/*metal=*/true);
         hmtl.target_device_index = (mdev && mdev->metal_device_index >= 0) ? mdev->metal_device_index : 0;
         hmtl.supports_unified_memory = mdev ? mdev->is_unified_memory : true;
         hmtl.min_vram_bytes = 0;

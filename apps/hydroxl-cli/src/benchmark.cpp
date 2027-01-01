@@ -1,4 +1,5 @@
 // apps/hydroxl-cli/src/benchmark.cpp
+#include "backend_choice.h"
 #include "benchmark.h"
 #include "terminal.h"
 #include "update.h"
@@ -193,8 +194,17 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         std::string canonical = normalizeBackendName(requested);
         if (canonical.empty()) {
             std::cerr << term::red() << "Unsupported backend '" << requested
-                      << "'. Verified options: metal, cpu, llama.cpp, vulkan, cuda.\n" << term::reset();
+                      << "'. Verified options: auto, metal, cpu, llama.cpp, vulkan, cuda.\n" << term::reset();
             return 1;
+        }
+        if (canonical == "auto") {
+            std::string reason;
+            canonical = chooseBackend(cfg, orch, model_path, n_ctx, reason);
+            if (canonical.empty()) {
+                std::cerr << term::red() << "Cannot choose a backend: " << reason << term::reset() << "\n";
+                return 1;
+            }
+            std::cerr << term::dim() << "Chose " << canonical << ": " << reason << term::reset() << "\n";
         }
         targets.push_back(canonical);
     }
@@ -361,6 +371,7 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         auto tg_s = calcStats(tg_tps);
         auto tt_s = calcStats(ttfts);
         auto mp_s = calcStats(ms_tok);
+        if (max_tokens >= 32) rememberSpeed(cfg, bid, model_path, tg_s.median);
 
         if (!first_json) json_out << ",\n";
         first_json = false;

@@ -90,6 +90,9 @@ public:
     /// Every general.architecture value HydroXL can execute on the CPU.
     std::vector<std::string> executableNames() const;
 
+    /// Mixture-of-experts architectures that can keep part of their experts on disk (ExpertCache).
+    std::vector<std::string> expertPagingNames(bool metal) const;
+
     /// The subset whose graph the Metal or Vulkan adapter implements. A given
     /// file can still be refused at load time (see gpuGraphGap).
     std::vector<std::string> gpuExecutableNames(bool vulkan) const;

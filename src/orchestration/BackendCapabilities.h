@@ -38,6 +38,11 @@ struct BackendCapabilities {
     bool supports_unified_memory = false;
     bool supports_multi_gpu = false;
     bool uses_quantized_weights = false;
+    /// Architectures whose expert weights this backend keeps partly on disk when memory is short.
+    std::vector<std::string> expert_paging_arch;
+    bool pages_experts(const std::string& arch) const {
+        return std::find(expert_paging_arch.begin(), expert_paging_arch.end(), arch) != expert_paging_arch.end();
+    }
 
     // Health and lifecycle status
     bool healthy = true;

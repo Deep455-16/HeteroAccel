@@ -45,6 +45,10 @@ ModelMemoryProfile CollaborativeResourceManager::estimateModelMemory(
         prof.file_size_bytes = static_cast<size_t>(std::filesystem::file_size(model_path, ec));
         hydroxl::GGUFLoader loader;
         if (loader.open(model_path)) {
+            prof.file_size_bytes = static_cast<size_t>(loader.fileSize());
+            for (const auto& t : loader.tensors()) {
+                if (t.name.find("_exps.") != std::string::npos) prof.expert_bytes += static_cast<size_t>(t.n_bytes);
+            }
             prof.arch = loader.kvString("general.architecture", "qwen2");
             if (prof.arch.empty()) prof.arch = "qwen2";
             prof.n_layers   = loader.kvUInt32(prof.arch + ".block_count", 24);

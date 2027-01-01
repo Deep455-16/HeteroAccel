@@ -52,7 +52,11 @@ public:
     std::string deviceName() const;
     uint64_t gpuBytes() const;            ///< Weights, state and buffers, without the expert arena
     bool     sharedSignalling() const;    ///< False: a command buffer per layer
-    void     setSharedSignalling(bool on);
+    /// gpu_wait_polls: how often the GPU looks for the CPU's answer before giving up. 0 gives up
+    /// at once, which is how tests provoke the recovery.
+    void     setSharedSignalling(bool on, uint32_t gpu_wait_polls = 1u << 24);
+    /// Why shared signalling was given up while running; "" if it was not. The run itself recovers.
+    const std::string& fallbackReason() const;
 
     Stats stats() const;
     void  resetStats();

@@ -27,7 +27,8 @@ struct ModelMemoryProfile {
     std::string model_path;
     std::string arch;
     int         quant_type = 12;
-    size_t      file_size_bytes = 0;
+    size_t      file_size_bytes = 0;   ///< Of all parts, for split files
+    size_t      expert_bytes = 0;      ///< Mixture-of-experts weights in it
     uint32_t    n_layers = 24;
     uint32_t    n_embd = 896;
     uint32_t    n_heads = 14;

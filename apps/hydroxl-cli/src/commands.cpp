@@ -38,6 +38,7 @@ std::string normalizeBackendName(const std::string& name) {
     if (low == "llama.cpp" || low == "llamacpp" || low == "llama_metal" || low == "ggml_metal") return "metal";
     if (low == "vulkan" || low == "hydroxl_vulkan") return "hydroxl_vulkan";
     if (low == "cuda" || low == "ggml_cuda") return "cuda";
+    if (low == "auto") return "auto";
     return "";
 }
 
@@ -203,7 +204,7 @@ void printCliHelp(const std::string& topic) {
         std::cout << "Usage: ./hydroxl bench [options]\n\n"
                   << "Run normalized inference benchmarks using the configured model.\n\n"
                   << "Options:\n"
-                  << "  --backend <metal|cpu|llama.cpp|vulkan|cuda>  Run one verified backend\n"
+                  << "  --backend <auto|metal|cpu|llama.cpp|vulkan|cuda>  Run one verified backend\n"
                   << "  --all                                        Run all available backends\n"
                   << "  --model <path.gguf>                          Override model path\n"
                   << "  --prompt <text>                              Override prompt\n"
@@ -305,7 +306,7 @@ void printChatHelp() {
               << "  /bench [--runs N]                      Benchmark current model & backend\n"
               << "  /models [scan|loaded|info]             List / inspect configured models\n"
               << "  /model [inspect [path]|switch <path>]  Show or switch active model\n"
-              << "  /backend [<metal|cpu|llama.cpp|...>]   Show or switch active backend\n"
+              << "  /backend [<auto|metal|cpu|...>]         Show or switch active backend\n"
               << "  /history                               Show conversation history\n"
               << "  /save <file>                           Save conversation history to file\n"
               << "  /load <file>                           Load saved conversation history\n"

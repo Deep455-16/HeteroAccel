@@ -215,6 +215,67 @@ int main() {
         AGR_CHECK(res.used_benchmark_history);
     }
 
+    // 7b. Speeds of one model say nothing about another; untried backends are estimated on the same scale
+    {
+        orch.reset();
+        BackendCapabilities slow, fast, foreign;
+        slow.backend_id = "slow";
+        slow.engine_family = fast.engine_family = "HydroXL";
+        slow.relative_throughput = 1.0f;
+        fast.backend_id = "fast";
+        fast.relative_throughput = 3.0f;
+        foreign.backend_id = "foreign";
+        foreign.engine_family = "Other";
+        foreign.relative_throughput = 100.0f;
+        for (auto* b : {&slow, &fast, &foreign}) {
+            b->init_cost_ms = 50.0f;
+            orch.register_backend(*b);
+        }
+        EngineOrchestrator::SelectionRequest req;
+        req.model_arch = "qwen2";
+        req.model_hash = "model-a";
+        req.engine_family = "HydroXL";
+        AGR_CHECK(orch.select_backend(req).selected_backend == "fast");
+        orch.record_performance("slow", 500.0f, 0, "model-b");  // another, smaller model
+        auto r = orch.select_backend(req);
+        AGR_CHECK(r.selected_backend == "fast" && !r.used_benchmark_history);
+        orch.record_performance("slow", 30.0f, 0, "model-a");   // the other one still deserves a try ...
+        r = orch.select_backend(req);
+        AGR_CHECK(r.selected_backend == "fast" && !r.used_benchmark_history);
+        orch.record_performance("fast", 20.0f, 0, "model-a");   // ... until it turns out slower
+        r = orch.select_backend(req);
+        AGR_CHECK(r.selected_backend == "slow" && r.used_benchmark_history);
+    }
+
+    // 7c. A mixture-of-experts model larger than memory runs where its experts can stay on disk
+    {
+        orch.reset();
+        BackendCapabilities whole, paging;
+        whole.backend_id = "whole";
+        whole.relative_throughput = 100.0f;
+        paging.backend_id = "paging";
+        paging.expert_paging_arch = {"qwen3next"};
+        for (auto* b : {&whole, &paging}) {
+            b->uses_quantized_weights = true;
+            orch.register_backend(*b);
+        }
+        EngineOrchestrator::SelectionRequest req;
+        req.model_arch = "qwen3next";
+        req.model_size_bytes = size_t{1} << 43;  // 8 TiB
+        req.expert_bytes = req.model_size_bytes - (size_t{64} << 20);
+        req.allow_cpu_fallback = false;
+        auto r = orch.select_backend(req);
+        AGR_CHECK(r.selected_backend == "paging" && r.rejected_backends.size() == 1);
+        AGR_CHECK(r.score_breakdown.find("pages experts") != std::string::npos);
+        req.expert_bytes = 0;  // dense: nothing can stay on disk
+        AGR_CHECK(orch.select_backend(req).selected_backend.empty());
+        req.expert_bytes = req.model_size_bytes / 2;  // even the rest does not fit
+        AGR_CHECK(orch.select_backend(req).selected_backend.empty());
+    }
+
+    orch.reset();
+    register_default_backends(orch, HardwareDetector::instance());
+
     // 8. Test concurrent selection requests (10 threads)
     {
         std::vector<std::thread> threads;

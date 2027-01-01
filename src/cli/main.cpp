@@ -1876,21 +1876,10 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
     req.forced_backend  = forced_backend;
     req.allow_cpu_fallback = true;
 
-    auto mprof = agr::collaboration::CollaborativeResourceManager::estimateModelMemory(model_path, static_cast<uint32_t>(req.n_ctx));
-    if (mprof.file_size_bytes > 0) {
-        req.model_size_bytes = mprof.file_size_bytes;
-        if (!mprof.arch.empty()) req.model_arch = mprof.arch;
-        req.quant_type = mprof.quant_type;
-        req.n_layers   = mprof.n_layers;
-        req.n_embd     = mprof.n_embd;
-        req.n_heads    = mprof.n_heads;
-        req.n_kv_heads = mprof.n_kv_heads;
-        req.n_ff       = mprof.n_ff;
-        req.vocab_size = mprof.vocab_size;
-    } else {
-        std::ifstream f(model_path, std::ios::binary | std::ios::ate);
-        if (f) req.model_size_bytes = static_cast<size_t>(f.tellg());
-    }
+    (void)EngineOrchestrator::describe_model(req);
+    const std::string profile_path = agr::orchestration::PerfProfile::default_profile_path();
+    auto perf_profile = agr::orchestration::PerfProfile::load(profile_path);
+    orch.load_perf_profile(perf_profile);
 
     EngineOrchestrator::SelectionResult sel = orch.select_backend(req);
 
@@ -1977,9 +1966,15 @@ int runInferOrchCommand(const std::vector<std::string>& args) {
 
     // Record observed performance for future runs
     if (result.tokens_per_second > 0.0f) {
-        orch.record_performance(sel.selected_backend,
+        orch.record_performance(result.backend_used,
                                 result.tokens_per_second,
-                                result.peak_memory_bytes);
+                                result.peak_memory_bytes,
+                                req.model_hash);
+        if (result.output_tokens >= 32) {  // shorter runs say little about speed
+            perf_profile.record(result.backend_used, req.model_hash, static_cast<uint32_t>(req.quant_type),
+                                req.n_layers, req.n_embd, result.tokens_per_second);
+            (void)perf_profile.save(profile_path);
+        }
     }
 
     const uint64_t footprint_bytes = queryProcessFootprintBytes();

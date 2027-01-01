@@ -37,7 +37,7 @@ Every command below is verified against `apps/hydroxl-cli/src/commands.cpp`.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--backend <name>` | `.hydroxl/config.toml` | Verified backend: `metal`, `cpu`, `llama.cpp`, `vulkan`, `cuda` |
+| `--backend <name>` | `.hydroxl/config.toml` | `auto` (see [SCHEDULING.md](SCHEDULING.md)), or a verified backend: `metal`, `cpu`, `llama.cpp`, `vulkan`, `cuda` |
 | `--all` | off | Benchmark all available registered backends |
 | `--model <path.gguf>` | configured default | Override model path |
 | `--prompt <text>` | configured default | Override prompt string |
@@ -145,7 +145,7 @@ Separates prefill throughput, decode throughput, TTFT, and per-token latency. Un
 | `/bench [--runs N]` | Run a benchmark with the active model and backend |
 | `/models [scan\|loaded\|info]` | List or inspect locally configured models |
 | `/model [inspect [path]\|switch <path>]` | Display, inspect, or switch active model |
-| `/backend [<metal\|cpu\|llama.cpp\|...>]` | Display or switch active backend |
+| `/backend [<auto\|metal\|cpu\|...>]` | Display or switch active backend |
 | `/history` | Print current session conversation history |
 | `/save <file>` | Save conversation history to a file |
 | `/load <file>` | Load saved conversation history |

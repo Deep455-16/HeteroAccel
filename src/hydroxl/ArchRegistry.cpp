@@ -192,6 +192,15 @@ std::vector<std::string> ArchRegistry::gpuExecutableNames(bool vulkan) const {
     return out;
 }
 
+std::vector<std::string> ArchRegistry::expertPagingNames(bool metal) const {
+    std::vector<std::string> out;
+    for (const auto& d : executable_) {
+        if (d.moe == MoeMode::NONE || (metal && d.graph != GraphKind::GATED_DELTA_HYBRID)) continue;
+        out.insert(out.end(), d.aliases.begin(), d.aliases.end());
+    }
+    return out;
+}
+
 std::string ArchRegistry::executableList() const {
     std::string out;
     for (const auto& n : executableNames()) out += (out.empty() ? "" : ", ") + n;
