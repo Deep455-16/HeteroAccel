@@ -8,6 +8,7 @@
 #include "hardware/CPUDetector.h"
 #include "hardware/MemoryDetector.h"
 #include "hardware/MemoryTelemetry.h"
+#include "hydroxl/ExpertCache.h"
 #include "hydroxl/GGUFLoader.h"
 #include "hydroxl/HydroXLOps.h"
 #include "hydroxl/KernelSelector.h"
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <iostream>
 #include <map>
 
 namespace agr {
@@ -130,6 +132,20 @@ uint64_t estimateActivePerTokenBytes(const hydroxl::HydroXLModel& model) {
     return static_cast<uint64_t>(hp.n_layers) * (per_layer_attn + per_layer_ffn) + head;
 }
 
+/// The page cache cannot hold the whole model once it approaches the installed memory.
+bool needsExpertPaging(const hydroxl::HydroXLModel& model) {
+    const uint64_t ram = static_cast<uint64_t>(MemoryDetector::detect().total_physical_mb) << 20;
+    return model.hparams().is_moe && ram > 0 && model.mappedBytes() > ram / 10 * 7;
+}
+
+/// Memory for experts: what the machine can spare, or HYDROXL_EXPERT_CACHE_MB.
+uint64_t expertBudget(uint64_t other_bytes) {
+    if (const char* mb = std::getenv("HYDROXL_EXPERT_CACHE_MB")) {
+        if (const unsigned long long v = std::strtoull(mb, nullptr, 10)) return static_cast<uint64_t>(v) << 20;
+    }
+    return hydroxl::ExpertCache::recommendedBudget(other_bytes);
+}
+
 } // namespace
 
 HydroXLCpuEngineAdapter::HydroXLCpuEngineAdapter() {
@@ -184,8 +200,13 @@ bool HydroXLCpuEngineAdapter::initialize(const std::string& model_path, std::str
     }
 
     // The page cache cannot hold the whole model once it approaches the installed memory.
-    const uint64_t ram = static_cast<uint64_t>(MemoryDetector::detect().total_physical_mb) << 20;
-    if (hp.is_moe && ram > 0 && model_->mappedBytes() > ram / 10 * 7) model_->enableExpertPaging();
+    if (needsExpertPaging(*model_)) {
+        const uint64_t other = model_->mappedBytes() - model_->expertBytes() + kv_cache_->memoryBytes();
+        std::string why;
+        if (!model_->enableExpertPaging(expertBudget(other), why)) {
+            std::cerr << "[HydroXL] " << why << ". The system pages the experts instead, which is slower.\n";
+        }
+    }
 
     forward_pass_->attach(model_.get(), kv_cache_.get());
     kv_prefix_tokens_.clear();
@@ -272,6 +293,8 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     std::vector<float> logits;
     uint32_t pos = static_cast<uint32_t>(cpu_prefix_common);
 
+    hydroxl::ExpertCache* const experts = model_->expertCache();
+    if (experts) experts->resetStats();
     auto t_prefill_start = std::chrono::steady_clock::now();
     constexpr size_t kCpuPrefillChunk = 32;
     std::vector<uint32_t> chunk_ids;
@@ -310,6 +333,11 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     if (res.prompt_eval_ms > 0.0 && res.prompt_tokens > 0) {
         res.prompt_tokens_per_second = static_cast<float>(
             static_cast<double>(res.prompt_tokens) / (res.prompt_eval_ms / 1000.0));
+    }
+
+    if (experts) {
+        res.transparency.expert_prefill = experts->stats();
+        experts->resetStats();
     }
 
     // Phase 39: Record CPU kernel selection transparency.
@@ -462,6 +490,7 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     }
     utf8_pending.clear();
     auto t_gen_end = std::chrono::steady_clock::now();
+    if (experts) res.transparency.expert_decode = experts->stats();
 
     res.output_token_ids = out_ids;
     res.output_text = out_text;

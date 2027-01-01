@@ -146,6 +146,8 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
                 try { cmd.temperature = std::stof(*v); }
                 catch (...) { cmd.error = "Invalid number for --temp: " + *v; return cmd; }
             } else return cmd;
+        } else if (a == "--new-prompts") {
+            cmd.new_prompts = true;
         } else if (a == "--warmup") {
             if (auto* v = needVal("--warmup")) {
                 try { cmd.warmup = std::stoi(*v); }
@@ -208,6 +210,7 @@ void printCliHelp(const std::string& topic) {
                   << "  --n-ctx <N>                                  Context length (default: 2048)\n"
                   << "  --max-tokens <N>                             Output token limit (default: 256)\n"
                   << "  --warmup <N>                                 Warmup runs (default: 1)\n"
+                  << "  --new-prompts                                A different built-in prompt in every run, as in real use\n"
                   << "  --runs <N>                                   Measured runs (default: 5)\n"
                   << "  --json                                       Emit machine-readable JSON\n"
                   << "  --help                                       Show this help\n";

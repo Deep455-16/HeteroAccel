@@ -88,6 +88,7 @@ struct QuantTensorView {
     }
 };
 
+class ExpertCache;
 class MmapRegion;
 
 struct Qwen2LayerWeights {
@@ -119,7 +120,8 @@ struct Qwen2LayerWeights {
     std::vector<float> shexp_gate, shexp_up; ///< [n_ff_shexp, n_embd]
     std::vector<float> shexp_down;           ///< [n_embd, n_ff_shexp]
     std::vector<float> shexp_gate_inp;       ///< [n_embd] sigmoid gate, optional
-    bool experts_paged = false;  ///< The model exceeds memory: fetch experts explicitly before use
+    ExpertCache* expert_cache = nullptr;  ///< Set when the model exceeds memory: read experts through it
+    uint32_t     index = 0;               ///< This layer's number
     QuantTensorView shexp_gate_view, shexp_up_view, shexp_down_view;
 
     // Gated DeltaNet layer (qwen3next recurrent layers; attn_* stay empty)
@@ -207,9 +209,13 @@ public:
     void           adviseResidency(bool full_prefetch) const noexcept;
     /// Bytes of all mapped shards.
     uint64_t       mappedBytes() const noexcept;
+    /// Bytes of all expert tensors.
+    uint64_t       expertBytes() const noexcept;
     /// For mixture-of-experts models larger than memory: read everything that every token needs
-    /// now, and mark expert weights for prefetching when they are selected.
-    void           enableExpertPaging() noexcept;
+    /// now, and hold at most `budget_bytes` of experts in a cache of their own. On failure the
+    /// model still works, with experts paged in by the system.
+    bool           enableExpertPaging(uint64_t budget_bytes, std::string& error);
+    ExpertCache*   expertCache() const noexcept { return expert_cache_.get(); }
 
     const std::string& path()      const { return path_; }
     std::string        lastError() const { return last_error_; }
@@ -240,7 +246,9 @@ private:
     bool quantized_mmap_ = false;
     bool lm_head_tied_ = false;
     std::vector<std::shared_ptr<MmapRegion>> mmaps_;  ///< one per GGUF shard
+    std::vector<std::string> shard_paths_;
     std::vector<uint8_t> raw_buf_;
+    std::unique_ptr<ExpertCache> expert_cache_;
 
     Qwen2HParams hparams_;
     std::vector<float> tok_embd_;     ///< [vocab_size * n_embd] (dense/small mode)

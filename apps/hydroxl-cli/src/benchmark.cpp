@@ -61,6 +61,108 @@ Stats calcStats(std::vector<double> v) {
     return s;
 }
 
+/// Prompts for --new-prompts: different subjects, languages and kinds of text, because those decide
+/// which experts a mixture-of-experts model uses.
+const std::vector<std::string>& newPrompts() {
+    static const std::vector<std::string> p = {
+        "Explain TCP slow start to a network engineer.",
+        "Schreibe eine kurze Geschichte \xC3\xBC" "ber einen Drachen.",
+        "Implement quicksort in Rust with comments.",
+        "Summarise the causes of World War I.",
+        "Write a Python web scraper with retries and a SQLite cache.",
+        "What should I consider when buying a used bicycle?",
+        "Prove that the square root of two is irrational.",
+        "Write a SQL query that finds the three best customers per region.",
+        "Describe how photosynthesis works to a ten-year-old.",
+        "Refactor a 300-line JavaScript function: give a step-by-step plan.",
+    };
+    return p;
+}
+
+double harmonicMean(const std::vector<double>& v) {
+    double s = 0;
+    for (double x : v) s += x > 0 ? 1.0 / x : 0.0;
+    return s > 0 ? static_cast<double>(v.size()) / s : 0.0;
+}
+
+/// Adds the decode phases of several runs. Arena figures describe the last one.
+void accumulate(agr::hydroxl::ExpertCacheStats& sum, const agr::hydroxl::ExpertCacheStats& s) {
+    agr::hydroxl::ExpertCacheStats r = s;
+    r.tokens += sum.tokens;
+    r.hits += sum.hits;
+    r.late += sum.late;
+    r.misses += sum.misses;
+    r.prefetch_hits += sum.prefetch_hits;
+    r.prefetch_issued += sum.prefetch_issued;
+    r.prefetch_used += sum.prefetch_used;
+    r.prefetch_unused += sum.prefetch_unused;
+    r.prefetch_cancelled += sum.prefetch_cancelled;
+    r.predicted += sum.predicted;
+    r.predicted_right += sum.predicted_right;
+    r.prediction_targets += sum.prediction_targets;
+    r.evictions += sum.evictions;
+    r.bytes_read += sum.bytes_read;
+    r.experts_read += sum.experts_read;
+    r.read_latency_ns += sum.read_latency_ns;
+    r.io_busy_ns += sum.io_busy_ns;
+    r.stall_ns += sum.stall_ns;
+    r.execution_ns += sum.execution_ns;
+    r.pressure_shrinks += sum.pressure_shrinks;
+    r.growth_refusals += sum.growth_refusals;
+    for (size_t i = 0; i < r.reuse.size(); ++i) r.reuse[i] += sum.reuse[i];
+    sum = r;
+}
+
+void printExperts(const agr::hydroxl::ExpertCacheStats& s) {
+    const double n = s.selections() ? static_cast<double>(s.selections()) / 100.0 : 1.0;
+    const auto ratio = [](uint64_t a, uint64_t b) { return b ? static_cast<double>(a) / static_cast<double>(b) : 0.0; };
+    std::cout << std::fixed << std::setprecision(1)
+              << "  Experts (decode, per token):\n"
+              << "    Memory    : " << term::formatBytes(s.resident_bytes) << " of " << term::formatBytes(s.budget_bytes)
+              << " allowed, " << s.resident_experts << " of " << s.total_experts << " experts resident\n"
+              << "    Cache     : " << static_cast<double>(s.hits) / n << "% in memory, " << static_cast<double>(s.late) / n
+              << "% still loading, " << static_cast<double>(s.misses) / n << "% read on demand, "
+              << ratio(s.evictions, s.tokens) << " evicted\n"
+              << "    Disk      : " << s.readMBPerToken() << " MB, " << s.readGBps() << " GB/s while reading, "
+              << std::setprecision(2) << s.readLatencyMs() << " ms per expert\n"
+              << "    Time      : " << s.perTokenMs(s.stall_ns) << " ms waiting for experts";
+    if (s.execution_ns) std::cout << ", " << s.perTokenMs(s.execution_ns) << " ms multiplying with them";
+    std::cout << "\n" << std::setprecision(1);
+    if (s.prediction_targets) {
+        std::cout << "    Prefetch  : " << 100.0 * s.predictionRecall() << "% of selected experts predicted, "
+                  << ratio(s.prefetch_issued, s.tokens) << " fetched ahead, " << 100.0 * s.prefetchAccuracy() << "% of them used\n";
+    }
+    std::cout << "    Use       : " << s.distinct_used << " distinct experts, busiest 10% got " << 100.0 * s.top_tenth_share
+              << "% of selections\n    Reuse     :";
+    uint64_t reused = 0;
+    for (uint64_t r : s.reuse) reused += r;
+    for (size_t i = 0; i < s.reuse.size() && reused; ++i) {
+        if (s.reuse[i]) std::cout << " " << (1u << i) << (i + 1 < s.reuse.size() ? "" : "+") << ":" << 100.0 * ratio(s.reuse[i], reused) << "%";
+    }
+    std::cout << " (tokens since last use)\n";
+    if (s.pressure_shrinks || s.growth_refusals) {
+        std::cout << "    Pressure  : gave memory back " << s.pressure_shrinks << " times, did not grow " << s.growth_refusals << " times\n";
+    }
+}
+
+std::string expertsJson(const agr::hydroxl::ExpertCacheStats& s) {
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(4) << "{\"tokens\": " << s.tokens << ", \"hit_rate\": " << s.hitRate()
+      << ", \"hits\": " << s.hits << ", \"late\": " << s.late << ", \"misses\": " << s.misses
+      << ", \"prefetch_hits\": " << s.prefetch_hits << ", \"prefetch_issued\": " << s.prefetch_issued
+      << ", \"prefetch_used\": " << s.prefetch_used << ", \"prefetch_unused\": " << s.prefetch_unused
+      << ", \"prefetch_cancelled\": " << s.prefetch_cancelled << ", \"prediction_recall\": " << s.predictionRecall()
+      << ", \"prefetch_accuracy\": " << s.prefetchAccuracy() << ", \"evictions\": " << s.evictions
+      << ", \"read_mb_per_token\": " << s.readMBPerToken() << ", \"read_gb_per_s\": " << s.readGBps()
+      << ", \"read_latency_ms\": " << s.readLatencyMs() << ", \"stall_ms_per_token\": " << s.perTokenMs(s.stall_ns)
+      << ", \"execution_ms_per_token\": " << s.perTokenMs(s.execution_ns) << ", \"resident_bytes\": " << s.resident_bytes
+      << ", \"budget_bytes\": " << s.budget_bytes << ", \"distinct_used\": " << s.distinct_used
+      << ", \"pressure_shrinks\": " << s.pressure_shrinks << ", \"reuse_tokens_log2\": [";
+    for (size_t i = 0; i < s.reuse.size(); ++i) o << (i ? ", " : "") << s.reuse[i];
+    o << "]}";
+    return o.str();
+}
+
 } // namespace
 
 int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetry& tel) {
@@ -109,7 +211,8 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
              << "{\n"
              << "  \"timestamp\": \"" << tag << "\",\n"
              << "  \"model\": \"" << term::jsonEscape(model_path) << "\",\n"
-             << "  \"prompt\": \"" << term::jsonEscape(prompt) << "\",\n"
+             << "  \"prompt\": \"" << term::jsonEscape(cmd.new_prompts ? "(a different built-in prompt per run)" : prompt) << "\",\n"
+             << "  \"prompt_mode\": \"" << (cmd.new_prompts ? "new" : "repeated") << "\",\n"
              << "  \"n_ctx\": " << n_ctx << ",\n"
              << "  \"max_tokens\": " << max_tokens << ",\n"
              << "  \"warmup_runs\": " << warmup << ",\n"
@@ -159,7 +262,8 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
                       << "  Model   : " << fs::path(model_path).filename().string() << "\n"
                       << "  Device  : " << device_name << "\n"
                       << "  Config  : n_ctx=" << n_ctx << ", max_tokens=" << max_tokens
-                      << ", greedy, warmup=" << warmup << ", runs=" << runs << "\n";
+                      << ", greedy, warmup=" << warmup << ", runs=" << runs
+                      << (cmd.new_prompts ? ", new prompt every run" : ", same prompt every run") << "\n";
         }
 
         fs::path raw_log = log_dir / ("bench_" + bid + "_" + tag + ".log");
@@ -169,10 +273,11 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
         int64_t max_swap_delta = 0;
         std::string last_pressure = "UNKNOWN";
         bool gpu_used_flag = false;
+        agr::hydroxl::ExpertCacheStats experts;
 
         for (int r = 0; r < warmup + runs; ++r) {
             agr::orchestration::InferenceRequest ireq;
-            ireq.prompt = prompt;
+            ireq.prompt = cmd.new_prompts ? newPrompts()[static_cast<size_t>(r) % newPrompts().size()] : prompt;
             ireq.max_new_tokens = max_tokens;
             ireq.temperature = 0.0f;
             ireq.top_p = 1.0f;
@@ -225,6 +330,7 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
                           << " | pressure=" << pressure << "\n";
             }
             if (is_warm) {
+                if (res.transparency.expert_decode.active) accumulate(experts, res.transparency.expert_decode);
                 pp_tps.push_back(res.prompt_tokens_per_second);
                 tg_tps.push_back(res.tokens_per_second);
                 ttfts.push_back(res.ttft_ms);
@@ -266,6 +372,7 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
                  << "      \"prefill_tps_mean\": " << pp_s.mean << ",\n"
                  << "      \"decode_tps_median\": " << tg_s.median << ",\n"
                  << "      \"decode_tps_mean\": " << tg_s.mean << ",\n"
+                 << "      \"decode_tps_harmonic_mean\": " << harmonicMean(tg_tps) << ",\n"
                  << "      \"decode_tps_stddev\": " << tg_s.stddev << ",\n"
                  << "      \"decode_tps_min\": " << tg_s.min << ",\n"
                  << "      \"decode_tps_max\": " << tg_s.max << ",\n"
@@ -274,6 +381,7 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
                  << "      \"peak_rss_bytes\": " << peak_rss << ",\n"
                  << "      \"memory_pressure\": \"" << last_pressure << "\",\n"
                  << "      \"swap_delta_bytes\": " << max_swap_delta << ",\n"
+                 << (experts.active ? "      \"experts\": " + expertsJson(experts) + ",\n" : std::string())
                  << "      \"raw_log\": \"" << term::jsonEscape(raw_log.string()) << "\"\n"
                  << "    }";
 
@@ -283,14 +391,15 @@ int runBenchCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionT
                       << " | gpu_used=" << (gpu_used_flag ? "true" : "false") << "): "
                       << "decode median=" << tg_s.median
                       << " tok/s (mean=" << tg_s.mean << " ± " << tg_s.stddev
-                      << ", min=" << tg_s.min << ", max=" << tg_s.max << ")"
+                      << ", min=" << tg_s.min << ", max=" << tg_s.max << ", harmonic " << harmonicMean(tg_tps) << ")"
                       << " | prefill median=" << pp_s.median << " tok/s"
                       << " | ttft median=" << tt_s.median << " ms"
                       << " | peak RSS=" << term::formatBytes(peak_rss)
                       << " | pressure=" << last_pressure
                       << " | swap_d=" << (static_cast<double>(max_swap_delta) / (1024.0 * 1024.0)) << " MiB"
-                      << term::reset() << "\n"
-                      << "  Raw log: " << raw_log.string() << "\n";
+                      << term::reset() << "\n";
+            if (experts.active) printExperts(experts);
+            std::cout << "  Raw log: " << raw_log.string() << "\n";
         }
     }
 

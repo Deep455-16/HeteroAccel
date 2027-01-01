@@ -6,6 +6,7 @@
 #include "hydroxl/HydroXLModel.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace agr {
@@ -28,8 +29,9 @@ struct MoeRouting {
 
 /// Full MoE FFN (router, top-k experts, optional shared expert) for `count` tokens.
 /// Tokens are grouped by expert so each active expert's weights are streamed once.
-void moe_ffn_batch(const ModelHParams& hp, const TransformerLayerWeights& w, const float* x,
-                   uint32_t count, float* out, MoeRouting* last_routing = nullptr);
+/// Fails only when the model pages its experts and one cannot be read.
+bool moe_ffn_batch(const ModelHParams& hp, const TransformerLayerWeights& w, const float* x,
+                   uint32_t count, float* out, std::string& error, MoeRouting* last_routing = nullptr);
 
 /// Add the shared expert's output to `out`; no-op when the model has none.
 void moe_add_shared_expert(const ModelHParams& hp, const TransformerLayerWeights& w, const float* x,

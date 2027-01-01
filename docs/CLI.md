@@ -44,6 +44,7 @@ Every command below is verified against `apps/hydroxl-cli/src/commands.cpp`.
 | `--n-ctx <N>` | `2048` | Context window length |
 | `--max-tokens <N>` | `256` | Generated token count |
 | `--warmup <N>` | `1` | Warm-up runs excluded from summary statistics |
+| `--new-prompts` | off | Use a different built-in prompt in every run. Repeating one prompt flatters models that page experts from disk, because everything it needs is already in memory |
 | `--runs <N>` | `5` | Measured runs for median/mean/stddev/min/max |
 | `--json` | off | Emit machine-readable JSON |
 | `--help` | — | Show benchmark help |

@@ -2,6 +2,7 @@
 // Phase 17 / Phase 27: Universal model weight loader and dequantizer for HydroXL.
 
 #include "hydroxl/HydroXLModel.h"
+#include "hydroxl/ExpertCache.h"
 #include "hydroxl/ArchRegistry.h"
 #include "hydroxl/HydroXLDequant.h"
 #include "hydroxl/HydroXLOps.h"
@@ -188,16 +189,37 @@ uint64_t HydroXLModel::mappedBytes() const noexcept {
     return n;
 }
 
-void HydroXLModel::enableExpertPaging() noexcept {
+uint64_t HydroXLModel::expertBytes() const noexcept {
+    uint64_t n = 0;
+    for (const auto& w : layers_) n += w.ffn_gate_exps_view.n_bytes + w.ffn_up_exps_view.n_bytes + w.ffn_down_exps_view.n_bytes;
+    return n;
+}
+
+bool HydroXLModel::enableExpertPaging(uint64_t budget_bytes, std::string& error) {
     lmHeadView().prefetchSlice(0);
+    ExpertCache::Layout layout;
+    layout.files = shard_paths_;
+    layout.n_experts = hparams_.n_experts;
     for (auto& w : layers_) {
         for (const QuantTensorView* v : {&w.attn_q_view, &w.attn_k_view, &w.attn_v_view, &w.attn_out_view, &w.gdn_qkv_view,
                                          &w.gdn_gate_view, &w.gdn_ba_view, &w.gdn_out_view, &w.shexp_gate_view,
                                          &w.shexp_up_view, &w.shexp_down_view, &w.ffn_gate_view, &w.ffn_up_view, &w.ffn_down_view}) {
             v->prefetchSlice(0);
         }
-        w.experts_paged = true;
+        for (const QuantTensorView* v : {&w.ffn_gate_exps_view, &w.ffn_up_exps_view, &w.ffn_down_exps_view}) {
+            layout.tensors.push_back({v->file_offset, v->slice_bytes, v->shard});
+        }
     }
+    ExpertCache::Config cfg;
+    cfg.budget_bytes = budget_bytes;
+    auto cache = std::make_unique<ExpertCache>();
+    if (!cache->open(std::move(layout), cfg, error)) return false;
+    expert_cache_ = std::move(cache);
+    for (uint32_t l = 0; l < layers_.size(); ++l) {
+        layers_[l].expert_cache = expert_cache_.get();
+        layers_[l].index = l;
+    }
+    return true;
 }
 
 void HydroXLModel::adviseResidency(bool full_prefetch) const noexcept {
@@ -407,6 +429,8 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
     tok_embd_view_ = QuantTensorView{};
     lm_head_view_  = QuantTensorView{};
     layers_.clear();
+    expert_cache_.reset();
+    shard_paths_.clear();
     mmaps_.clear();
 
     if (!std::filesystem::exists(path)) {
@@ -437,6 +461,7 @@ bool HydroXLModel::load(const std::string& path, bool prefer_quantized_mmap) {
             return false;
         }
         mmaps_.push_back(std::move(region));
+        shard_paths_.push_back(gguf.shardPath(i));
     }
 
     const auto& hp = hparams_;

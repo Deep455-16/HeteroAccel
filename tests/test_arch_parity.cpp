@@ -13,9 +13,11 @@
 
 #include "compat/ModelValidator.h"
 #include "hydroxl/ArchRegistry.h"
+#include "hydroxl/ExpertCache.h"
 #include "hydroxl/HydroXLDequant.h"
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLKVCache.h"
+#include "hydroxl/HydroXLMoE.h"
 #include "hydroxl/HydroXLModel.h"
 #include "hydroxl/HydroXLOps.h"
 #include "orchestration/HydroXLEngineAdapter.h"
@@ -224,13 +226,21 @@ bool reference(const std::string& path, const std::vector<uint32_t>& toks, std::
     return ok;
 }
 
-bool hydroxlLogits(const std::string& path, const std::vector<uint32_t>& toks, uint32_t chunk, std::vector<float>& out) {
+/// cached_experts > 0: read experts through a cache that holds only so many.
+bool hydroxlLogits(const std::string& path, const std::vector<uint32_t>& toks, uint32_t chunk, std::vector<float>& out,
+                   uint32_t cached_experts = 0) {
     HydroXLModel m;
     if (!m.load(path)) {
         std::cerr << "  load failed: " << m.lastError() << "\n";
         return false;
     }
     const auto& hp = m.hparams();
+    if (cached_experts > 0) {
+        std::string err;
+        if (!m.enableExpertPaging(1ull << 30, err)) return false;
+        const uint64_t slot = m.expertCache()->slotBytes();
+        if (!m.enableExpertPaging(cached_experts * slot, err)) return false;
+    }
     HydroXLKVCache kv;
     if (!kv.allocate(hp.kvLayers(), hp.n_kv_heads, CTX, hp.n_head_dim)) return false;
     HydroXLForwardPass fp;
@@ -492,6 +502,28 @@ void testRecurrentState() {
     std::remove(path.c_str());
 }
 
+// A cache far smaller than the model changes where weights come from, never a single logit.
+void testPagedExperts() {
+    size_t ran = 0;
+    for (const auto& c : cases()) {
+        if (!c.experts) continue;
+        const std::string path = "test_arch_parity_paged.gguf";
+        build(c).write(path);
+        for (uint32_t chunk : {1u, 17u}) {
+            std::vector<float> plain, paged;
+            AGR_CHECK(hydroxlLogits(path, prompt(), chunk, plain));
+            AGR_CHECK(hydroxlLogits(path, prompt(), chunk, paged, std::max(2u, c.experts_used)));
+            const bool same = plain == paged;
+            AGR_CHECK(same);
+            if (!same) std::cerr << "  [" << c.label << "] paging changed the logits by " << maxDiff(plain, paged) << "\n";
+            ++ran;
+        }
+        std::remove(path.c_str());
+    }
+    AGR_CHECK(ran >= 10);
+    std::cout << "  " << ran << " runs with paged experts are bit-identical\n";
+}
+
 void testMetal() {
     size_t ran = 0;
     for (const auto& c : cases()) {
@@ -589,7 +621,9 @@ int compareRealModel(const std::string& path, int generate) {
     const auto& hp = m.hparams();
     HydroXLKVCache kv;
     if (!kv.allocate(hp.kvLayers(), hp.n_kv_heads, 512, hp.n_head_dim)) return 1;
-    m.enableExpertPaging();
+    std::string why;
+    const uint64_t budget = ExpertCache::recommendedBudget(m.mappedBytes() - m.expertBytes());
+    if (m.expertBytes() > budget && !m.enableExpertPaging(budget, why)) { std::cerr << why << "\n"; return 1; }
     HydroXLForwardPass fp;
     fp.attach(&m, &kv);
     for (int pass = 1; pass <= 2 && generate > 0; ++pass) {
@@ -641,6 +675,8 @@ int main(int argc, char** argv) {
     testRefusals();
     std::cout << "=== Recurrent state ===\n";
     testRecurrentState();
+    std::cout << "=== Paged experts ===\n";
+    testPagedExperts();
     std::cout << "=== Metal vs CPU ===\n";
     testMetal();
     llama_backend_free();

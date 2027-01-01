@@ -4,6 +4,7 @@
 // prefill (`forwardBatch`) with expert-grouped MoE execution.
 
 #include "hydroxl/HydroXLForwardPass.h"
+#include "hydroxl/ExpertCache.h"
 #include "hydroxl/HydroXLDequant.h"
 #include "hydroxl/HydroXLMoE.h"
 #include "hydroxl/HydroXLOps.h"
@@ -57,6 +58,7 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
         return false;
     }
 
+    if (ExpertCache* c = model_->expertCache()) c->tick(1);
     const Qwen2HParams& hp = model_->hparams();
     if (hp.graph == GraphKind::GATED_DELTA_HYBRID) {
         return delta_graph_.run(&token_id, 1, pos, logits, compute_logits, last_error_);
@@ -215,7 +217,7 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
 
         if (hp.is_moe) {
             MoeRouting routing;
-            moe_ffn_batch(hp, w, normed_.data(), 1, ffn_out_.data(), trace_layer ? &routing : nullptr);
+            if (!moe_ffn_batch(hp, w, normed_.data(), 1, ffn_out_.data(), last_error_, trace_layer ? &routing : nullptr)) return false;
             if (trace_layer) {
                 debug_trace_->recordFloatStage("moe_router_probs", static_cast<int32_t>(l), pos,
                                                "blk." + std::to_string(l) + ".router_probs",
@@ -305,6 +307,7 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
         return false;
     }
 
+    if (ExpertCache* c = model_->expertCache()) c->tick(count);
     const Qwen2HParams& hp = model_->hparams();
     if (hp.graph == GraphKind::GATED_DELTA_HYBRID) {
         return delta_graph_.run(tokens, count, pos_start, logits, compute_logits, last_error_);
@@ -447,7 +450,7 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
 
         if (hp.is_moe) {
             MoeRouting routing;
-            moe_ffn_batch(hp, w, normed_b.data(), count, ffn_out_b.data(), trace_layer ? &routing : nullptr);
+            if (!moe_ffn_batch(hp, w, normed_b.data(), count, ffn_out_b.data(), last_error_, trace_layer ? &routing : nullptr)) return false;
             if (trace_layer) {
                 debug_trace_->recordFloatStage("moe_router_probs", static_cast<int32_t>(l), last_pos,
                                                "blk." + std::to_string(l) + ".router_probs",

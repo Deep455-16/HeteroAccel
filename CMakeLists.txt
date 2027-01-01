@@ -468,6 +468,7 @@ add_library(agr_hydroxl STATIC
     src/hydroxl/ArchRegistry.cpp
     src/hydroxl/GGUFLoader.cpp
     src/hydroxl/GatedDeltaGraph.cpp
+    src/hydroxl/ExpertCache.cpp
     src/hydroxl/HydroXLMoE.cpp
     src/hydroxl/HydroXLDequant.cpp
     src/hydroxl/HydroXLOps.cpp

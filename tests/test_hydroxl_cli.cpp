@@ -46,6 +46,7 @@ void testCommandParsing() {
     auto cv = parseCliArgs({"--version"});
     CHECK(cv.command == "version", "--version sets version");
 
+    CHECK(parseCliArgs({"bench", "--new-prompts"}).new_prompts && !parseCliArgs({"bench"}).new_prompts, "bench --new-prompts");
     auto cb = parseCliArgs({"bench", "--backend", "metal", "--runs", "3", "--warmup", "1", "--json"});
     CHECK(cb.command == "bench" && cb.backend == "metal" && cb.runs == 3 && cb.warmup == 1 && cb.json,
           "bench flags parsed");

@@ -234,7 +234,7 @@ bool GatedDeltaGraph::run(const uint32_t* tokens, uint32_t count, uint32_t pos_s
         }
         residual_add(hidden.data(), out.data(), count * E);
         normAll(w.ffn_norm);
-        moe_ffn_batch(hp, w, normed.data(), count, out.data());
+        if (!moe_ffn_batch(hp, w, normed.data(), count, out.data(), error)) return false;
         residual_add(hidden.data(), out.data(), count * E);
     }
     next_pos_ = pos_start + count;

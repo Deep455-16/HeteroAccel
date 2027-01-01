@@ -1,0 +1,45 @@
+# Expert cache: mixture-of-experts models larger than memory
+
+A mixture-of-experts layer uses only a few of its experts for each token. Qwen3-Coder-Next has
+512 experts in each of 48 layers and uses 10. When all experts do not fit in memory, HydroXL keeps the recently used ones
+in a bounded cache and reads the others from the model file when they are selected.
+
+The cache changes where weights come from, never what is computed. `test_arch_parity` runs every
+mixture-of-experts fixture with a cache far smaller than the model and requires identical logits, bit for bit.
+
+It is used by the CPU backend (`--backend cpu`) when the experts do not fit in the memory the machine
+can spare. Models that fit are not affected.
+
+## Memory
+
+- **Limit:** available memory as the system reports it, minus the weights every token needs, the
+  context and a reserve of 1/8 of RAM, and never more than 62% of RAM. If that leaves almost nothing, a small cache
+  (at most 1/16 of RAM and a third of what is available) is used.
+- **Growth:** in chunks, only as experts are needed, and not while the system reports memory pressure.
+- **Under pressure:** the cache gives back 1/8 (warning) or 1/2 (critical) of its memory and does not
+  grow again for 512 tokens. It never shrinks below one layer's experts.
+- Reads bypass the system's file cache where possible, so an expert is not held in memory twice.
+
+`HYDROXL_EXPERT_CACHE_MB` sets a different limit.
+
+## Which experts stay
+
+The least recently used expert is replaced first. On recorded routing of five different prompts
+(250 tokens each) this missed fewer experts than every frequency-based variant tried.
+
+## Seeing what it does
+
+`hydroxl bench` prints the profile of the decode phase and writes it to the JSON report under `"experts"`.
+
+| Line | Meaning |
+|---|---|
+| Memory | Cache size, its limit, and how many experts are resident |
+| Cache | Selected experts that were in memory, still loading, or read on demand |
+| Disk | Megabytes read per token, throughput while reading, time from request to ready |
+| Time | Inference waiting for experts, and multiplying with them |
+| Use | Distinct experts used, and the share of selections that went to the busiest 10% |
+| Reuse | Tokens since the same expert was last used (`4:` means 4 to 7) |
+| Pressure | Shown only if memory was given back or growth was refused |
+
+Use `hydroxl bench --new-prompts` to measure such models. Repeating one prompt flatters them, because
+everything the prompt needs is already in memory after the first run.

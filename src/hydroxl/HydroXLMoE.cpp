@@ -1,10 +1,12 @@
 // src/hydroxl/HydroXLMoE.cpp
 #include "hydroxl/HydroXLMoE.h"
 
+#include "hydroxl/ExpertCache.h"
 #include "hydroxl/HydroXLDequant.h"
 #include "hydroxl/HydroXLOps.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -19,6 +21,7 @@ namespace {
 
 struct ExpertRun {
     uint32_t expert, first, count;  ///< `count` consecutive (expert, token) pairs starting at `first`
+    ExpertWeights weights;
 };
 
 /// Input vectors prepared once in the integer format their weight type multiplies with.
@@ -43,9 +46,9 @@ public:
         }
     }
 
-    /// out[j] = weight row `row` of `slice` times input vector ids[j], for n <= 4 vectors.
-    void dot(const QuantTensorView& w, uint32_t slice, uint32_t row, const uint32_t* ids, uint32_t n, float* out) const noexcept {
-        const uint8_t* data = w.sliceData(slice) + static_cast<size_t>(row) * w.row_bytes;
+    /// out[j] = row `row` of the matrix at `matrix`, in the format of `w`, times input vector ids[j], for n <= 4 vectors.
+    void dot(const QuantTensorView& w, const uint8_t* matrix, uint32_t row, const uint32_t* ids, uint32_t n, float* out) const noexcept {
+        const uint8_t* data = matrix + static_cast<size_t>(row) * w.row_bytes;
         const bool q8 = quant_supports_q8_dot(w.type), super = quant_uses_q8_k_dot(w.type);
         if (q8 && !(super ? k_.empty() : b_.empty())) {
             const void* acts[4];
@@ -76,7 +79,8 @@ struct ExpertToken {
 /// allocating them anew costs several percent of the decode time.
 struct MoeScratch {
     std::vector<float> router, hidden, y;
-    std::vector<uint32_t> order, tokens, self;
+    std::vector<uint32_t> order, tokens, self, ids;
+    std::vector<ExpertWeights> weights;
     std::vector<ExpertToken> pairs;
     std::vector<ExpertRun> runs;
     Activations in, mid;
@@ -134,8 +138,8 @@ void moe_add_shared_expert(const ModelHParams& hp, const TransformerLayerWeights
     }
 }
 
-void moe_ffn_batch(const ModelHParams& hp, const TransformerLayerWeights& w, const float* x,
-                   uint32_t count, float* out, MoeRouting* last_routing) {
+bool moe_ffn_batch(const ModelHParams& hp, const TransformerLayerWeights& w, const float* x,
+                   uint32_t count, float* out, std::string& error, MoeRouting* last_routing) {
     const uint32_t n_embd = hp.n_embd;
     const uint32_t n_ff   = hp.n_ff_exp;
     const uint32_t k_used = std::min(hp.n_experts_used, hp.n_experts);
@@ -184,7 +188,7 @@ void moe_ffn_batch(const ModelHParams& hp, const TransformerLayerWeights& w, con
     runs.clear();
     tokens.resize(pairs);
     for (uint32_t p = 0; p < pairs; ++p) {
-        if (p == 0 || pair_list[p].expert != pair_list[p - 1].expert) runs.push_back({pair_list[p].expert, p, 0});
+        if (p == 0 || pair_list[p].expert != pair_list[p - 1].expert) runs.push_back({pair_list[p].expert, p, 0, {}});
         ++runs.back().count;
         tokens[p] = pair_list[p].token;
     }
@@ -193,52 +197,72 @@ void moe_ffn_batch(const ModelHParams& hp, const TransformerLayerWeights& w, con
     hidden.resize(static_cast<size_t>(pairs) * n_ff);
     y.resize(static_cast<size_t>(pairs) * n_embd);
 
-    if (w.experts_paged) {
-        // Disk reads overlap here instead of stalling one row at a time inside the loops below.
-        const QuantTensorView* views[3] = {&w.ffn_gate_exps_view, &w.ffn_up_exps_view, &w.ffn_down_exps_view};
-        auto read = [&](uint32_t begin, uint32_t end) {
-            for (uint32_t i = begin; i < end; ++i) views[i % 3]->prefetchSlice(runs[i / 3].expert);
-        };
-        hydroxl_parallel_for(static_cast<uint32_t>(runs.size()) * 3, 1,
-                             [](uint32_t b, uint32_t e, void* p) { (*static_cast<decltype(read)*>(p))(b, e); }, &read);
-    }
-
-    // All rows of all active experts form one parallel loop. Synchronising per matrix instead
-    // costs more than the multiplication itself for small experts.
     const Activations& in = s.in;
+    const Activations& mid = s.mid;
     s.in.prepare(x, count, n_embd, {w.ffn_gate_exps_view.type, w.ffn_up_exps_view.type});
-    parallelRows(static_cast<uint32_t>(runs.size()) * n_ff, [&](uint32_t begin, uint32_t end) {
-        float g[4], u[4];
-        for (uint32_t i = begin; i < end; ++i) {
-            const ExpertRun& run = runs[i / n_ff];
-            const uint32_t r = i % n_ff;
-            for (uint32_t k = 0; k < run.count; k += 4) {
-                const uint32_t n = std::min(4u, run.count - k);
-                in.dot(w.ffn_gate_exps_view, run.expert, r, tokens.data() + run.first + k, n, g);
-                in.dot(w.ffn_up_exps_view, run.expert, r, tokens.data() + run.first + k, n, u);
-                for (uint32_t j = 0; j < n; ++j) {
-                    hidden[static_cast<size_t>(run.first + k + j) * n_ff + r] = g[j] / (1.0f + std::exp(-g[j])) * u[j];
-                }
-            }
-        }
-    });
     auto& self = s.self;
     self.resize(pairs);
     std::iota(self.begin(), self.end(), 0u);
-    const Activations& mid = s.mid;
-    s.mid.prepare(hidden.data(), pairs, n_ff, {w.ffn_down_exps_view.type});
-    parallelRows(static_cast<uint32_t>(runs.size()) * n_embd, [&](uint32_t begin, uint32_t end) {
-        float d[4];
-        for (uint32_t i = begin; i < end; ++i) {
-            const ExpertRun& run = runs[i / n_embd];
-            const uint32_t r = i % n_embd;
-            for (uint32_t k = 0; k < run.count; k += 4) {
-                const uint32_t n = std::min(4u, run.count - k);
-                mid.dot(w.ffn_down_exps_view, run.expert, r, self.data() + run.first + k, n, d);
-                for (uint32_t j = 0; j < n; ++j) y[static_cast<size_t>(run.first + k + j) * n_embd + r] = d[j];
+
+    // All rows of the experts runs[first, last) form one parallel loop. Synchronising per matrix
+    // instead costs more than the multiplication itself for small experts.
+    const auto multiply = [&](uint32_t first, uint32_t last) {
+        const uint32_t n_runs = last - first;
+        const uint32_t pair0 = runs[first].first, n_pairs = runs[last - 1].first + runs[last - 1].count - pair0;
+        parallelRows(n_runs * n_ff, [&, first](uint32_t begin, uint32_t end) {
+            float g[4], u[4];
+            for (uint32_t i = begin; i < end; ++i) {
+                const ExpertRun& run = runs[first + i / n_ff];
+                const uint32_t r = i % n_ff;
+                for (uint32_t k = 0; k < run.count; k += 4) {
+                    const uint32_t n = std::min(4u, run.count - k);
+                    in.dot(w.ffn_gate_exps_view, run.weights.gate, r, tokens.data() + run.first + k, n, g);
+                    in.dot(w.ffn_up_exps_view, run.weights.up, r, tokens.data() + run.first + k, n, u);
+                    for (uint32_t j = 0; j < n; ++j) {
+                        hidden[static_cast<size_t>(run.first + k + j) * n_ff + r] = g[j] / (1.0f + std::exp(-g[j])) * u[j];
+                    }
+                }
             }
+        });
+        s.mid.prepare(hidden.data() + static_cast<size_t>(pair0) * n_ff, n_pairs, n_ff, {w.ffn_down_exps_view.type});
+        parallelRows(n_runs * n_embd, [&, first, pair0](uint32_t begin, uint32_t end) {
+            float d[4];
+            for (uint32_t i = begin; i < end; ++i) {
+                const ExpertRun& run = runs[first + i / n_embd];
+                const uint32_t r = i % n_embd;
+                for (uint32_t k = 0; k < run.count; k += 4) {
+                    const uint32_t n = std::min(4u, run.count - k);
+                    mid.dot(w.ffn_down_exps_view, run.weights.down, r, self.data() + run.first - pair0 + k, n, d);
+                    for (uint32_t j = 0; j < n; ++j) y[static_cast<size_t>(run.first + k + j) * n_embd + r] = d[j];
+                }
+            }
+        });
+    };
+    const uint32_t n_runs = static_cast<uint32_t>(runs.size());
+    if (w.expert_cache) {
+        // A small cache may not hold every expert of a batch at once: work in groups that fit.
+        ExpertCache& cache = *w.expert_cache;
+        const uint32_t group = std::max(1u, cache.capacity() / 2);
+        s.ids.resize(n_runs);
+        s.weights.resize(n_runs);
+        for (uint32_t i = 0; i < n_runs; ++i) s.ids[i] = runs[i].expert;
+        for (uint32_t first = 0; first < n_runs; first += group) {
+            const uint32_t n = std::min(group, n_runs - first);
+            if (!cache.acquire(w.index, s.ids.data() + first, n, s.weights.data() + first, error)) return false;
+            for (uint32_t i = first; i < first + n; ++i) runs[i].weights = s.weights[i];
+            const auto t0 = std::chrono::steady_clock::now();
+            multiply(first, first + n);
+            cache.addExecutionTime(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+            cache.release(w.index, s.ids.data() + first, n);
         }
-    });
+    } else {
+        for (auto& run : runs) {
+            run.weights = {w.ffn_gate_exps_view.sliceData(run.expert), w.ffn_up_exps_view.sliceData(run.expert),
+                           w.ffn_down_exps_view.sliceData(run.expert)};
+        }
+        multiply(0, n_runs);
+    }
     std::fill(out, out + static_cast<size_t>(count) * n_embd, 0.0f);
     for (uint32_t p = 0; p < pairs; ++p) {
         float* dst = out + static_cast<size_t>(tokens[p]) * n_embd;
@@ -246,6 +270,7 @@ void moe_ffn_batch(const ModelHParams& hp, const TransformerLayerWeights& w, con
         for (uint32_t j = 0; j < n_embd; ++j) dst[j] += pair_list[p].weight * src[j];
     }
     moe_add_shared_expert(hp, w, x, count, out);
+    return true;
 }
 
 } // namespace hydroxl

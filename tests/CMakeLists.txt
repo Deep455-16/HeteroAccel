@@ -478,6 +478,10 @@ target_compile_definitions(test_hydroxl_cli PRIVATE
     HYDROXL_GIT_COMMIT="test"
 )
 
+# M18 - Cache for experts of models larger than memory
+agr_add_test(test_expert_cache test_expert_cache.cpp)
+target_link_libraries(test_expert_cache PRIVATE agr_hydroxl)
+
 # M15 - Calculator, formula rendering and loop detection
 agr_add_test(test_math_assist test_math_assist.cpp)
 target_link_libraries(test_math_assist PRIVATE agr_generation)

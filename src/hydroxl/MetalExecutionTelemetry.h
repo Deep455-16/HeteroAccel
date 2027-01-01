@@ -3,6 +3,7 @@
 // CPU/GPU split auditing, fallback tracking, and unified memory breakdown.
 #pragma once
 
+#include "hydroxl/ExpertStats.h"
 #include "hardware/MemoryTelemetry.h"
 
 #include <cstdint>
@@ -68,6 +69,8 @@ struct ExecutionTransparencyReport {
     bool     prefill_batched = false;
     uint32_t prefill_batch_size_used = 1;
     std::vector<std::string> active_quant_formats;
+
+    ExpertCacheStats          expert_prefill, expert_decode;  ///< Inactive unless experts are paged
 
     MetalMemoryBreakdown      metal_memory;
     SystemMemorySnapshot      sys_mem_before;
