@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <map>
 #include <numeric>
 
@@ -205,15 +206,35 @@ kernel void matvec(constant Args& a [[buffer(0)]], device const uchar* w [[buffe
     }
 }
 
-kernel void rmsnorm(constant Args& a [[buffer(0)]], device const float* x [[buffer(1)]], device const float* w [[buffer(2)]],
-                    device float* y [[buffer(3)]], uint t [[threadgroup_position_in_grid]],
-                    ushort lane [[thread_index_in_simdgroup]]) {
-    device const float4* in = (device const float4*)(x + t * a.cols);
-    device float4* out = (device float4*)(y + t * a.cols);
+// Sum over a threadgroup of one value per lane.
+#define GROUP_SIMDS 8
+inline float group_sum(float v, threadgroup float* parts, ushort lane, ushort sg, ushort nsg) {
+    v = simd_sum(v);
+    if (lane == 0) parts[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float s = 0.0f;
-    for (uint i = lane; i < a.cols / 4; i += 32) s += dot(in[i], in[i]);
-    const float k = 1.0f / sqrt(simd_sum(s) / float(a.cols) + a.eps);
-    for (uint i = lane; i < a.cols / 4; i += 32) out[i] = in[i] * k * ((device const float4*)w)[i];
+    for (ushort i = 0; i < nsg; ++i) s += parts[i];
+    return s;
+}
+
+// y = rmsnorm(x) * w0, and for the layers whose experts are guessed (`used` of them) next[d] = rmsnorm(x) * w(1+d)
+kernel void rmsnorm(constant Args& a [[buffer(0)]], device const float* x [[buffer(1)]], device const float4* w0 [[buffer(2)]],
+                    device float* y [[buffer(3)]], device const float4* w1 [[buffer(4)]], device const float4* w2 [[buffer(5)]],
+                    device float* next [[buffer(6)]], threadgroup float* parts [[threadgroup(0)]],
+                    uint t [[threadgroup_position_in_grid]], ushort id [[thread_index_in_threadgroup]],
+                    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                    ushort nsg [[simdgroups_per_threadgroup]]) {
+    const uint n = a.cols / 4, step = nsg * 32, at = t * n;
+    device const float4* in = (device const float4*)x + at;
+    float s = 0.0f;
+    for (uint i = id; i < n; i += step) s += dot(in[i], in[i]);
+    const float k = 1.0f / sqrt(group_sum(s, parts, lane, sg, nsg) / float(a.cols) + a.eps);
+    for (uint i = id; i < n; i += step) {
+        const float4 v = in[i] * k;
+        ((device float4*)y)[at + i] = v * w0[i];
+        if (a.used > 0) ((device float4*)next)[at + i] = v * w1[i];
+        if (a.used > 1) ((device float4*)next)[a.batch * n + at + i] = v * w2[i];
+    }
 }
 
 // ---------------------------------------------------------------- Gated DeltaNet
@@ -403,23 +424,31 @@ kernel void expert_out(constant Args& a [[buffer(0)]], device const Pair* pairs 
     }
 }
 
-// h += experts + sigmoid(gate . x) * shared
-kernel void ffn_add(constant Args& a [[buffer(0)]], device float* h [[buffer(1)]], device const float* experts [[buffer(2)]],
-                    device const float* shared [[buffer(3)]], device const float* gate [[buffer(4)]], device const float* x [[buffer(5)]],
-                    uint t [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    const uint at = t * a.cols / 4;
-    float k = 0.0f;
+// h += experts + sigmoid(gate . x) * shared;  y = rmsnorm(h) * w, the next layer's input
+kernel void ffn_add(constant Args& a [[buffer(0)]], device float* h_ [[buffer(1)]], device const float4* experts [[buffer(2)]],
+                    device const float4* shared [[buffer(3)]], device const float4* gate [[buffer(4)]], device const float4* x [[buffer(5)]],
+                    device const float4* w [[buffer(6)]], device float4* y [[buffer(7)]], threadgroup float* parts [[threadgroup(0)]],
+                    uint t [[threadgroup_position_in_grid]], ushort id [[thread_index_in_threadgroup]],
+                    ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                    ushort nsg [[simdgroups_per_threadgroup]]) {
+    const uint n = a.cols / 4, step = nsg * 32, at = t * n;
+    device float4* h = (device float4*)h_ + at;
+    float k = a.gated ? 1.0f : 0.0f;
     if (a.gated == 2) {
-        for (uint i = lane; i < a.cols / 4; i += 32) k += dot(((device const float4*)gate)[i], ((device const float4*)x)[at + i]);
-        k = sigmoid_(simd_sum(k));
-    } else if (a.gated == 1) {
-        k = 1.0f;
+        float s = 0.0f;
+        for (uint i = id; i < n; i += step) s += dot(gate[i], x[at + i]);
+        k = sigmoid_(group_sum(s, parts, lane, sg, nsg));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint i = lane; i < a.cols / 4; i += 32) {
-        float4 v = ((device const float4*)experts)[at + i];
-        if (a.gated) v += k * ((device const float4*)shared)[at + i];
-        ((device float4*)h)[at + i] += v;
+    float s = 0.0f;
+    for (uint i = id; i < n; i += step) {
+        float4 v = h[i] + experts[at + i];
+        if (a.gated) v += k * shared[at + i];
+        h[i] = v;
+        s += dot(v, v);
     }
+    const float r = 1.0f / sqrt(group_sum(s, parts, lane, sg, nsg) / float(a.cols) + a.eps);
+    for (uint i = id; i < n; i += step) y[at + i] = h[i] * r * w[i];
 }
 
 // ---------------------------------------------------------------- Signalling with the CPU
@@ -531,9 +560,9 @@ struct GatedDeltaMetal::Impl {
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> held;  ///< Pinned experts by layer
 
     // Regions of `work` (GPU only) and `shared` (also used by the CPU)
-    NSUInteger w_x = 0, w_x2 = 0, w_xn = 0, w_a = 0, w_b = 0, w_c = 0, w_d = 0, w_e = 0, w_router = 0, w_next = 0, w_hidden = 0,
-               w_moe = 0, w_sh = 0, w_shh = 0, w_score = 0;
-    NSUInteger s_h = 0, s_rot = 0, s_logits = 0, s_scores = 0, s_pairs = 0, s_shpair = 0;
+    NSUInteger w_h = 0, w_x = 0, w_x2 = 0, w_xn = 0, w_a = 0, w_b = 0, w_c = 0, w_d = 0, w_e = 0, w_router = 0, w_next = 0, w_hidden = 0,
+               w_moe = 0, w_sh = 0, w_shh = 0, w_score = 0, w_logits = 0;
+    NSUInteger s_in = 0, s_rot = 0, s_logits = 0, s_scores = 0, s_pairs = 0, s_shpair = 0;
     NSUInteger scores_stride = 0, pairs_stride = 0;
     uint32_t max_seq = 0, next_pos = 0, serial = 0, predict_width = 0;
     bool signalling = false, can_signal = false;
@@ -543,6 +572,8 @@ struct GatedDeltaMetal::Impl {
     std::vector<ExpertWeights> got;
 
     ~Impl() {
+        if (ahead.valid()) ahead.wait();
+        settle();
         if (cache) cache->setChunkHooks(nullptr, nullptr);
     }
 
@@ -570,6 +601,15 @@ struct GatedDeltaMetal::Impl {
         if (data) std::memcpy(static_cast<uint8_t*>(weights.contents) + weights_used, data, bytes);
         weights_used += (bytes + 255) / 256 * 256;
         return r;
+    }
+    /// The values as 16-bit floats if none of them changes, as is the case for weights trained in BF16.
+    static std::vector<__fp16> exactHalf(const std::vector<float>& v) {
+        std::vector<__fp16> h(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            h[i] = static_cast<__fp16>(v[i]);
+            if (static_cast<float>(h[i]) != v[i]) return {};
+        }
+        return h;
     }
     Ref place(const std::vector<float>& v) { return place(v.data(), v.size() * sizeof(float)); }
 
@@ -600,7 +640,6 @@ struct GatedDeltaMetal::Impl {
         p.cb = [queue commandBuffer];
         p.enc = [p.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         if (!residency) for (const auto& c : arena) [p.enc useResource:c.buf usage:MTLResourceUsageRead];
-        ++st.command_buffers;
         return p;
     }
     static void barrier(Pass& p) { [p.enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
@@ -637,13 +676,18 @@ struct GatedDeltaMetal::Impl {
         bind(p, {w.at, x, y});
         groups(p, rowGroups(w.rows), batch, 1, 4);
     }
-    void norm(Pass& p, Ref x, Ref w, Ref y, uint32_t batch) {
+    /// Threadgroup size for kernels that reduce over an embedding.
+    NSUInteger wideGroup() const { return std::min<NSUInteger>(8, std::max<NSUInteger>(1, hp.n_embd / 128)); }
+    void norm(Pass& p, Ref x, Ref w, Ref y, uint32_t batch, uint32_t guesses = 0, Ref w1 = {}, Ref w2 = {}, Ref next = {}) {
         Args a;
         a.cols = hp.n_embd;
         a.eps = hp.rms_norm_eps;
+        a.batch = batch;
+        a.used = guesses;
         start(p, "rmsnorm", a);
-        bind(p, {x, w, y});
-        groups(p, batch, 1, 1);
+        bind(p, {x, w, y, guesses > 0 ? w1 : w, guesses > 1 ? w2 : w, guesses > 0 ? next : y});
+        [p.enc setThreadgroupMemoryLength:32 atIndex:0];
+        groups(p, batch, 1, 1, wideGroup());
     }
 
     /// How many of the following layers' experts are guessed during layer l.
@@ -654,6 +698,12 @@ struct GatedDeltaMetal::Impl {
     void encodeFront(Pass& p, uint32_t l, uint32_t T, uint32_t pos);
     void encodeBack(Pass& p, uint32_t l, uint32_t T);
     void encodeHead(Pass& p, uint32_t T);
+    void shareLogits(Pass& p, const char* kernel) {
+        [p.enc setComputePipelineState:pipe(kernel)];
+        bind(p, {W(w_logits), S(s_logits)}, 0);
+        threads(p, hp.vocab_size, 1, 1, 256);
+        ++p.dispatches;
+    }
 
     // ------------------------------------------------------------ CPU side
 
@@ -669,6 +719,7 @@ struct GatedDeltaMetal::Impl {
     }
     bool finish(Pass& p, std::string& error) {
         [p.cb waitUntilCompleted];
+        ++st.command_buffers;
         st.gpu_ms += (p.cb.GPUEndTime - p.cb.GPUStartTime) * 1000.0;
         st.dispatches += p.dispatches;
         if (p.cb.status == MTLCommandBufferStatusCompleted) return true;
@@ -677,6 +728,19 @@ struct GatedDeltaMetal::Impl {
     }
     bool runSplit(uint32_t T, uint32_t pos, bool logits, std::string& error);
     bool runSignalled(uint32_t pos, bool logits, std::string& error);
+    /// A token's command buffer, encoded before the token is known.
+    struct Token {
+        Pass pass;
+        uint32_t pos = 0, first = 0;
+        bool logits = false;
+        double encode_ms = 0;
+    };
+    Token encodeToken(uint32_t pos, bool logits);
+    bool await(const Pass& p, uint32_t value);
+    void settle();
+    Token token;
+    Pass running;                         ///< Committed and answered, perhaps not yet completed
+    std::future<Token> ahead;             ///< Encoding the next token while this one runs
     bool run(const uint32_t* tokens, uint32_t count, uint32_t pos, std::vector<float>& logits, bool want, std::string& error);
     uint32_t tile() const {
         // Experts of one layer are pinned together.
@@ -764,6 +828,7 @@ bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget,
     NSUInteger n = 0;
     const size_t F = sizeof(float);
     const size_t wide = std::max(channels, 2 * qd);
+    w_h = take(n, T * E * F);
     w_x = take(n, T * E * F); w_x2 = take(n, T * E * F); w_xn = take(n, kAhead * T * E * F);
     w_a = take(n, T * wide * F); w_b = take(n, T * std::max(vd, std::max(qd, kvd)) * F); w_c = take(n, T * std::max(2 * hp.gdn_v_heads, kvd) * F);
     w_d = take(n, T * wide * F); w_e = take(n, T * std::max(vd, qd) * F);
@@ -771,9 +836,10 @@ bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget,
     w_hidden = take(n, size_t(T) * K * hp.n_ff_exp * F); w_moe = take(n, T * E * F);
     w_shh = take(n, T * std::max(1u, hp.n_ff_shexp) * F); w_sh = take(n, T * E * F);
     w_score = take(n, size_t(T) * hp.n_heads * max_seq * F);
+    w_logits = take(n, size_t(hp.vocab_size) * F);
     work = [dev newBufferWithLength:n options:MTLResourceStorageModePrivate];
     n = 0;
-    s_h = take(n, T * E * F); s_rot = take(n, size_t(T) * hp.n_rope_dim * F); s_logits = take(n, size_t(hp.vocab_size) * F);
+    s_in = take(n, T * E * F); s_rot = take(n, size_t(T) * hp.n_rope_dim * F); s_logits = take(n, size_t(hp.vocab_size) * F);
     scores_stride = size_t(T) * N * (1 + kAhead) * F;
     pairs_stride = (size_t(T) * K * sizeof(Pair) + 255) / 256 * 256;
     s_scores = take(n, scores_stride * hp.n_layers); s_pairs = take(n, pairs_stride * hp.n_layers);
@@ -810,7 +876,11 @@ bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget,
             L.keys = {state, s1[l]};
             L.values = {state, s2[l]};
         }
-        L.router = placeWeight(w.ffn_gate_inp, {}, N, E);
+        if (const auto half = exactHalf(w.ffn_gate_inp); !half.empty()) {
+            L.router = {place(half.data(), half.size() * 2), N, E, uint64_t(E) * 2, GGMLType::F16};
+        } else {
+            L.router = placeWeight(w.ffn_gate_inp, {}, N, E);
+        }
         if (!w.router_q8.empty()) {
             L.router_q8 = {place(w.router_q8.data(), w.router_q8.size()), N, E, uint64_t(E) / 32 * 34, GGMLType::Q8_0};
         }
@@ -859,6 +929,7 @@ bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget,
         [this](const ExpertCache::Chunk& c) {
             const auto it = std::find_if(arena.begin(), arena.end(), [&](const ArenaChunk& a) { return a.number == c.id; });
             if (it == arena.end()) return;
+            settle();
             if (@available(macOS 15.0, *)) {
                 if (residency) {
                     [(id<MTLResidencySet>)residency removeAllocation:it->buf];
@@ -985,17 +1056,23 @@ void GatedDeltaMetal::Impl::encodeAttention(Pass& p, const Layer& L, uint32_t T,
 /// Up to the router's scores, and a guess at the next layer's.
 void GatedDeltaMetal::Impl::encodeFront(Pass& p, uint32_t l, uint32_t T, uint32_t pos) {
     const Layer& L = layers[l];
-    norm(p, S(s_h), L.attn_norm, W(w_x), T);
-    barrier(p);
+    if (l == 0) {  // later layers get their input from ffn_add
+        // The CPU may write the next input while this command buffer is still retiring, so the GPU only reads it.
+        norm(p, S(s_in), L.attn_norm, W(w_x), T);
+        [p.enc setComputePipelineState:pipe("copy")];
+        bind(p, {S(s_in), W(w_h)}, 0);
+        threads(p, NSUInteger(T) * hp.n_embd, 1, 1, 256);
+        ++p.dispatches;
+        barrier(p);
+    }
     if (hp.isRecurrentLayer(l)) encodeDelta(p, L, T);
     else encodeAttention(p, L, T, pos);
     barrier(p);
-    mul(p, L.out, W(w_e), S(s_h), T, true);
+    mul(p, L.out, W(w_e), W(w_h), T, true);
     barrier(p);
     const uint32_t guesses = guessed(l);
     const NSUInteger x_step = NSUInteger(T) * hp.n_embd * sizeof(float), r_step = NSUInteger(T) * hp.n_experts * sizeof(float);
-    norm(p, S(s_h), L.ffn_norm, W(w_x2), T);
-    for (uint32_t d = 0; d < guesses; ++d) norm(p, S(s_h), layers[l + 1 + d].ffn_norm, W(w_xn + d * x_step), T);
+    norm(p, W(w_h), L.ffn_norm, W(w_x2), T, guesses, guesses > 0 ? layers[l + 1].ffn_norm : Ref{}, guesses > 1 ? layers[l + 2].ffn_norm : Ref{}, W(w_xn));
     barrier(p);
     mul(p, L.router, W(w_x2), W(w_router), T);
     for (uint32_t d = 0; d < guesses; ++d) mul(p, layers[l + 1 + d].router_q8, W(w_xn + d * x_step), W(w_next + d * r_step), T);
@@ -1046,17 +1123,19 @@ void GatedDeltaMetal::Impl::encodeBack(Pass& p, uint32_t l, uint32_t T) {
     barrier(p);
     Args f;
     f.cols = hp.n_embd;
+    f.eps = hp.rms_norm_eps;
     f.gated = hp.n_ff_shexp ? (hp.shexp_gated ? 2 : 1) : 0;
     start(p, "ffn_add", f);
-    bind(p, {S(s_h), W(w_moe), W(w_sh), f.gated == 2 ? L.shexp_gate_inp : S(s_h), W(w_x2)});
-    groups(p, T, 1, 1);
+    bind(p, {W(w_h), W(w_moe), W(w_sh), f.gated == 2 ? L.shexp_gate_inp : W(w_h), W(w_x2),
+             l + 1 < hp.n_layers ? layers[l + 1].attn_norm : output_norm, W(w_x)});
+    [p.enc setThreadgroupMemoryLength:32 atIndex:0];
+    groups(p, T, 1, 1, wideGroup());
     barrier(p);
 }
 
 void GatedDeltaMetal::Impl::encodeHead(Pass& p, uint32_t T) {
-    norm(p, S(s_h + size_t(T - 1) * hp.n_embd * sizeof(float)), output_norm, W(w_x), 1);
+    mul(p, head, W(w_x + size_t(T - 1) * hp.n_embd * sizeof(float)), W(w_logits), 1);  // ffn_add normalised it
     barrier(p);
-    mul(p, head, W(w_x), S(s_logits), 1);
 }
 
 // ---------------------------------------------------------------- CPU side
@@ -1158,6 +1237,7 @@ bool GatedDeltaMetal::Impl::runSplit(uint32_t T, uint32_t pos, bool logits, std:
             }
         } else if (logits) {
             encodeHead(p, T);
+            shareLogits(p, "copy");
         }
         [p.enc endEncoding];
         st.encode_ms += msSince(t0);
@@ -1169,76 +1249,136 @@ bool GatedDeltaMetal::Impl::runSplit(uint32_t T, uint32_t pos, bool logits, std:
     return true;
 }
 
-/// One command buffer for a whole token; see the header.
-bool GatedDeltaMetal::Impl::runSignalled(uint32_t pos, bool logits, std::string& error) {
-    cache->allowGrowth(false);  // the running command buffer would not know new chunks
-    const uint32_t N = hp.n_experts, first = serial + 1;
-    auto* box = reinterpret_cast<std::atomic<uint32_t>*>(mail.contents);
+/// One command buffer for a whole token; see the header. Nothing in it depends on the token itself.
+GatedDeltaMetal::Impl::Token GatedDeltaMetal::Impl::encodeToken(uint32_t pos, bool logits) {
     const auto t0 = Clock::now();
-    Pass p = begin();
-    for (uint32_t l = 0; l < hp.n_layers; ++l) {
-        encodeFront(p, l, 1, pos);
-        [p.enc setComputePipelineState:pipe("share")];
-        bind(p, {W(w_router), S(s_scores + l * scores_stride)}, 0);
-        threads(p, N, 1, 1, 256);
-        if (const uint32_t g = guessed(l)) {
-            bind(p, {W(w_next), S(s_scores + l * scores_stride + size_t(N) * sizeof(float))}, 0);
-            threads(p, N * g, 1, 1, 256);
-            ++p.dispatches;
-        }
+    const uint32_t N = hp.n_experts;
+    Token k;
+    k.pos = pos;
+    k.logits = logits;
+    k.first = serial + 1;
+    k.pass = begin();
+    Pass& p = k.pass;
+    const auto signal = [&](bool wait) {
         barrier(p);
         const uint32_t v[2] = {++serial, kWaitLoops};
         [p.enc setComputePipelineState:pipe("signal")];
         [p.enc setBuffer:mail offset:0 atIndex:0];
         [p.enc setBytes:v length:4 atIndex:1];
         threads(p, 1, 1, 1, 1);
+        ++p.dispatches;
         barrier(p);
+        if (!wait) return;
         [p.enc setComputePipelineState:pipe("wait")];
-        [p.enc setBuffer:mail offset:0 atIndex:0];
         [p.enc setBytes:v length:8 atIndex:1];
         threads(p, 1, 1, 1, 1);
-        p.dispatches += 3;
+        ++p.dispatches;
         barrier(p);
+    };
+    for (uint32_t l = 0; l < hp.n_layers; ++l) {
+        encodeFront(p, l, 1, pos);
+        [p.enc setComputePipelineState:pipe("share")];
+        bind(p, {W(w_router), S(s_scores + l * scores_stride)}, 0);
+        threads(p, N, 1, 1, 256);
+        ++p.dispatches;
+        if (const uint32_t g = guessed(l)) {
+            bind(p, {W(w_next), S(s_scores + l * scores_stride + size_t(N) * sizeof(float))}, 0);
+            threads(p, N * g, 1, 1, 256);
+            ++p.dispatches;
+        }
+        signal(true);
         encodeBack(p, l, 1);
     }
-    if (logits) encodeHead(p, 1);
+    if (logits) {
+        encodeHead(p, 1);
+        shareLogits(p, "share");
+    }
+    signal(false);
     [p.enc endEncoding];
-    st.encode_ms += msSince(t0);
-    [p.cb commit];
+    k.encode_ms = msSince(t0);
+    return k;
+}
+
+/// Waits until the GPU has reached `value`.
+bool GatedDeltaMetal::Impl::await(const Pass& p, uint32_t value) {
+    auto* box = reinterpret_cast<std::atomic<uint32_t>*>(mail.contents);
+    Clock::time_point since;
+    for (uint32_t spins = 1; box[0].load(std::memory_order_acquire) < value; ++spins) {
+        spinPause();
+        if (spins == 1024) since = Clock::now();
+        if (spins > 1024 && spins % 1024 == 0 && (p.cb.status >= MTLCommandBufferStatusCompleted || msSince(since) > kCpuWaitMs)) {
+            return box[0].load(std::memory_order_acquire) >= value;
+        }
+    }
+    return true;
+}
+
+bool GatedDeltaMetal::Impl::runSignalled(uint32_t pos, bool logits, std::string& error) {
+    cache->allowGrowth(false);  // the running command buffer would not know new chunks
+    auto* box = reinterpret_cast<std::atomic<uint32_t>*>(mail.contents);
+    if (ahead.valid()) {
+        token = ahead.get();
+        if (token.pos != pos || token.logits != logits) token = Token{};
+    }
+    if (!token.pass.cb) {
+        token = encodeToken(pos, logits);
+        st.encode_ms += token.encode_ms;  // otherwise it happened while the GPU was busy
+    }
+    Token now = std::move(token);
+    token = Token{};
+    ++st.command_buffers;
+    st.dispatches += now.pass.dispatches;
+    [now.pass.cb commit];
+    if (logits && pos + 1 < max_seq) {
+        ahead = std::async(std::launch::async, [this, pos] {
+            @autoreleasepool {
+                return encodeToken(pos + 1, true);
+            }
+        });
+    }
 
     bool ok = true;
     for (uint32_t l = 0; l < hp.n_layers && ok; ++l) {
-        uint32_t spins = 0;
-        Clock::time_point since;
-        while (box[0].load(std::memory_order_acquire) < first + l) {
-            spinPause();
-            if (++spins == 1024) since = Clock::now();
-            if (spins > 1024 && spins % 1024 == 0 && (p.cb.status >= MTLCommandBufferStatusCompleted || msSince(since) > kCpuWaitMs)) {
-                ok = false;
-                break;
-            }
-        }
-        ok = ok && serve(l, 1, error);
+        ok = await(now.pass, now.first + l) && serve(l, 1, error);
         // After a failure every remaining wait has to end as well.
-        box[32].store(ok ? first + l : kGiveUp, std::memory_order_release);
+        box[32].store(ok ? now.first + l : kGiveUp, std::memory_order_release);
     }
-    const bool done = finish(p, error);
-    releaseHeld();
-    if (!ok) {
-        box[32].store(serial, std::memory_order_release);
-        if (error.empty()) error = "The GPU stopped answering";
-        return false;
-    }
-    if (box[64].load(std::memory_order_acquire) >= first) {
+    ok = ok && await(now.pass, now.first + hp.n_layers);
+    if (ok && box[64].load(std::memory_order_acquire) >= now.first) {
+        ok = false;
         error = "The GPU gave up waiting for expert weights";
-        return false;
     }
-    return done;
+    if (ok) {
+        // All results are in shared memory; the command buffer itself completes in a moment.
+        if (running.cb) st.gpu_ms += (running.cb.GPUEndTime - running.cb.GPUStartTime) * 1000.0;
+        running = now.pass;
+        releaseHeld();
+        return true;
+    }
+    [now.pass.cb waitUntilCompleted];
+    if (ahead.valid()) ahead.get();
+    releaseHeld();
+    box[32].store(serial, std::memory_order_release);
+    if (now.pass.cb.status == MTLCommandBufferStatusError) {
+        error = std::string("The GPU reported an error: ") + now.pass.cb.error.localizedDescription.UTF8String;
+    } else if (error.empty()) {
+        error = "The GPU stopped answering";
+    }
+    return false;
+}
+
+/// Waits for the last signalled token to leave the GPU entirely.
+void GatedDeltaMetal::Impl::settle() {
+    if (!running.cb) return;
+    [running.cb waitUntilCompleted];
+    st.gpu_ms += (running.cb.GPUEndTime - running.cb.GPUStartTime) * 1000.0;
+    running = Pass{};
 }
 
 bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t pos, std::vector<float>& logits, bool want,
                                 std::string& error) {
     if (pos == 0) {
+        settle();
         std::memset(state.contents, 0, state.length);
         next_pos = 0;
     }
@@ -1257,7 +1397,7 @@ bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t
         const uint32_t T = std::min(tile(), count - done);
         const bool last = done + T == count;
         for (uint32_t t = 0; t < T; ++t) {
-            if (!model->embedToken(tokens[done + t], reinterpret_cast<float*>(base + s_h) + size_t(t) * E)) {
+            if (!model->embedToken(tokens[done + t], reinterpret_cast<float*>(base + s_in) + size_t(t) * E)) {
                 error = "Invalid token_id=" + std::to_string(tokens[done + t]);
                 return false;
             }
@@ -1278,6 +1418,10 @@ bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t
                 cache->allowGrowth(true);
                 (void)cache->reserve(2 * per_token);
                 whole = cache->residentCapacity() >= std::min(3 * per_token, hp.n_layers * hp.n_experts);
+            }
+            if (!whole) {
+                if (ahead.valid()) token = ahead.get();  // kept: it may still fit the next token
+                settle();
             }
             if (!(whole ? runSignalled(pos + done, want && last, error) : runSplit(T, pos + done, want && last, error))) {
                 releaseHeld();

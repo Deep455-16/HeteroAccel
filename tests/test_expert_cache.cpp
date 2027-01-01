@@ -211,6 +211,26 @@ void testUselessPrefetchingStops(const Fixture& f) {
     AGR_CHECK(c.stats().prefetch_issued == issued);
 }
 
+/// Few right guesses are still worth it when the wrong ones cost nothing the layers were waiting for.
+void testInaccuratePrefetchingStaysWhenItHelps(const Fixture& f) {
+    ExpertCache c;
+    std::string err;
+    AGR_CHECK(c.open(f.layout, config(f, 32), err));
+    bool ok = true;
+    for (uint32_t step = 0; step < 300; ++step) {
+        const uint32_t l = step % LAYERS, real = (step / LAYERS) % 20;  // 80 experts in turn: 32 slots always miss
+        std::vector<uint32_t> guess = {real};
+        for (uint32_t w = 0; w < 3; ++w) guess.push_back(20 + (step * 3 + w) % 20);
+        if (c.prefetchWorthwhile()) c.prefetch(l, guess.data(), 4);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ok &= use(c, f, l, {real});
+        c.tick(1);
+    }
+    const auto s = c.stats();
+    AGR_CHECK(ok && c.prefetchWorthwhile());
+    AGR_CHECK(s.prefetch_used * 2 < s.prefetch_issued && s.prefetch_hits > 200);
+}
+
 /// Once everything selected fits, guesses must stop displacing it; when it no longer fits, they resume.
 void testPrefetchingFollowsNeed(const Fixture& f) {
     ExpertCache c;
@@ -339,6 +359,7 @@ int main() {
     std::printf("=== Prefetching ===\n");
     testPrefetch(f);
     testUselessPrefetchingStops(f);
+    testInaccuratePrefetchingStaysWhenItHelps(f);
     testPrefetchingFollowsNeed(f);
     std::printf("=== Memory pressure ===\n");
     testMemoryPressure(f);

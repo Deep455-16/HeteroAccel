@@ -1272,6 +1272,68 @@ inline int32_t dot_i8_32_x86(const int8_t* a, const int8_t* b) noexcept {
 }
 #endif
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+/// dot_legacy_q8 for a token count fixed at compile time, which keeps every accumulator in a register.
+template <GGMLType T, uint32_t N>
+void dot_legacy_neon(const uint8_t* src, const void* const* acts, uint32_t nb, float* out) noexcept {
+    constexpr bool kMin  = T == GGMLType::Q4_1 || T == GGMLType::Q5_1;
+    constexpr bool kFive = T == GGMLType::Q5_0 || T == GGMLType::Q5_1;
+    constexpr bool kByte = T == GGMLType::Q8_0;
+    constexpr uint32_t kHead  = kMin ? 4u : 2u;
+    constexpr uint32_t kBytes = kHead + (kFive ? 4u : 0u) + (kByte ? 32u : 16u);
+    constexpr int kOffset = T == GGMLType::Q5_0 ? 16 : T == GGMLType::Q4_0 ? 8 : 0;
+    static const uint8_t kBits[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    static const uint8_t kSpread[32] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                                        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3};
+    const uint8x16_t low = vdupq_n_u8(0x0F), sixteen = vdupq_n_u8(0x10), bits = vld1q_u8(kBits);
+    const uint8x16_t spread0 = vld1q_u8(kSpread), spread1 = vld1q_u8(kSpread + 16);
+    const int8x16_t off = vdupq_n_s8(kOffset);
+    const BlockQ8_0* y[N];
+    // Even and odd blocks accumulate separately, so consecutive blocks do not wait for each other.
+    float32x4_t even[N], odd[N];
+    float even_min[N], odd_min[N];
+    for (uint32_t t = 0; t < N; ++t) {
+        y[t] = static_cast<const BlockQ8_0*>(acts[t]);
+        even[t] = odd[t] = vdupq_n_f32(0.0f);
+        even_min[t] = odd_min[t] = 0.0f;
+    }
+    const auto block = [&](uint32_t b, float32x4_t* acc, float* mins) {
+        const uint8_t* blk = src + static_cast<size_t>(b) * kBytes;
+        uint16_t head[4] = {};
+        std::memcpy(head, blk, kHead);
+        const float32x4_t dm = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(head)));
+        const float d = vgetq_lane_f32(dm, 0), m = vgetq_lane_f32(dm, 1);
+        const uint8x16_t q = vld1q_u8(blk + kBytes - 16);
+        uint8x16_t lo = kByte ? vld1q_u8(blk + kHead) : vandq_u8(q, low), hi = kByte ? q : vshrq_n_u8(q, 4);
+        if (kFive) {
+            uint32_t h;
+            std::memcpy(&h, blk + kHead, 4);
+            const uint8x16_t high = vreinterpretq_u8_u32(vdupq_n_u32(h));
+            lo = vorrq_u8(lo, vandq_u8(vtstq_u8(vqtbl1q_u8(high, spread0), bits), sixteen));
+            hi = vorrq_u8(hi, vandq_u8(vtstq_u8(vqtbl1q_u8(high, spread1), bits), sixteen));
+        }
+        int8x16_t w0 = vreinterpretq_s8_u8(lo), w1 = vreinterpretq_s8_u8(hi);
+        if (kOffset != 0) {
+            w0 = vsubq_s8(w0, off);
+            w1 = vsubq_s8(w1, off);
+        }
+        for (uint32_t t = 0; t < N; ++t) {
+            const BlockQ8_0& a = y[t][b];
+            const int32x4_t s = dot_i8x16_acc(dot_i8x16_acc(vdupq_n_s32(0), w0, vld1q_s8(a.qs)), w1, vld1q_s8(a.qs + 16));
+            acc[t] = vmlaq_n_f32(acc[t], vcvtq_f32_s32(s), d * a.d);
+            if (kMin) mins[t] += m * a.d * static_cast<float>(a.sum);
+        }
+    };
+    uint32_t b = 0;
+    for (; b + 1 < nb; b += 2) {
+        block(b, even, even_min);
+        block(b + 1, odd, odd_min);
+    }
+    if (b < nb) block(b, even, even_min);
+    for (uint32_t t = 0; t < N; ++t) out[t] = vaddvq_f32(vaddq_f32(even[t], odd[t])) + even_min[t] + odd_min[t];
+}
+#endif
+
 /// Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 against Q8_0 activations. With w = d*q + m the block dot product is
 /// d*yd*sum(q*y) + m*yd*sum(y), so the weights never have to be expanded to floats.
 template <GGMLType T>
@@ -1283,40 +1345,13 @@ void dot_legacy_q8(const uint8_t* src, const void* const* acts, uint32_t n_tok, 
     constexpr uint32_t kBytes = kHead + (kFive ? 4u : 0u) + (kByte ? 32u : 16u);
     constexpr int kOffset = T == GGMLType::Q5_0 ? 16 : T == GGMLType::Q4_0 ? 8 : 0;
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-    const uint8x16_t low = vdupq_n_u8(0x0F);
-    static const uint8_t kBits[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-    const uint8x16_t bits = vld1q_u8(kBits);
-    // Two accumulators per token, so consecutive blocks do not wait for each other.
-    float32x4_t acc[4][2];
-    float mins[4][2] = {};
-    for (uint32_t t = 0; t < n_tok; ++t) acc[t][0] = acc[t][1] = vdupq_n_f32(0.0f);
-    for (uint32_t b = 0; b < nb; ++b) {
-        const uint8_t* blk = src + static_cast<size_t>(b) * kBytes;
-        uint16_t head[4] = {};
-        std::memcpy(head, blk, kHead);
-        const float32x4_t dm = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(head)));
-        const float d = vgetq_lane_f32(dm, 0), m = vgetq_lane_f32(dm, 1);
-        const uint8x16_t q = vld1q_u8(blk + kBytes - 16);
-        uint8x16_t lo = kByte ? vld1q_u8(blk + kHead) : vandq_u8(q, low), hi = kByte ? q : vshrq_n_u8(q, 4);
-        if (kFive) {
-            const uint8_t* h = blk + kHead;
-            const uint8x16_t h0 = vcombine_u8(vdup_n_u8(h[0]), vdup_n_u8(h[1]));
-            const uint8x16_t h1 = vcombine_u8(vdup_n_u8(h[2]), vdup_n_u8(h[3]));
-            const uint8x16_t sixteen = vdupq_n_u8(0x10);
-            lo = vorrq_u8(lo, vandq_u8(vtstq_u8(h0, bits), sixteen));
-            hi = vorrq_u8(hi, vandq_u8(vtstq_u8(h1, bits), sixteen));
-        }
-        const int8x16_t off = vdupq_n_s8(kOffset);
-        const int8x16_t w0 = vsubq_s8(vreinterpretq_s8_u8(lo), off);
-        const int8x16_t w1 = vsubq_s8(vreinterpretq_s8_u8(hi), off);
-        for (uint32_t t = 0; t < n_tok; ++t) {
-            const auto* y = static_cast<const BlockQ8_0*>(acts[t]) + b;
-            const int32x4_t s = dot_i8x16_acc(dot_i8x16_acc(vdupq_n_s32(0), w0, vld1q_s8(y->qs)), w1, vld1q_s8(y->qs + 16));
-            acc[t][b & 1u] = vmlaq_n_f32(acc[t][b & 1u], vcvtq_f32_s32(s), d * y->d);
-            if (kMin) mins[t][b & 1u] += m * y->d * static_cast<float>(y->sum);
-        }
+    (void)kHead; (void)kBytes; (void)kOffset;
+    switch (n_tok) {
+        case 1: dot_legacy_neon<T, 1>(src, acts, nb, out); return;
+        case 2: dot_legacy_neon<T, 2>(src, acts, nb, out); return;
+        case 3: dot_legacy_neon<T, 3>(src, acts, nb, out); return;
+        default: dot_legacy_neon<T, 4>(src, acts, nb, out); return;
     }
-    for (uint32_t t = 0; t < n_tok; ++t) out[t] = vaddvq_f32(vaddq_f32(acc[t][0], acc[t][1])) + mins[t][0] + mins[t][1];
 #else
     for (uint32_t t = 0; t < n_tok; ++t) out[t] = 0.0f;
     for (uint32_t b = 0; b < nb; ++b) {

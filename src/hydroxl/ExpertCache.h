@@ -89,9 +89,10 @@ public:
     /// Start reading the experts `layer` will probably need. Never blocks and never affects results.
     /// Whatever has not begun when `layer` is acquired, and is not needed then, is cancelled.
     void prefetch(uint32_t layer, const uint32_t* ids, uint32_t n);
-    /// False while prefetching costs more than it saves: when guesses are mostly wrong, or when
-    /// nearly everything selected would be in memory anyway and wrong guesses would only displace it.
-    bool prefetchWorthwhile() const { return prefetch_accurate_ && prefetch_needed_; }
+    /// False while prefetching costs more than it saves: when layers wait about as often as they
+    /// would without it, or when nearly everything selected would be in memory anyway and wrong
+    /// guesses would only displace it.
+    bool prefetchWorthwhile() const { return prefetch_helps_ && prefetch_needed_; }
 
     /// Call once per forward pass: reacts to memory pressure.
     void tick(uint32_t tokens);
@@ -187,9 +188,9 @@ private:
     Shadow   shadow_;
     uint64_t shadow_misses_ = 0, shadow_selections_ = 0;  ///< Since the last check
     uint32_t shadow_check_ = 0;
-    bool     prefetch_accurate_ = true, prefetch_needed_ = true;
+    bool     prefetch_helps_ = true, prefetch_needed_ = true;
     uint32_t prefetch_review_ = 0;
-    uint64_t review_used_ = 0, review_unused_ = 0;
+    uint64_t review_blocked_ = 0, review_shadow_ = 0;
 };
 
 } // namespace hydroxl

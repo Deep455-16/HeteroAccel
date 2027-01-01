@@ -34,9 +34,11 @@ the next layer will see. The best 12 candidates are read in the background.
 
 - Reads for experts needed now always go first; two reader threads are kept for them.
 - Guesses whose reading has not begun when their layer runs, and which it does not need, are cancelled.
-- Reading ahead stops while fewer than 35% of fetched experts are used.
+- Reading ahead stops for a while if layers wait nearly as often as they would without it (it has to save at
+  least a tenth of the waits). The share of right guesses is reported but decides nothing: wrong guesses are
+  harmless while the disk has time to spare.
 - It also stops when it is not needed. A list of expert ids tracks what a cache of the same size would hold
-  without reading ahead. If fewer than 4% of selections would miss, wrong guesses would mostly displace useful
+  without reading ahead. If fewer than 2% of selections would miss, wrong guesses would mostly displace useful
   experts, so none are fetched.
 
 ## Seeing what it does

@@ -28,10 +28,9 @@ namespace {
 constexpr uint32_t kPressureCheckTokens = 16;   ///< How often tick() looks at the system
 constexpr uint32_t kShrinkHoldTokens    = 512;  ///< No regrowth for this long after shrinking
 constexpr uint32_t kPrefetchReviewTokens = 64;
-constexpr uint32_t kPrefetchRetryTokens  = 512;
-constexpr double   kMinPrefetchAccuracy  = 0.35;
+constexpr uint32_t kPrefetchRetryTokens  = 256;
 constexpr uint32_t kShadowCheckTokens    = 8;
-constexpr double   kMinShadowMissRate    = 0.04;  ///< Below this, prefetching displaces more than it brings
+constexpr double   kMinShadowMissRate    = 0.02;  ///< Below this, prefetching displaces more than it brings
 constexpr uint64_t kGiB = 1ull << 30;
 
 uint64_t alignUp(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
@@ -481,7 +480,6 @@ void ExpertCache::settlePrefetches(uint32_t layer) {
             ++s_.prefetch_cancelled;
         } else {
             ++s_.prefetch_unused;
-            ++review_unused_;
         }
     }
     wanted_[layer].clear();
@@ -506,6 +504,7 @@ bool ExpertCache::acquire(uint32_t layer, const uint32_t* ids, uint32_t n, Exper
     // Pin what is present before looking for room, so that it cannot be evicted for the rest.
     std::vector<uint32_t> absent;
     bool queued = false;
+    uint64_t late = 0, shadow_missed = 0;
     for (uint32_t i = 0; i < n; ++i) {
         Expert& e = experts_[base + ids[i]];
         if (e.state == State::ABSENT) {
@@ -518,12 +517,12 @@ bool ExpertCache::acquire(uint32_t layer, const uint32_t* ids, uint32_t n, Exper
                 unlink(e.slot);
             } else {
                 ++s_.late;
+                ++late;
                 demand(base + ids[i]);
                 queued = true;
             }
             if (e.speculative) {
                 ++s_.prefetch_used;
-                ++review_used_;
                 e.speculative = false;
             }
             ++slots_[e.slot].pins;
@@ -535,9 +534,14 @@ bool ExpertCache::acquire(uint32_t layer, const uint32_t* ids, uint32_t n, Exper
         }
         e.last_token = token_;
         ++e.uses;
-        shadow_misses_ += !shadow_.touch(base + ids[i]);
+        shadow_missed += !shadow_.touch(base + ids[i]);
     }
+    shadow_misses_ += shadow_missed;
     shadow_selections_ += n;
+    if (prefetchWorthwhile()) {
+        review_blocked_ += 2 * absent.size() + late;  // a read already under way costs about half the wait
+        review_shadow_  += 2 * shadow_missed;
+    }
     shadow_.trim(hook_refused_ || token_ < grow_after_ ? live_slots_ : limit_slots_);
     settlePrefetches(layer);
     bool full = false;
@@ -627,15 +631,16 @@ void ExpertCache::tick(uint32_t tokens) {
     token_ += tokens;
     s_.tokens += tokens;
     if (token_ >= prefetch_review_) {
-        const uint64_t seen = review_used_ + review_unused_;
-        if (prefetch_accurate_ && seen >= 256 && static_cast<double>(review_used_) < kMinPrefetchAccuracy * static_cast<double>(seen)) {
-            prefetch_accurate_ = false;
+        // The shadow cache tells how often layers would have waited without prefetching;
+        // it has to save at least a tenth of that. How many guesses are right says nothing about this.
+        if (prefetch_helps_ && review_blocked_ >= 64 && 10 * review_blocked_ > 9 * review_shadow_) {
+            prefetch_helps_ = false;
             prefetch_review_ = token_ + kPrefetchRetryTokens;
         } else {
-            prefetch_accurate_ = true;
+            prefetch_helps_ = true;
             prefetch_review_ = token_ + kPrefetchReviewTokens;
         }
-        review_used_ = review_unused_ = 0;
+        review_blocked_ = review_shadow_ = 0;
     }
     if (token_ >= shadow_check_ && shadow_selections_ > 0) {
         prefetch_needed_ = static_cast<double>(shadow_misses_) >= kMinShadowMissRate * static_cast<double>(shadow_selections_);

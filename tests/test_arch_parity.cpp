@@ -605,7 +605,14 @@ void testGatedDeltaMetal() {
                         const uint32_t k = std::min(chunk, n - p);
                         ok = gpu.run(toks.data() + p, k, p, got, p + k == n, err);
                     }
-                    if (ok) worst = std::max(worst, maxDiff(got, ref) / spread(ref));
+                    if (ok) {
+                        const double diff = maxDiff(got, ref) / spread(ref);
+                        if (diff >= 1e-3) {
+                            std::cerr << "  [" << c.label << "] signal=" << signal << " cached=" << cached << " chunk=" << chunk
+                                      << ": relative max diff " << diff << "\n";
+                        }
+                        worst = std::max(worst, diff);
+                    }
                 }
                 if (!ok) std::cerr << "  [" << c.label << "] " << err << "\n";
             }
