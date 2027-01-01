@@ -6909,11 +6909,10 @@ struct MetalTensorOps::Impl {
 
     /// Multiplies on the matrix units if they can take these weights and there are enough tokens to gain from it.
     bool encodeOnUnits(id<MTLComputeCommandEncoder> enc, const MetalMatrixUnits::Weights& w, id<MTLBuffer> x_buf,
-                       id<MTLBuffer> out_buf, uint32_t batch_n) {
+                       id<MTLBuffer> out_buf, uint32_t batch_n, const MetalMatrixUnits::Product& how = {}) {
         if (batch_n < MetalMatrixUnits::kMinBatch || !units.supports(w)) return false;
-        lastSelectedKernel = "matrix_units_multiply";
+        lastSelectedKernel = units.multiply(enc, w, x_buf, out_buf, batch_n, how);
         lastKernelReason   = "batch on the GPU's matrix units";
-        units.multiply(enc, w, x_buf, out_buf, batch_n);
         telemetryDispatches += 1;
         return true;
     }
@@ -6922,8 +6921,8 @@ struct MetalTensorOps::Impl {
                        const QuantBinding& qb,
                        id<MTLBuffer> x_buf,
                        id<MTLBuffer> out_buf,
-                       uint32_t batch_n) {
-        if (encodeOnUnits(enc, unitWeights(qb), x_buf, out_buf, batch_n)) return;
+                       uint32_t batch_n, const MetalMatrixUnits::Product& how = {}) {
+        if (encodeOnUnits(enc, unitWeights(qb), x_buf, out_buf, batch_n, how)) return;
         KernelContext kctx;
         kctx.backend = KernelBackend::METAL;
         kctx.op = KernelOpKind::MATMUL_QUANT;
@@ -7767,7 +7766,7 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
                     down.push_back(Impl::unitWeights(lb.ffn_down_exps));
                 }
             }
-            (void)impl_->units.prepare(dense, gate_up, down);
+            (void)impl_->units.prepare(dense, gate_up, down, batch_cap);
         }
 
         // Allocate workspace + KV cache buffers (M1.2: GPU-only intermediates use Private storage)
@@ -9057,7 +9056,12 @@ uint64_t MetalTensorOps::batchScratchBytes(const Qwen2HParams& hp, uint32_t batc
     const uint64_t per_token = 4ULL * hp.n_embd + 2ULL * hp.n_heads * hd + 2ULL * hp.n_kv_heads * hd +
                                (hp.is_moe ? 3ULL * hp.n_experts + static_cast<uint64_t>(hp.n_experts_used) * (hp.n_ff_exp + 2ULL * hp.n_embd)
                                           : 2ULL * hp.n_ff + hp.n_embd);
-    return per_token * (batch + 64ULL) * sizeof(float);
+    uint64_t bytes = per_token * (batch + 64ULL) * sizeof(float);
+    if (batch >= MetalMatrixUnits::unpackFrom(static_cast<uint32_t>(GGMLType::Q4_K))) {  // room for two unpacked matrices
+        const uint64_t wide = std::max<uint64_t>(hp.is_moe ? 0u : hp.n_ff, hp.n_heads * hd);
+        bytes += 4ULL * wide * hp.n_embd + 2ULL * std::max<uint64_t>(wide, hp.n_embd) * (batch + 64ULL);
+    }
+    return bytes;
 }
 
 const std::string& MetalTensorOps::matrixUnits() const { return impl_->units.reason(); }
@@ -9217,13 +9221,13 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                 if (!runPrefillOp("attn_k_matmul_batch", ggmlTypeShortName(lb.attn_k.type),
                                   bh, "[" + batch_tag + "," + std::to_string(kv_dim) + "]",
                                   [&](id<MTLComputeCommandEncoder> e) {
-                    impl_->encodeQMatmul(e, lb.attn_k, impl_->stateBatchNormed, impl_->stateBatchK, B);
+                    impl_->encodeQMatmul(e, lb.attn_k, impl_->stateBatchNormed, impl_->stateBatchK, B, {.same_x = true});
                 })) return false;
                 alongside = true;
                 if (!runPrefillOp("attn_v_matmul_batch", ggmlTypeShortName(lb.attn_v.type),
                                   bh, "[" + batch_tag + "," + std::to_string(kv_dim) + "]",
                                   [&](id<MTLComputeCommandEncoder> e) {
-                    impl_->encodeQMatmul(e, lb.attn_v, impl_->stateBatchNormed, impl_->stateBatchV, B);
+                    impl_->encodeQMatmul(e, lb.attn_v, impl_->stateBatchNormed, impl_->stateBatchV, B, {.same_x = true});
                 })) return false;
 
                 if (!runPrefillOp("qk_norm_rope_kv_write_batch", "F16",
@@ -9623,22 +9627,32 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                     }
                 } else {
                     const std::string bff = "[" + batch_tag + "," + std::to_string(hp.n_ff) + "]";
+                    // On the matrix units the activation is part of the second product and stays in half precision. That
+                    // product then waits for the first, which costs more than it saves when there are few tokens.
+                    constexpr uint32_t kMergeActivationFrom = 256u;
+                    const auto packedOnUnits = [&](const QuantBinding& q) {
+                        return q.type != GGMLType::F32 && impl_->units.supports(Impl::unitWeights(q));
+                    };
+                    const bool merged = B >= kMergeActivationFrom && hp.ffn_activation == FFNActivation::SWIGLU &&
+                                        packedOnUnits(lb.ffn_gate) && packedOnUnits(lb.ffn_up) && packedOnUnits(lb.ffn_down);
                     if (!runPrefillOp("ffn_gate_matmul_batch", ggmlTypeShortName(lb.ffn_gate.type),
                                       bh, bff, [&](id<MTLComputeCommandEncoder> e) {
-                        impl_->encodeQMatmul(e, lb.ffn_gate, impl_->stateBatchNormed, impl_->stateBatchFfnGate, B);
+                        impl_->encodeQMatmul(e, lb.ffn_gate, impl_->stateBatchNormed, impl_->stateBatchFfnGate, B, {.half_out = merged});
                     })) return false;
                     alongside = true;
                     if (!runPrefillOp("ffn_up_matmul_batch", ggmlTypeShortName(lb.ffn_up.type),
                                       bh, bff, [&](id<MTLComputeCommandEncoder> e) {
-                        impl_->encodeQMatmul(e, lb.ffn_up, impl_->stateBatchNormed, impl_->stateBatchFfnUp, B);
+                        impl_->encodeQMatmul(e, lb.ffn_up, impl_->stateBatchNormed, impl_->stateBatchFfnUp, B,
+                                             {.same_x = true, .gate = merged ? impl_->stateBatchFfnGate : nil});
                     })) return false;
-                    if (!runPrefillOp("ffn_act_batch", "F32", bff, bff, [&](id<MTLComputeCommandEncoder> e) {
+                    if (!merged && !runPrefillOp("ffn_act_batch", "F32", bff, bff, [&](id<MTLComputeCommandEncoder> e) {
                         impl_->encodeElemwise(e, impl_->stateBatchFfnGate, impl_->stateBatchFfnUp,
                                               impl_->stateBatchFfnGate, B * hp.n_ff, act_op);
                     })) return false;
                     if (!runPrefillOp("ffn_down_matmul_batch", ggmlTypeShortName(lb.ffn_down.type),
                                       bff, bh, [&](id<MTLComputeCommandEncoder> e) {
-                        impl_->encodeQMatmul(e, lb.ffn_down, impl_->stateBatchFfnGate, impl_->stateBatchFfnDown, B);
+                        impl_->encodeQMatmul(e, lb.ffn_down, merged ? impl_->stateBatchFfnUp : impl_->stateBatchFfnGate,
+                                             impl_->stateBatchFfnDown, B, {.half_x = merged});
                     })) return false;
                     if (lb.post_ffn_norm.valid) {
                         if (!runPrefillOp("post_ffn_norm_batch", "F32", bh, bh, [&](id<MTLComputeCommandEncoder> e) {

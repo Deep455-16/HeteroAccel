@@ -47,14 +47,28 @@ public:
 
     /// Compiles what a model needs, so that its first prompt does not wait for that.
     bool prepare(const std::vector<Weights>& dense, const std::vector<std::pair<Weights, Weights>>& gate_up,
-                 const std::vector<Weights>& down);
+                 const std::vector<Weights>& down, uint32_t batch);
+    /// Working memory that prepare() takes twice to unpack one of these matrices, 0 if batches stay too small for that.
+    uint64_t unpackedBytes(const std::vector<Weights>& dense, uint32_t batch) const;
 
     /// Whether these weights can be multiplied here.
     bool supports(const Weights& w) const;
     bool supports(const Attention& a) const;
 
-    /// out[token][row] = W * x[token]; x and out are float.
-    void multiply(id<MTLComputeCommandEncoder> enc, const Weights& w, id<MTLBuffer> x, id<MTLBuffer> out, uint32_t batch);
+    struct Product {
+        bool same_x = false;      ///< x is that of the previous call and unchanged
+        bool half_x = false;      ///< x is in half precision
+        bool half_out = false;    ///< so shall out be
+        id<MTLBuffer> gate = nil; ///< out = silu(gate) * (W * x), with gate and out in half precision
+    };
+    /// out[token][row] = W * x[token], in float unless `how` says otherwise. Returns what ran, for reports.
+    const char* multiply(id<MTLComputeCommandEncoder> enc, const Weights& w, id<MTLBuffer> x, id<MTLBuffer> out, uint32_t batch,
+                         const Product& how);
+    const char* multiply(id<MTLComputeCommandEncoder> enc, const Weights& w, id<MTLBuffer> x, id<MTLBuffer> out, uint32_t batch) {
+        return multiply(enc, w, x, out, batch, Product{});
+    }
+    /// Batches from which weights of this type are unpacked first.
+    static uint32_t unpackFrom(uint32_t type);
     /// gathered[pair] = x[token of the pair], in half precision.
     void gather(id<MTLComputeCommandEncoder> enc, const Groups& g, id<MTLBuffer> x, id<MTLBuffer> gathered, uint32_t dim);
     /// x[0] = x[row]
@@ -77,6 +91,10 @@ private:
 
     id<MTLDevice>  device_ = nil;
     id<MTLLibrary> library_ = nil;
+    id<MTLBuffer>  halves_ = nil;        ///< tokens in half precision
+    id<MTLBuffer>  unpacked_[2] = {};    ///< weights in half precision, [row][column]
+    int            next_ = 0;
+    bool           halved_ = false;      ///< halves_ holds the x of the previous call
     bool           available_ = false;
     std::string    reason_ = "not initialised";
     std::map<std::tuple<std::string, uint32_t, uint32_t>, id<MTLComputePipelineState>> pipelines_;

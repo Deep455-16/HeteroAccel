@@ -63,7 +63,8 @@ bool run(const std::function<void(id<MTLComputeCommandEncoder>)>& encode) {
 
 /// The units work in half precision, where one rounding is up to 0.05 %. Measured against the typical size of the
 /// expected values, the typical error stays near one or two of those; no single value may be far off either.
-void compare(const std::string& what, const std::vector<double>& want, const std::function<double(size_t)>& got) {
+void compare(const std::string& what, const std::vector<double>& want, const std::function<double(size_t)>& got,
+             double largest = 2e-2) {
     double size = 0, sum = 0, worst = 0;
     bool finite = true;
     for (size_t i = 0; i < want.size(); ++i) {
@@ -76,7 +77,7 @@ void compare(const std::string& what, const std::vector<double>& want, const std
     size = std::sqrt(size / want.size()) + 1e-30;
     const double typical = std::sqrt(sum / want.size()) / size;
     worst /= size;
-    check(finite && typical < 2e-3 && worst < 2e-2,
+    check(finite && typical < 2e-3 && worst < largest,
           what + ": typical error " + std::to_string(typical) + ", largest " + std::to_string(worst));
 }
 
@@ -131,6 +132,64 @@ void testMultiply() {
                 for (uint32_t r = 0; r < rows; ++r) want[size_t(b) * rows + r] = product(&p.plain[size_t(r) * cols], &x[size_t(b) * cols], cols);
             const float* got = static_cast<const float*>(out.contents);
             compare(std::string("multiply ") + toString(t) + " batch " + std::to_string(batch), want, [&](size_t i) { return got[i]; });
+        }
+    }
+}
+
+/// What prompts use beyond the plain product: unpacked weights, half precision on either side, the activation inside.
+void testVariants() {
+    const uint32_t rows = 160, cols = 512, most = 450;
+    const std::vector<GGMLType> types = {GGMLType::IQ4_XS, GGMLType::Q4_K, GGMLType::Q5_K, GGMLType::Q6_K, GGMLType::Q8_0};
+    std::vector<Packed> ps, qs;
+    std::vector<MetalMatrixUnits::Weights> up, gate, all;
+    for (GGMLType t : types) {
+        ps.push_back(pack(t, rows, cols));
+        qs.push_back(pack(t, rows, cols));
+        up.push_back(weights(ps.back(), t, rows, cols));
+        gate.push_back(weights(qs.back(), t, rows, cols));
+        all.push_back(up.back());
+    }
+    check(g_units.unpackedBytes(all, 64) == 0 && g_units.unpackedBytes(all, most) == uint64_t(rows) * cols * 2, "room to unpack");
+    check(g_units.prepare(all, {}, {}, most), "the kernels can be prepared");
+    for (size_t k = 0; k < types.size(); ++k) {
+        for (uint32_t batch : {16u, 50u, 320u, 333u, most}) {
+            const std::string name = std::string(toString(types[k])) + " batch " + std::to_string(batch);
+            const auto x = noise(size_t(batch) * cols, 1.0f);
+            id<MTLBuffer> bx = buffer(x, 64 * cols), hx = buffer(halves(x), 64 * cols);
+            const auto room = [&] { return buffer(std::vector<float>(size_t(batch + 64) * rows)); };
+            id<MTLBuffer> plain = room(), from_half = room(), a = room(), b = room();
+            std::string ran;
+            id<MTLCommandBuffer> c = [g_queue commandBuffer];
+            id<MTLComputeCommandEncoder> e = [c computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            ran = g_units.multiply(e, up[k], bx, plain, batch);
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            g_units.multiply(e, up[k], hx, from_half, batch, {.half_x = true});
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            // As in a feed-forward layer: the second product may start before the first is finished.
+            g_units.multiply(e, gate[k], bx, a, batch, {.half_out = true});
+            g_units.multiply(e, up[k], bx, b, batch, {.same_x = true, .gate = a});
+            [e endEncoding];
+            [c commit];
+            [c waitUntilCompleted];
+            check(c.status == MTLCommandBufferStatusCompleted, name + " runs");
+            const bool unpacks = batch >= 320 && types[k] != GGMLType::Q8_0;
+            check(ran == (unpacks ? "matrix_units_multiply_unpacked" : "matrix_units_multiply"), name + " uses " + ran);
+            std::vector<double> want(size_t(batch) * rows), first(want.size()), both(want.size());
+            for (uint32_t t = 0; t < batch; ++t) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const size_t i = size_t(t) * rows + r;
+                    want[i] = product(&ps[k].plain[size_t(r) * cols], &x[size_t(t) * cols], cols);
+                    first[i] = product(&qs[k].plain[size_t(r) * cols], &x[size_t(t) * cols], cols);
+                    both[i] = first[i] / (1.0 + std::exp(-first[i])) * want[i];
+                }
+            }
+            const float *f = static_cast<const float*>(plain.contents), *h = static_cast<const float*>(from_half.contents);
+            const __fp16 *g = static_cast<const __fp16*>(a.contents), *u = static_cast<const __fp16*>(b.contents);
+            compare("product " + name, want, [&](size_t i) { return f[i]; });
+            compare("product of halves " + name, want, [&](size_t i) { return h[i]; });
+            compare("product into halves " + name, first, [&](size_t i) { return g[i]; });
+            // Two products multiplied: each brings its own error.
+            compare("activated product " + name, both, [&](size_t i) { return u[i]; }, 4e-2);
         }
     }
 }
@@ -273,6 +332,7 @@ int main() {
             std::cout << "Matrix units not used on " << g_device.name.UTF8String << ": " << g_units.reason() << "; kernels NOT tested here\n";
         } else {
             testMultiply();
+    testVariants();
             testExperts();
             testAttention();
             testReduce();
