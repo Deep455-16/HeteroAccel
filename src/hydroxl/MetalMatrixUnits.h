@@ -30,13 +30,28 @@ public:
         uint32_t rows = 0, cols = 0;
         uint32_t type = 0;  ///< GGMLType
     };
+    /// A place in a buffer.
+    struct At {
+        id<MTLBuffer> buf = nil;
+        NSUInteger    offset = 0;
+        At() = default;
+        At(id<MTLBuffer> b, NSUInteger o = 0) : buf(b), offset(o) {}
+    };
     /// Pairs of (token, expert) sorted by expert, as built by hydroxl_moe_build_expert_groups_par.
     struct Groups {
         id<MTLBuffer> counts = nil, offsets = nil, tokens = nil, active = nil;
         uint32_t n_experts = 0, n_pairs = 0, batch = 0;
     };
+    /// An expert anywhere in the GPU's memory, by address, and its share of the pairs.
+    struct Expert {
+        uint64_t gate = 0, up = 0, down = 0;
+        uint32_t first = 0, count = 0;
+    };
+    /// Keys and values are in half precision. Position p of key head h starts at first + h * per_head + p * stride.
     struct Attention {
-        uint32_t start_pos, batch, sliding_window, n_heads, n_kv_heads, head_dim, max_seq, layer;
+        uint32_t start_pos, batch, sliding_window, n_heads, n_kv_heads, head_dim;
+        uint64_t first, per_head;
+        uint32_t stride;
         float    scale;
     };
 
@@ -59,13 +74,12 @@ public:
         bool same_x = false;      ///< x is that of the previous call and unchanged
         bool half_x = false;      ///< x is in half precision
         bool half_out = false;    ///< so shall out be
-        id<MTLBuffer> gate = nil; ///< out = silu(gate) * (W * x), with gate and out in half precision
+        At   gate = {};           ///< out = silu(gate) * (W * x), with gate and out in half precision
         Weights next = {};        ///< the matrix of the next product, which can be unpacked meanwhile
     };
     /// out[token][row] = W * x[token], in float unless `how` says otherwise. Returns what ran, for reports.
-    const char* multiply(id<MTLComputeCommandEncoder> enc, const Weights& w, id<MTLBuffer> x, id<MTLBuffer> out, uint32_t batch,
-                         const Product& how);
-    const char* multiply(id<MTLComputeCommandEncoder> enc, const Weights& w, id<MTLBuffer> x, id<MTLBuffer> out, uint32_t batch) {
+    const char* multiply(id<MTLComputeCommandEncoder> enc, const Weights& w, At x, At out, uint32_t batch, const Product& how);
+    const char* multiply(id<MTLComputeCommandEncoder> enc, const Weights& w, At x, At out, uint32_t batch) {
         return multiply(enc, w, x, out, batch, Product{});
     }
     /// To be called before the first product of a command buffer: nothing left by an earlier one is used.
@@ -75,7 +89,8 @@ public:
     /// How many tokens one SIMD group takes: 64, 32 or 16.
     static uint32_t tokensPerTile(const Weights& w, uint32_t batch);
     /// gathered[pair] = x[token of the pair], in half precision.
-    void gather(id<MTLComputeCommandEncoder> enc, const Groups& g, id<MTLBuffer> x, id<MTLBuffer> gathered, uint32_t dim);
+    void gather(id<MTLComputeCommandEncoder> enc, At tokens, uint32_t n_pairs, At x, At gathered, uint32_t dim);
+    void gather(id<MTLComputeCommandEncoder> enc, const Groups& g, At x, At gathered, uint32_t dim) { gather(enc, g.tokens, g.n_pairs, x, gathered, dim); }
     /// x[0] = x[row]
     void moveRow(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, uint32_t row, uint32_t dim);
     /// act[pair] = silu(gate * x) * (up * x), in half precision.
@@ -83,14 +98,19 @@ public:
                 id<MTLBuffer> gathered, id<MTLBuffer> act);
     /// out[pair] = down * act[pair], in half precision.
     void down(id<MTLComputeCommandEncoder> enc, const Weights& w, const Groups& g, id<MTLBuffer> act, id<MTLBuffer> out);
+    /// The same with a list of `n_experts` of them, each with at most `most` tokens. Only type, size and row_bytes of the
+    /// weights count. They have to be prepared with prepareAt(), and the experts made resident by the caller.
+    void gateUp(id<MTLComputeCommandEncoder> enc, const Weights& gate, const Weights& up, At experts, uint32_t n_experts, uint32_t most,
+                At gathered, At act);
+    void down(id<MTLComputeCommandEncoder> enc, const Weights& w, At experts, uint32_t n_experts, uint32_t most, At act, At out);
+    bool prepareAt(const Weights& gate, const Weights& up, const Weights& down);
     /// hidden[token] += sum of out[pairs[token][i]] * weights[token][i] over its experts.
-    void reduce(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> out, id<MTLBuffer> weights, id<MTLBuffer> pairs,
-                id<MTLBuffer> hidden, uint32_t batch, uint32_t experts_used, uint32_t dim);
-    /// Grouped-query attention over a cache of half-precision keys and values [layer][head][position][dim].
-    void attend(id<MTLComputeCommandEncoder> enc, const Attention& a, id<MTLBuffer> q, id<MTLBuffer> keys,
-                id<MTLBuffer> values, id<MTLBuffer> out);
+    void reduce(id<MTLComputeCommandEncoder> enc, At out, At weights, At pairs, At hidden, uint32_t batch, uint32_t experts_used, uint32_t dim);
+    /// Grouped-query attention.
+    void attend(id<MTLComputeCommandEncoder> enc, const Attention& a, At q, At keys, At values, At out);
 
 private:
+    bool supportsShape(const Weights& w) const;
     id<MTLComputePipelineState> pipeline(const char* name, uint32_t type_a = 0, uint32_t type_b = 0);
     bool probe(id<MTLCommandQueue> queue);
 

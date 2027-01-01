@@ -24,6 +24,10 @@ std::string GatedDeltaMetal::deviceName() const { return std::string(); }
 uint64_t GatedDeltaMetal::gpuBytes() const { return 0; }
 bool GatedDeltaMetal::sharedSignalling() const { return false; }
 void GatedDeltaMetal::setSharedSignalling(bool, uint32_t) {}
+const std::string& GatedDeltaMetal::unitsReason() const {
+    static const std::string none = "built without Metal";
+    return none;
+}
 const std::string& GatedDeltaMetal::fallbackReason() const {
     static const std::string none;
     return none;

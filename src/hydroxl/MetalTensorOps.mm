@@ -9341,8 +9341,9 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                   [&](id<MTLComputeCommandEncoder> e) {
                     AttnF16BatchPC apc{chunk_pos, B, hp.sliding_window, hp.n_heads, hp.n_kv_heads,
                                        hd, impl_->stateMaxSeq, l, attn_scale, hp.attn_logit_softcap};
-                    const MetalMatrixUnits::Attention ua{chunk_pos, B, hp.sliding_window, hp.n_heads, hp.n_kv_heads,
-                                                         hd, impl_->stateMaxSeq, l, attn_scale};
+                    const uint64_t key_head = uint64_t(impl_->stateMaxSeq) * hd;
+                    const MetalMatrixUnits::Attention ua{chunk_pos, B, hp.sliding_window, hp.n_heads, hp.n_kv_heads, hd,
+                                                         uint64_t(l) * hp.n_kv_heads * key_head, key_head, hd, attn_scale};
                     if (B >= MetalMatrixUnits::kMinBatch && hp.attn_logit_softcap <= 0.0f && impl_->units.supports(ua)) {
                         impl_->lastSelectedKernel = "matrix_units_attend";
                         impl_->lastKernelReason   = "batch on the GPU's matrix units";

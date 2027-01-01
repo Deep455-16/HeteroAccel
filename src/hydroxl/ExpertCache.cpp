@@ -257,6 +257,15 @@ void ExpertCache::pushFront(uint32_t i) {
     s.linked = true;
 }
 
+void ExpertCache::pushBack(uint32_t i) {
+    Slot& s = slots_[i];
+    s.next = kNone;
+    s.prev = tail_;
+    (tail_ == kNone ? head_ : slots_[tail_].next) = i;
+    tail_ = i;
+    s.linked = true;
+}
+
 // ---------------------------------------------------------------- arena
 
 bool ExpertCache::grow() {
@@ -303,6 +312,12 @@ bool ExpertCache::grow() {
 void ExpertCache::allowGrowth(bool allowed) {
     std::lock_guard<std::mutex> lk(m_);
     growth_allowed_ = allowed;
+}
+
+void ExpertCache::limit(uint32_t slots) {
+    std::lock_guard<std::mutex> lk(m_);
+    max_slots_ = limit_slots_ = std::max(live_slots_, std::min(max_slots_, std::max(2u, slots)));
+    floor_slots_ = std::min(floor_slots_, max_slots_);
 }
 
 uint32_t ExpertCache::reserve(uint32_t slots) {
@@ -629,14 +644,24 @@ void ExpertCache::release(uint32_t layer, const uint32_t* ids, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) unpin(layer * layout_.n_experts + ids[i]);
 }
 
-void ExpertCache::prefetch(uint32_t layer, const uint32_t* ids, uint32_t n) {
+void ExpertCache::demote(uint32_t layer, const uint32_t* ids, uint32_t n) {
+    std::lock_guard<std::mutex> lk(m_);
+    for (uint32_t i = 0; i < n; ++i) {
+        const Expert& e = experts_[layer * layout_.n_experts + ids[i]];
+        if (e.slot == kNone || !slots_[e.slot].linked) continue;
+        unlink(e.slot);
+        pushBack(e.slot);
+    }
+}
+
+void ExpertCache::prefetch(uint32_t layer, const uint32_t* ids, uint32_t n, bool always) {
     std::lock_guard<std::mutex> lk(m_);
     const uint32_t base = layer * layout_.n_experts;
     bool queued = false;
     for (uint32_t i = 0; i < n; ++i) {
         predicted_[layer].push_back(ids[i]);
         const uint32_t x = base + ids[i];
-        if (!prefetchWorthwhile() || experts_[x].state != State::ABSENT) continue;
+        if (!(always || prefetchWorthwhile()) || experts_[x].state != State::ABSENT) continue;
         const uint32_t slot = takeSlot();
         if (slot == kNone) break;
         startLoad(x, slot, true);

@@ -55,6 +55,8 @@ public:
 
     uint32_t nextPosition() const;        ///< UINT32_MAX after a failed run
     uint32_t maxBatch() const;
+    /// Why long prompts do not run on the GPU's matrix units, in passes of more than 32 tokens; "" if they do.
+    const std::string& unitsReason() const;
     std::string deviceName() const;
     uint64_t gpuBytes() const;            ///< Weights, state and buffers, without the expert arena
     bool     sharedSignalling() const;    ///< False: a command buffer per layer

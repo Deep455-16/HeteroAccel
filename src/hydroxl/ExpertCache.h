@@ -80,16 +80,21 @@ public:
     /// A GPU backend forbids growth while its device may be using the arena, and instead makes room
     /// for `slots` more experts beforehand. Returns how many can be loaded without evicting.
     void     allowGrowth(bool allowed);
+    /// Hold at most this many experts. Call before the first use; lets tests have a small cache with a large budget.
+    void limit(uint32_t slots);
     uint32_t reserve(uint32_t slots);
 
     /// Make `n` distinct experts of `layer` resident and pin them. Blocks until all are read.
     /// On failure (read error, or more experts than fit) nothing stays pinned.
     bool acquire(uint32_t layer, const uint32_t* ids, uint32_t n, ExpertWeights* out, std::string& error);
     void release(uint32_t layer, const uint32_t* ids, uint32_t n);
+    /// The next experts to be replaced: these, if nothing has them pinned.
+    void demote(uint32_t layer, const uint32_t* ids, uint32_t n);
 
     /// Start reading the experts `layer` will probably need. Never blocks and never affects results.
     /// Whatever has not begun when `layer` is acquired, and is not needed then, is cancelled.
-    void prefetch(uint32_t layer, const uint32_t* ids, uint32_t n);
+    /// `always`: also while prefetchWorthwhile() is false, which judges single tokens only.
+    void prefetch(uint32_t layer, const uint32_t* ids, uint32_t n, bool always = false);
     /// False while prefetching costs more than it saves: when layers wait about as often as they
     /// would without it, or when nearly everything selected would be in memory anyway and wrong
     /// guesses would only displace it.
@@ -156,6 +161,7 @@ private:
     void     evict(uint32_t slot);
     void     unlink(uint32_t slot);
     void     pushFront(uint32_t slot);
+    void     pushBack(uint32_t slot);
     void     startLoad(uint32_t expert, uint32_t slot, bool speculative);
     void     finishLoad(uint32_t expert);
     void     demand(uint32_t expert);

@@ -160,6 +160,35 @@ void testPinningAndCapacity(const Fixture& f) {
     AGR_CHECK(!lost.open(layout, config(f, 8), err) && err.find("no_such_file") != std::string::npos);
 }
 
+/// Long passes put what they used least at the end of the line, so that the experts of other layers stay.
+void testDemotionAndLimit(const Fixture& f) {
+    ExpertCache c;
+    std::string err;
+    AGR_CHECK(c.open(f.layout, config(f, 16), err));
+    c.limit(6);
+    AGR_CHECK(c.capacity() == 6);
+    AGR_CHECK(use(c, f, 0, {1, 2, 3}) && use(c, f, 1, {1, 2, 3}));  // oldest first: layer 0, then layer 1
+    const auto misses = [&] { return c.stats().misses; };
+    const uint32_t least[] = {2, 3, 30};  // 30 was never loaded
+    c.demote(1, least, 3);
+    AGR_CHECK(use(c, f, 2, {7, 8}));
+    const uint64_t before = misses();
+    AGR_CHECK(c.stats().evictions == 2);
+    AGR_CHECK(use(c, f, 0, {1, 2, 3}) && use(c, f, 1, {1}) && misses() == before);  // all still there
+    AGR_CHECK(use(c, f, 1, {2, 3}) && misses() == before + 2);                      // these made room
+
+    // What is in use stays, demoted or not.
+    std::vector<ExpertWeights> w(2);
+    const uint32_t held[] = {20, 21};
+    AGR_CHECK(c.acquire(3, held, 2, w.data(), err));
+    c.demote(3, held, 2);
+    for (uint32_t i = 0; i < 12; ++i) AGR_CHECK(use(c, f, 2, {i, i + 1}));
+    AGR_CHECK(f.correct(3, 20, w[0]) && f.correct(3, 21, w[1]));
+    c.release(3, held, 2);
+    AGR_CHECK(!use(c, f, 2, {1, 2, 3, 4, 5, 6, 7}));  // seven do not fit into six
+    AGR_CHECK(use(c, f, 2, {1, 2, 3, 4, 5, 6}));
+}
+
 void testPrefetch(const Fixture& f) {
     ExpertCache c;
     std::string err;
@@ -214,6 +243,8 @@ void testUselessPrefetchingStops(const Fixture& f) {
     const uint32_t id = 30;
     c.prefetch(0, &id, 1);
     AGR_CHECK(c.stats().prefetch_issued == issued);
+    c.prefetch(0, &id, 1, /*always=*/true);  // a long pass knows better
+    AGR_CHECK(c.stats().prefetch_issued == issued + 1);
 }
 
 /// Few right guesses are still worth it when the wrong ones cost nothing the layers were waiting for.
@@ -426,6 +457,7 @@ int main() {
     testAgainstReferenceLru(f);
     std::printf("=== Pinning and capacity ===\n");
     testPinningAndCapacity(f);
+    testDemotionAndLimit(f);
     std::printf("=== Prefetching ===\n");
     testPrefetch(f);
     testUselessPrefetchingStops(f);

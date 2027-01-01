@@ -55,6 +55,8 @@ struct Case {
     std::vector<float> rope_freqs;
     uint32_t    type = fixture::GGML_F32;
     std::function<void(fixture::GgufWriter&, const std::string&)> extra;  ///< more metadata
+    std::function<uint32_t(const std::string&)> mixed;  ///< the format of a tensor, where it is not `type`
+    uint32_t    embd = E, heads = HEADS, kv_heads = KV_HEADS, head_dim = HD, delta_dim = 32, ctx = CTX;
 };
 
 /// Row-wise encoding; ggml encodes the types the fixture generator does not know.
@@ -83,8 +85,9 @@ std::vector<float> roundTrip(const std::vector<float>& v, uint32_t type, uint64_
     return out;
 }
 
-/// `expand` writes a quantized case's exact weight values as F32.
-fixture::GgufWriter build(const Case& c, bool expand = false) {
+/// `expand` writes a quantized case's exact weight values as F32, or rounded to F16.
+fixture::GgufWriter build(const Case& c, bool expand = false, uint32_t expanded = fixture::GGML_F32) {
+    const uint32_t E = c.embd, HEADS = c.heads, KV_HEADS = c.kv_heads, HD = c.head_dim, CTX = c.ctx;
     fixture::GgufWriter w;
     const auto vocab = fixture::makeSpmVocab();
     const uint64_t V = vocab.tokens.size();
@@ -115,7 +118,7 @@ fixture::GgufWriter build(const Case& c, bool expand = false) {
         if (c.ff_exp) w.kvU32(a + "expert_feed_forward_length", c.ff_exp);
         if (c.ff_shexp) w.kvU32(a + "expert_shared_feed_forward_length", c.ff_shexp);
     }
-    constexpr uint32_t GK = 2, GV = 4, GD = 32, CONV = 4;  // Gated DeltaNet shape
+    const uint32_t GK = 2, GV = 4, GD = c.delta_dim, CONV = 4;  // Gated DeltaNet shape
     if (c.hybrid) {
         w.kvU32(a + "ssm.conv_kernel", CONV);
         w.kvU32(a + "ssm.state_size", GD);
@@ -134,9 +137,9 @@ fixture::GgufWriter build(const Case& c, bool expand = false) {
         for (uint64_t d : dims) count *= static_cast<size_t>(d);
         const auto v = fixture::randomMatrix(rng, count, scale);
         // Routers stay F32, as in real files.
-        const uint32_t t = n.find("gate_inp") != std::string::npos ? static_cast<uint32_t>(fixture::GGML_F32) : c.type;
+        const uint32_t t = n.find("gate_inp") != std::string::npos ? static_cast<uint32_t>(fixture::GGML_F32) : c.mixed ? c.mixed(n) : c.type;
         if (expand && t != fixture::GGML_F32) {
-            w.tensorF32(n, dims, roundTrip(v, t, dims[0]));
+            w.tensor(n, dims, expanded, encodeWeights(roundTrip(v, t, dims[0]), expanded, dims[0]));
         } else {
             w.tensor(n, dims, t, encodeWeights(v, t, dims[0]));
         }
@@ -574,6 +577,103 @@ void testPagedExperts() {
     std::remove(path.c_str());
 }
 
+/// Long prompts of the same graph on the GPU's matrix units: passes of up to 1,024 tokens, which need a model large
+/// enough to fill their tiles. The units compute in half precision, and random weights amplify any rounding. How much
+/// is measured: rounding nothing but the weights on the CPU is the yardstick for what the units may differ.
+void testGatedDeltaWide() {
+    if (GatedDeltaMetal::workingSetLimit() == 0) return;
+    const std::string path = "test_arch_parity_wide.gguf", other = "test_arch_parity_wide_cpu.gguf";
+    Case c = findCase("qwen3next_q4_1");
+    c.layers = 5;
+    c.experts = 32;
+    c.experts_used = 4;
+    c.ff_exp = c.ff_shexp = c.embd = c.head_dim = 256;
+    c.heads = 2;
+    c.kv_heads = 1;
+    c.delta_dim = 64;
+    c.ctx = 1280;
+    // Real files mix formats from layer to layer. Q5_0 is one the units do not know: only that tensor may leave them.
+    c.mixed = [](const std::string& name) -> uint32_t {
+        const auto has = [&](const char* s) { return name.find(s) != std::string::npos; };
+        if (!has("shexp") && !has("attn_k") && !has("attn_v") && !has("ssm")) return GGML_TYPE_Q4_1;
+        return has("blk.0.") || has("blk.3.") ? GGML_TYPE_Q8_0 : has("blk.2.") ? GGML_TYPE_Q5_0 : GGML_TYPE_Q5_1;
+    };
+    build(c).write(path);
+    const uint32_t longest = 1130, total = longest + 3;
+    std::vector<uint32_t> toks{1};
+    for (uint32_t i = 1; i < total; ++i) toks.push_back(259 + (i * 7 + i * i + i / 36 * 5) % 36);
+
+    const auto onCpu = [&](uint32_t weights) {
+        std::vector<std::vector<float>> out(total);
+        build(c, /*expand=*/true, weights).write(other);
+        HydroXLModel m;
+        HydroXLKVCache kv;
+        HydroXLForwardPass fp;
+        bool ok = m.load(other) && kv.allocate(m.hparams().kvLayers(), m.hparams().n_kv_heads, c.ctx, m.hparams().n_head_dim);
+        fp.attach(&m, &kv);
+        for (uint32_t p = 0; ok && p < total; ++p) ok = fp.forward(toks[p], p, out[p], true);
+        AGR_CHECK(ok);
+        return out;
+    };
+    const auto want = onCpu(fixture::GGML_F32), rounded = onCpu(fixture::GGML_F16);
+    const auto typical = [](std::vector<double> v) {  // median and 90th percentile
+        std::sort(v.begin(), v.end());
+        return std::pair{v[v.size() / 2], v[v.size() * 9 / 10]};
+    };
+    std::vector<double> yard;
+    for (uint32_t p = 15; p < total; ++p) yard.push_back(maxDiff(rounded[p], want[p]) / spread(want[p]));
+    const auto [y50, y90] = typical(yard);
+
+    for (const uint32_t cached : {3 * c.experts, c.layers * c.experts}) {
+        HydroXLModel m;
+        GatedDeltaMetal gpu;
+        std::string err;
+        bool ok = m.load(path) && gpu.init(m, c.ctx, 1ull << 30, err);
+        if (!ok) std::cerr << "  " << err << "\n";
+        AGR_CHECK(ok);
+        if (!ok) break;
+        if (gpu.maxBatch() <= 32) {
+            std::cout << "  long passes NOT tested here: " << gpu.unitsReason() << "\n";
+            AGR_CHECK(!gpu.unitsReason().empty() && gpu.unitsReason().find("do not compile") == std::string::npos);
+            break;
+        }
+        m.expertCache()->limit(cached);
+        // Prompts of many lengths, also over one pass, each followed by single tokens that depend on all its state.
+        std::vector<double> after_prompt, after_singles;
+        for (uint32_t n = 16; ok && n <= longest; n = n < 1000 ? n + 29 : n + 8) {
+            std::vector<float> got;
+            ok = gpu.run(toks.data(), n, 0, got, true, err);
+            if (ok) after_prompt.push_back(maxDiff(got, want[n - 1]) / spread(want[n - 1]));
+            for (uint32_t p = n; ok && p < n + 3; ++p) {
+                ok = gpu.run(&toks[p], 1, p, got, true, err);
+                if (ok) after_singles.push_back(maxDiff(got, want[p]) / spread(want[p]));
+            }
+        }
+        // A conversation: passes that begin in the middle of a context short enough for every position to matter.
+        // They round as one long pass does, so the two have to agree far better than either does with the CPU.
+        double apart = 0;
+        for (uint32_t part = 16; ok && part < 40; ++part) {
+            std::vector<float> whole, parts;
+            ok = gpu.run(toks.data(), 4 * part, 0, whole, true, err);
+            for (uint32_t p = 0; ok && p < 4 * part; p += part) ok = gpu.run(toks.data() + p, part, p, parts, true, err);
+            if (ok) apart = std::max(apart, maxDiff(parts, whole) / spread(whole));
+        }
+        if (!ok) std::cerr << "  " << err << "\n";
+        AGR_CHECK(ok);
+        if (!ok) break;
+        const auto [p50, p90] = typical(after_prompt);
+        const auto [s50, s90] = typical(after_singles);
+        std::cout << "  long passes, " << cached << " experts cached: median and 90th percentile of the largest difference " << p50 << ", "
+                  << p90 << "; single tokens after them " << s50 << ", " << s90 << "; one pass against several at most " << apart << "; weights rounded on the CPU " << y50 << ", " << y90 << "\n";
+        AGR_CHECK(p50 < 3 * y50 && p90 < 3 * y90);
+        AGR_CHECK(s50 < 3 * y50 && s90 < 3 * y90);
+        AGR_CHECK(apart < y50 / 3);
+        AGR_CHECK(m.expertCache()->stats().evictions > 0 || cached > 3 * c.experts);
+    }
+    std::remove(path.c_str());
+    std::remove(other.c_str());
+}
+
 /// The Gated DeltaNet graph on the GPU computes with unrounded activations, so its logits must match the
 /// F32 CPU graph on the same weight values, however the prompt is split and however it signals.
 void testGatedDeltaMetal() {
@@ -931,6 +1031,7 @@ int main(int argc, char** argv) {
     testPagedExperts();
     std::cout << "=== Gated DeltaNet on the GPU ===\n";
     testGatedDeltaMetal();
+    testGatedDeltaWide();
     std::cout << "=== Checking guesses ===\n";
     testSpeculationOnGraphs();
     std::cout << "=== Metal vs CPU ===\n";

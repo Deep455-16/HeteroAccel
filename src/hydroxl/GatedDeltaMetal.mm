@@ -1,6 +1,8 @@
 // src/hydroxl/GatedDeltaMetal.mm
 #include "hydroxl/GatedDeltaMetal.h"
 
+#include "hydroxl/MetalMatrixUnits.h"
+
 #include "hydroxl/ArchRegistry.h"
 #include "hydroxl/ExpertCache.h"
 #include "hydroxl/HydroXLOps.h"
@@ -380,6 +382,15 @@ kernel void attn_mix(constant Args& a [[buffer(0)]], device const float* score [
     ((device float4*)(out + (t * a.heads + h) * a.dim))[i] = o / (1.0f + exp(-g[i]));
 }
 
+// x = sigmoid(gate) * x, with the gates next to the queries they came with
+kernel void attn_gate(constant Args& a [[buffer(0)]], device float4* x [[buffer(1)]], device const float4* qg [[buffer(2)]],
+                      uint3 id [[thread_position_in_grid]]) {
+    const uint n = a.dim / 4, at = id.z * a.heads + id.y;
+    x[at * n + id.x] /= 1.0f + exp(-qg[(at * 2 + 1) * n + id.x]);
+}
+
+kernel void accumulate(device const float4* x [[buffer(0)]], device float4* y [[buffer(1)]], uint i [[thread_position_in_grid]]) { y[i] += x[i]; }
+
 // ---------------------------------------------------------------- Experts
 
 // hidden[pair] = SiLU(gate x) * (up x)
@@ -424,7 +435,7 @@ kernel void expert_out(constant Args& a [[buffer(0)]], device const Pair* pairs 
     }
 }
 
-// h += experts + sigmoid(gate . x) * shared;  y = rmsnorm(h) * w, the next layer's input
+// h += experts + sigmoid(gate . x) * shared;  y = rmsnorm(h) * w, the next layer's input. flag: h has the experts already.
 kernel void ffn_add(constant Args& a [[buffer(0)]], device float* h_ [[buffer(1)]], device const float4* experts [[buffer(2)]],
                     device const float4* shared [[buffer(3)]], device const float4* gate [[buffer(4)]], device const float4* x [[buffer(5)]],
                     device const float4* w [[buffer(6)]], device float4* y [[buffer(7)]], threadgroup float* parts [[threadgroup(0)]],
@@ -442,7 +453,8 @@ kernel void ffn_add(constant Args& a [[buffer(0)]], device float* h_ [[buffer(1)
     }
     float s = 0.0f;
     for (uint i = id; i < n; i += step) {
-        float4 v = h[i] + experts[at + i];
+        float4 v = h[i];
+        if (!a.flag) v += experts[at + i];
         if (a.gated) v += k * shared[at + i];
         h[i] = v;
         s += dot(v, v);
@@ -492,6 +504,8 @@ kernel void wait(volatile coherent(system) device uint* mail [[buffer(0)]], cons
 )METAL";
 
 constexpr uint32_t kTile = 32;
+constexpr uint32_t kWide = 1024;           ///< Tokens per pass on the matrix units
+constexpr uint32_t kWideFrom = 16;         ///< ... from this many on
 constexpr uint32_t kAhead = 2;             ///< Layers ahead whose experts are guessed
 constexpr uint32_t kRowsPerGroup = 4;
 constexpr uint32_t kGiveUp = UINT32_MAX;
@@ -559,10 +573,29 @@ struct GatedDeltaMetal::Impl {
     std::vector<ArenaChunk> arena;        ///< Sorted by base
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> held;  ///< Pinned experts by layer
 
-    // Regions of `work` (GPU only) and `shared` (also used by the CPU)
-    NSUInteger w_h = 0, w_x = 0, w_x2 = 0, w_xn = 0, w_a = 0, w_b = 0, w_c = 0, w_d = 0, w_e = 0, w_router = 0, w_next = 0, w_hidden = 0,
-               w_moe = 0, w_sh = 0, w_shh = 0, w_score = 0, w_logits = 0;
-    NSUInteger s_in = 0, s_rot = 0, s_logits = 0, s_scores = 0, s_pairs = 0, s_shpair = 0;
+    /// Where the values of a pass lie while it runs. In `work` only the GPU uses them, in `shared` also the CPU.
+    struct Room {
+        Ref in, rot;                      ///< Embeddings and rotations, from the CPU
+        Ref h, x, x2, xn;                 ///< Hidden state; normalised for a layer, for its experts, for the guesses
+        Ref a, b, c, d, e;                ///< Recurrence or attention
+        Ref router, next;                 ///< Scores of this layer and guesses for the next ones
+        Ref hidden, moe, sh, shh;         ///< Experts
+        // For many tokens, on the matrix units:
+        bool wide = false;
+        Ref gathered, out, experts, tokens, pairs, shares;
+        Ref shpairs;                      ///< The shared expert, for its ordinary kernels
+    };
+    Room small, large;
+    NSUInteger w_score = 0, w_logits = 0, s_logits = 0, s_scores = 0, s_pairs = 0, s_shpair = 0;
+    id<MTLBuffer> wide_work = nil, wide_shared = nil;
+    MetalMatrixUnits units;
+    std::string units_reason;             ///< Why `large` is not used
+    /// The experts of a layer in a wide pass.
+    struct Served {
+        uint32_t first = 0, rows = 0;     ///< For which tokens
+        uint32_t experts = 0, most = 0;   ///< How many, and how many tokens the busiest has
+        std::vector<uint32_t> by_use;     ///< Most used first
+    };
     NSUInteger scores_stride = 0, pairs_stride = 0;
     uint32_t max_seq = 0, next_pos = 0, serial = 0, predict_width = 0;
     bool signalling = false, can_signal = false;
@@ -667,6 +700,17 @@ struct GatedDeltaMetal::Impl {
     static NSUInteger rowGroups(uint32_t rows) { return (rows + kRowsPerGroup * 4 - 1) / (kRowsPerGroup * 4); }
 
     Ref W(NSUInteger off) const { return {work, off}; }
+    static Ref after(const Ref& r, size_t bytes) { return {r.buf, r.off + bytes}; }
+    static MetalMatrixUnits::At at(const Ref& r) { return {r.buf, r.off}; }
+    static MetalMatrixUnits::Weights unit(const Weight& w) {
+        return {w.at.buf, w.at.off, w.row_bytes, 0, w.rows, w.cols, static_cast<uint32_t>(w.type)};
+    }
+    /// y = W x for every token, on the matrix units if they can.
+    void product(Pass& p, const Weight& w, Ref x, Ref y, uint32_t batch, const Room& r) {
+        if (!r.wide || batch < MetalMatrixUnits::kMinBatch || !units.supports(unit(w))) return mul(p, w, x, y, batch);
+        units.multiply(p.enc, unit(w), at(x), at(y), batch);
+        ++p.dispatches;
+    }
     Ref S(NSUInteger off) const { return {shared, off}; }
 
     void mul(Pass& p, const Weight& w, Ref x, Ref y, uint32_t batch, bool add = false) {
@@ -697,11 +741,13 @@ struct GatedDeltaMetal::Impl {
     /// How many of the following layers' experts are guessed during layer l.
     uint32_t guessed(uint32_t l) const { return layers[l].router_q8.rows ? std::min(kAhead, hp.n_layers - 1 - l) : 0; }
     void guess(uint32_t l, const float* scores, uint32_t T, uint32_t width);
-    void encodeDelta(Pass& p, const Layer& L, uint32_t T);
-    void encodeAttention(Pass& p, const Layer& L, uint32_t T, uint32_t pos);
-    void encodeFront(Pass& p, uint32_t l, uint32_t T, uint32_t pos);
+    void encodeDelta(Pass& p, const Layer& L, uint32_t T, const Room& r);
+    void encodeAttention(Pass& p, const Layer& L, uint32_t T, uint32_t pos, const Room& r);
+    void encodeFront(Pass& p, uint32_t l, uint32_t T, uint32_t pos, const Room& r);
     void encodeBack(Pass& p, uint32_t l, uint32_t T);
-    void encodeHead(Pass& p, uint32_t T, uint32_t rows = 1);
+    void encodeBackWide(Pass& p, uint32_t l, uint32_t T, const Served& s);
+    void encodeHead(Pass& p, uint32_t T, const Room& r, uint32_t rows = 1);
+    bool makeLarge(uint64_t& budget);
     void shareLogits(Pass& p, const char* kernel, uint32_t rows = 1) {
         [p.enc setComputePipelineState:pipe(kernel)];
         bind(p, {W(w_logits), S(s_logits)}, 0);
@@ -716,7 +762,11 @@ struct GatedDeltaMetal::Impl {
         --it;
         return it->address + static_cast<uint64_t>(p - it->base);
     }
+    /// The experts of one token and their shares, from its router scores. False if the scores are not numbers.
+    bool choose(const float* scores, float* probs, uint32_t* order, float* shares) const;
     bool serve(uint32_t l, uint32_t T, std::string& error);
+    bool serveWide(uint32_t l, uint32_t T, uint32_t first, Served& s, std::string& error);
+    void guessWide(uint32_t l, const float* scores, uint32_t T);
     void releaseHeld() {
         for (auto& h : held) if (!h.second.empty()) cache->release(h.first, h.second.data(), static_cast<uint32_t>(h.second.size()));
         held.clear();
@@ -731,6 +781,7 @@ struct GatedDeltaMetal::Impl {
         return false;
     }
     bool runSplit(uint32_t T, uint32_t pos, uint32_t logits, std::string& error);  ///< logits: for how many of the last tokens
+    bool runWide(uint32_t T, uint32_t pos, bool logits, std::string& error);       ///< Likewise, on the matrix units
     bool copyState(bool back, std::string& error);
     bool runSignalled(uint32_t pos, bool logits, std::string& error);
     /// A token's command buffer, encoded before the token is known.
@@ -756,6 +807,7 @@ struct GatedDeltaMetal::Impl {
         // Experts of one layer are pinned together.
         return std::max(1u, std::min(kTile, cache->capacity() / std::max(1u, 2 * hp.n_experts_used)));
     }
+    uint32_t widest() const { return large.wide ? kWide : tile(); }
 };
 
 bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget, std::string& error) {
@@ -843,31 +895,38 @@ bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget,
     NSUInteger n = 0;
     const size_t F = sizeof(float);
     const size_t wide = std::max(channels, 2 * qd);
-    w_h = take(n, T * E * F);
-    w_x = take(n, T * E * F); w_x2 = take(n, T * E * F); w_xn = take(n, kAhead * T * E * F);
-    w_a = take(n, T * wide * F); w_b = take(n, T * std::max(vd, std::max(qd, kvd)) * F); w_c = take(n, T * std::max(2 * hp.gdn_v_heads, kvd) * F);
-    w_d = take(n, T * wide * F); w_e = take(n, T * std::max(vd, qd) * F);
-    w_router = take(n, T * N * F); w_next = take(n, kAhead * T * N * F);
-    w_hidden = take(n, size_t(T) * K * hp.n_ff_exp * F); w_moe = take(n, T * E * F);
-    w_shh = take(n, T * std::max(1u, hp.n_ff_shexp) * F); w_sh = take(n, T * E * F);
+    Room& r = small;
+    r.h.off = take(n, T * E * F);
+    r.x.off = take(n, T * E * F); r.x2.off = take(n, T * E * F); r.xn.off = take(n, kAhead * T * E * F);
+    r.a.off = take(n, T * wide * F); r.b.off = take(n, T * std::max(vd, std::max(qd, kvd)) * F);
+    r.c.off = take(n, T * std::max(2 * hp.gdn_v_heads, kvd) * F);
+    r.d.off = take(n, T * wide * F); r.e.off = take(n, T * std::max(vd, qd) * F);
+    r.router.off = take(n, T * N * F); r.next.off = take(n, kAhead * T * N * F);
+    r.hidden.off = take(n, size_t(T) * K * hp.n_ff_exp * F); r.moe.off = take(n, T * E * F);
+    r.shh.off = take(n, T * std::max(1u, hp.n_ff_shexp) * F); r.sh.off = take(n, T * E * F);
     w_score = take(n, size_t(T) * hp.n_heads * max_seq * F);
     w_logits = take(n, size_t(kMaxEvery) * hp.vocab_size * F);
     work = [dev newBufferWithLength:n options:MTLResourceStorageModePrivate];
+    for (Ref* x : {&r.h, &r.x, &r.x2, &r.xn, &r.a, &r.b, &r.c, &r.d, &r.e, &r.router, &r.next, &r.hidden, &r.moe, &r.shh, &r.sh}) x->buf = work;
     n = 0;
-    s_in = take(n, T * E * F); s_rot = take(n, size_t(T) * hp.n_rope_dim * F); s_logits = take(n, size_t(kMaxEvery) * hp.vocab_size * F);
+    r.in.off = take(n, T * E * F); r.rot.off = take(n, size_t(T) * hp.n_rope_dim * F); s_logits = take(n, size_t(kMaxEvery) * hp.vocab_size * F);
     scores_stride = size_t(T) * N * (1 + kAhead) * F;
     pairs_stride = (size_t(T) * K * sizeof(Pair) + 255) / 256 * 256;
     s_scores = take(n, scores_stride * hp.n_layers); s_pairs = take(n, pairs_stride * hp.n_layers);
     s_shpair = take(n, size_t(T) * hp.n_layers * sizeof(Pair));
     shared = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+    r.in.buf = r.rot.buf = shared;
     mail = [dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
     if (!weights || !state || !work || !shared || !mail) {
         error = "Not enough GPU memory for the model's fixed weights and buffers";
         return false;
     }
 
+    const bool many = makeLarge(budget);
     if (!m.enableExpertPaging(budget, error)) return false;
     cache = m.expertCache();
+    large.wide = many && cache->capacity() >= 3 * N;  // one layer's experts in use and the next one's on their way
+    if (many && !large.wide) units_reason = "the expert cache is too small";
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
         const auto& w = m.layer(l);
         Layer& L = layers[l];
@@ -923,7 +982,7 @@ bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget,
     if (@available(macOS 15.0, *)) {
         if (residency) {
             id<MTLResidencySet> rs = (id<MTLResidencySet>)residency;
-            for (id<MTLBuffer> b : {weights, state, work, shared, mail}) [rs addAllocation:b];
+            for (id<MTLBuffer> b : {weights, state, work, shared, mail, wide_work, wide_shared}) if (b) [rs addAllocation:b];
             [rs commit];
         }
     }
@@ -960,7 +1019,7 @@ bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget,
 
     // Build every pipeline now: a missing kernel must fail here, not in the middle of a token.
     for (const char* k : {"rmsnorm", "gdn_conv", "gdn_qk", "gdn_delta", "gdn_gate", "attn_qk", "attn_v", "attn_score", "attn_softmax",
-                          "attn_mix", "ffn_add", "copy"}) {
+                          "attn_mix", "attn_gate", "accumulate", "ffn_add", "copy"}) {
         if (!pipe(k) || pipe(k).threadExecutionWidth != 32) {
             error = std::string("GPU kernel '") + k + "' is not usable on " + dev.name.UTF8String;
             return false;
@@ -981,13 +1040,66 @@ bool GatedDeltaMetal::Impl::init(HydroXLModel& m, uint32_t ctx, uint64_t budget,
     return true;
 }
 
+/// Room for many tokens, if this model's weights suit the matrix units. Takes it from the experts' budget.
+bool GatedDeltaMetal::Impl::makeLarge(uint64_t& budget) {
+    units.init(dev);
+    const auto no = [&](std::string why) { units_reason = std::move(why); return false; };
+    if (!units.available()) return no(units.reason());
+    const uint32_t E = hp.n_embd, N = hp.n_experts, K = std::min(hp.n_experts_used, N), ff = hp.n_ff_exp, hd = hp.n_head_dim;
+    bool ok = units.supports(MetalMatrixUnits::Attention{0, kWide, 0, hp.n_heads, hp.n_kv_heads, hd, 0, hd, hp.n_kv_heads * hd, 1.0f});
+    for (uint32_t l = 0; l < hp.n_layers && ok; ++l) {
+        const auto& w = model->layer(l);
+        const auto expert = [](const QuantTensorView& v, uint32_t rows, uint32_t cols) {
+            return MetalMatrixUnits::Weights{nil, 0, v.row_bytes, 0, rows, cols, static_cast<uint32_t>(v.type)};
+        };
+        ok = units.prepareAt(expert(w.ffn_gate_exps_view, ff, E), expert(w.ffn_up_exps_view, ff, E), expert(w.ffn_down_exps_view, E, ff));
+    }
+    if (!ok) return no("the model's formats or sizes do not suit them");
+
+    const size_t T = kWide, F = sizeof(float), H = 2;
+    const size_t vd = hp.gdn_v_heads * hp.gdn_head_dim, channels = 2 * hp.gdn_k_heads * hp.gdn_head_dim + vd;
+    const size_t qd = size_t(hp.n_heads) * hd, kvd = size_t(hp.n_kv_heads) * hd, wide = std::max(channels, 2 * qd);
+    const auto take = [](NSUInteger& at, size_t n) { const NSUInteger r = at; at += (n + 255) / 256 * 256; return r; };
+    Room& r = large;
+    NSUInteger n = 0;
+    for (Ref* x : {&r.h, &r.x, &r.x2, &r.moe, &r.sh}) x->off = take(n, T * E * F);
+    r.xn.off = take(n, kAhead * T * E * F);
+    r.shh.off = take(n, T * std::max(1u, hp.n_ff_shexp) * 2 * H);
+    // Recurrence and attention are done with their room before the experts need theirs.
+    const NSUInteger again = n;
+    r.a.off = take(n, T * wide * F); r.b.off = take(n, T * std::max(vd, std::max(qd, kvd)) * F);
+    r.c.off = take(n, T * std::max<size_t>(2 * hp.gdn_v_heads, kvd) * F);
+    r.d.off = take(n, T * wide * F); r.e.off = take(n, T * std::max(vd, qd) * F);
+    NSUInteger m = again;
+    r.gathered.off = take(m, T * K * E * H); r.hidden.off = take(m, T * K * ff * H); r.out.off = take(m, T * K * E * H);
+    n = std::max(n, m);
+    const NSUInteger private_bytes = n;
+    n = 0;
+    r.in.off = take(n, T * E * F); r.rot.off = take(n, T * hp.n_rope_dim * F);
+    r.router.off = take(n, T * N * F); r.next.off = take(n, kAhead * T * N * F);
+    r.experts.off = take(n, N * sizeof(MetalMatrixUnits::Expert)); r.tokens.off = take(n, T * K * 4);
+    r.pairs.off = take(n, T * K * 4); r.shares.off = take(n, T * K * F);
+    r.shpairs.off = take(n, T * sizeof(Pair));
+    if (budget / 8 < private_bytes + n) return no("the memory is needed for experts");
+    wide_work = [dev newBufferWithLength:private_bytes options:MTLResourceStorageModePrivate];
+    wide_shared = [dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+    if (!wide_work || !wide_shared) {
+        wide_work = wide_shared = nil;
+        return no("no memory for long passes");
+    }
+    for (Ref* x : {&r.h, &r.x, &r.x2, &r.xn, &r.a, &r.b, &r.c, &r.d, &r.e, &r.moe, &r.sh, &r.shh, &r.gathered, &r.hidden, &r.out}) x->buf = wide_work;
+    for (Ref* x : {&r.in, &r.rot, &r.router, &r.next, &r.experts, &r.tokens, &r.pairs, &r.shares, &r.shpairs}) x->buf = wide_shared;
+    budget -= private_bytes + n;
+    return true;
+}
+
 // ---------------------------------------------------------------- graph
 
-void GatedDeltaMetal::Impl::encodeDelta(Pass& p, const Layer& L, uint32_t T) {
+void GatedDeltaMetal::Impl::encodeDelta(Pass& p, const Layer& L, uint32_t T, const Room& r) {
     const uint32_t D = hp.gdn_head_dim, hk = hp.gdn_k_heads, hv = hp.gdn_v_heads, channels = (2 * hk + hv) * D;
-    mul(p, L.qkv, W(w_x), W(w_a), T);
-    mul(p, L.gate, W(w_x), W(w_b), T);
-    mul(p, L.ba, W(w_x), W(w_c), T);
+    product(p, L.qkv, r.x, r.a, T, r);
+    product(p, L.gate, r.x, r.b, T, r);
+    product(p, L.ba, r.x, r.c, T, r);
     barrier(p);
     Args a;
     a.cols = channels;
@@ -999,27 +1111,27 @@ void GatedDeltaMetal::Impl::encodeDelta(Pass& p, const Layer& L, uint32_t T) {
     a.eps = hp.rms_norm_eps;
     a.scale = 1.0f / std::sqrt(static_cast<float>(D));
     start(p, "gdn_conv", a);
-    bind(p, {W(w_a), L.conv_state, L.conv, W(w_d)});
+    bind(p, {r.a, L.conv_state, L.conv, r.d});
     threads(p, channels, 1, 1, 256);
     barrier(p);
     start(p, "gdn_qk", a);
-    bind(p, {W(w_d)});
+    bind(p, {r.d});
     groups(p, 2 * hk, T, 1);
     barrier(p);
     start(p, "gdn_delta", a);
-    bind(p, {W(w_d), W(w_c), L.rate, L.bias, L.memory, W(w_e)});
+    bind(p, {r.d, r.c, L.rate, L.bias, L.memory, r.e});
     groups(p, (hv * D + 3) / 4, 1, 1, 4);
     barrier(p);
     start(p, "gdn_gate", a);
-    bind(p, {W(w_e), L.head_norm, W(w_b)});
+    bind(p, {r.e, L.head_norm, r.b});
     groups(p, hv, T, 1);
 }
 
-void GatedDeltaMetal::Impl::encodeAttention(Pass& p, const Layer& L, uint32_t T, uint32_t pos) {
+void GatedDeltaMetal::Impl::encodeAttention(Pass& p, const Layer& L, uint32_t T, uint32_t pos, const Room& r) {
     const uint32_t hd = hp.n_head_dim, nh = hp.n_heads, nkv = hp.n_kv_heads;
-    mul(p, L.q, W(w_x), W(w_a), T);
-    mul(p, L.k, W(w_x), W(w_b), T);
-    mul(p, L.v, W(w_x), W(w_c), T);
+    product(p, L.q, r.x, r.a, T, r);
+    product(p, L.k, r.x, r.b, T, r);
+    product(p, L.v, r.x, r.c, T, r);
     barrier(p);
     Args a;
     a.dim = hd;
@@ -1031,23 +1143,35 @@ void GatedDeltaMetal::Impl::encodeAttention(Pass& p, const Layer& L, uint32_t T,
     a.heads = nh;
     a.in_stride = 2 * hd;
     start(p, "attn_qk", a);
-    bind(p, {W(w_a), L.q_norm, S(s_rot), W(w_d), L.keys});
+    bind(p, {r.a, L.q_norm, r.rot, r.d, L.keys});
     [p.enc setThreadgroupMemoryLength:tg atIndex:0];
     groups(p, nh, T, 1);
     a.heads = nkv;
     a.in_stride = hd;
     a.flag = 1;
     start(p, "attn_qk", a);
-    bind(p, {W(w_b), L.k_norm, S(s_rot), W(w_d), L.keys});
+    bind(p, {r.b, L.k_norm, r.rot, r.d, L.keys});
     [p.enc setThreadgroupMemoryLength:tg atIndex:0];
     groups(p, nkv, T, 1);
     Args v;
     v.pos = pos;
     v.cols = nkv * hd;
     start(p, "attn_v", v);
-    bind(p, {W(w_c), L.values});
+    bind(p, {r.c, L.values});
     threads(p, NSUInteger(T) * nkv * hd, 1, 1, 256);
     barrier(p);
+    if (r.wide) {
+        units.attend(p.enc, {pos, T, 0, nh, nkv, hd, 0, hd, nkv * hd, 1.0f / std::sqrt(static_cast<float>(hd))}, at(r.d), at(L.keys), at(L.values), at(r.e));
+        ++p.dispatches;
+        barrier(p);
+        Args o;
+        o.dim = hd;
+        o.heads = nh;
+        start(p, "attn_gate", o);
+        bind(p, {r.e, r.a});
+        threads(p, hd / 4, nh, T, 64);
+        return;
+    }
     Args s;
     s.dim = hd;
     s.heads = nh;
@@ -1056,7 +1180,7 @@ void GatedDeltaMetal::Impl::encodeAttention(Pass& p, const Layer& L, uint32_t T,
     s.out_stride = max_seq;
     s.scale = 1.0f / std::sqrt(static_cast<float>(hd));
     start(p, "attn_score", s);
-    bind(p, {W(w_d), L.keys, W(w_score)});
+    bind(p, {r.d, L.keys, W(w_score)});
     groups(p, (pos + T + 3) / 4, nh, T, 4);
     barrier(p);
     start(p, "attn_softmax", s);
@@ -1064,41 +1188,50 @@ void GatedDeltaMetal::Impl::encodeAttention(Pass& p, const Layer& L, uint32_t T,
     groups(p, nh, T, 1);
     barrier(p);
     start(p, "attn_mix", s);
-    bind(p, {W(w_score), L.values, W(w_a), W(w_e)});
+    bind(p, {W(w_score), L.values, r.a, r.e});
     threads(p, hd / 4, nh, T, 64);
 }
 
 /// Up to the router's scores, and a guess at the next layer's.
-void GatedDeltaMetal::Impl::encodeFront(Pass& p, uint32_t l, uint32_t T, uint32_t pos) {
+void GatedDeltaMetal::Impl::encodeFront(Pass& p, uint32_t l, uint32_t T, uint32_t pos, const Room& r) {
     const Layer& L = layers[l];
     if (l == 0) {  // later layers get their input from ffn_add
         // The CPU may write the next input while this command buffer is still retiring, so the GPU only reads it.
-        norm(p, S(s_in), L.attn_norm, W(w_x), T);
+        norm(p, r.in, L.attn_norm, r.x, T);
         [p.enc setComputePipelineState:pipe("copy")];
-        bind(p, {S(s_in), W(w_h)}, 0);
+        bind(p, {r.in, r.h}, 0);
         threads(p, NSUInteger(T) * hp.n_embd, 1, 1, 256);
         ++p.dispatches;
         barrier(p);
     }
-    if (hp.isRecurrentLayer(l)) encodeDelta(p, L, T);
-    else encodeAttention(p, L, T, pos);
+    if (hp.isRecurrentLayer(l)) encodeDelta(p, L, T, r);
+    else encodeAttention(p, L, T, pos, r);
     barrier(p);
-    mul(p, L.out, W(w_e), W(w_h), T, true);
+    if (r.wide) {
+        product(p, L.out, r.e, r.moe, T, r);
+        barrier(p);
+        [p.enc setComputePipelineState:pipe("accumulate")];
+        bind(p, {r.moe, r.h}, 0);
+        threads(p, NSUInteger(T) * hp.n_embd / 4, 1, 1, 256);
+        ++p.dispatches;
+    } else {
+        mul(p, L.out, r.e, r.h, T, true);
+    }
     barrier(p);
     const uint32_t guesses = guessed(l);
     const NSUInteger x_step = NSUInteger(T) * hp.n_embd * sizeof(float), r_step = NSUInteger(T) * hp.n_experts * sizeof(float);
-    norm(p, W(w_h), L.ffn_norm, W(w_x2), T, guesses, guesses > 0 ? layers[l + 1].ffn_norm : Ref{}, guesses > 1 ? layers[l + 2].ffn_norm : Ref{}, W(w_xn));
+    norm(p, r.h, L.ffn_norm, r.x2, T, guesses, guesses > 0 ? layers[l + 1].ffn_norm : Ref{}, guesses > 1 ? layers[l + 2].ffn_norm : Ref{}, r.xn);
     barrier(p);
-    mul(p, L.router, W(w_x2), W(w_router), T);
-    for (uint32_t d = 0; d < guesses; ++d) mul(p, layers[l + 1 + d].router_q8, W(w_xn + d * x_step), W(w_next + d * r_step), T);
-    if (hp.n_ff_shexp) {
+    product(p, L.router, r.x2, r.router, T, r);
+    for (uint32_t d = 0; d < guesses; ++d) product(p, layers[l + 1 + d].router_q8, after(r.xn, d * x_step), after(r.next, d * r_step), T, r);
+    if (hp.n_ff_shexp && !r.wide) {
         Args a;
         a.rows = hp.n_ff_shexp;
         a.cols = hp.n_embd;
         a.row_bytes = L.sh_gate.row_bytes;
         a.row_bytes2 = L.sh_up.row_bytes;
         start(p, "expert_in", a, L.sh_gate.type, L.sh_up.type);
-        bind(p, {S(s_shpair + size_t(l) * kTile * sizeof(Pair)), W(w_x2), W(w_shh)});
+        bind(p, {S(s_shpair + size_t(l) * kTile * sizeof(Pair)), r.x2, r.shh});
         groups(p, rowGroups(a.rows), T, 1, 4);
     }
     barrier(p);
@@ -1106,6 +1239,7 @@ void GatedDeltaMetal::Impl::encodeFront(Pass& p, uint32_t l, uint32_t T, uint32_
 
 void GatedDeltaMetal::Impl::encodeBack(Pass& p, uint32_t l, uint32_t T) {
     const Layer& L = layers[l];
+    const Room& r = small;
     const uint32_t K = std::min(hp.n_experts_used, hp.n_experts);
     const Ref pairs = S(s_pairs + l * pairs_stride);
     Args a;
@@ -1114,7 +1248,7 @@ void GatedDeltaMetal::Impl::encodeBack(Pass& p, uint32_t l, uint32_t T) {
     a.row_bytes = L.e_gate_row;
     a.row_bytes2 = L.e_up_row;
     start(p, "expert_in", a, L.e_gate, L.e_up);
-    bind(p, {pairs, W(w_x2), W(w_hidden)});
+    bind(p, {pairs, r.x2, r.hidden});
     groups(p, rowGroups(a.rows), NSUInteger(T) * K, 1, 4);
     if (hp.n_ff_shexp) {
         Args b;
@@ -1123,7 +1257,7 @@ void GatedDeltaMetal::Impl::encodeBack(Pass& p, uint32_t l, uint32_t T) {
         b.used = 1;
         b.row_bytes = L.sh_down.row_bytes;
         start(p, "expert_out", b, L.sh_down.type);
-        bind(p, {S(s_shpair + size_t(l) * kTile * sizeof(Pair)), W(w_shh), W(w_sh)});
+        bind(p, {S(s_shpair + size_t(l) * kTile * sizeof(Pair)), r.shh, r.sh});
         groups(p, rowGroups(b.rows), T, 1, 4);
     }
     barrier(p);
@@ -1133,7 +1267,7 @@ void GatedDeltaMetal::Impl::encodeBack(Pass& p, uint32_t l, uint32_t T) {
     o.used = K;
     o.row_bytes = L.e_down_row;
     start(p, "expert_out", o, L.e_down);
-    bind(p, {pairs, W(w_hidden), W(w_moe)});
+    bind(p, {pairs, r.hidden, r.moe});
     groups(p, rowGroups(o.rows), T, 1, 4);
     barrier(p);
     Args f;
@@ -1141,15 +1275,75 @@ void GatedDeltaMetal::Impl::encodeBack(Pass& p, uint32_t l, uint32_t T) {
     f.eps = hp.rms_norm_eps;
     f.gated = hp.n_ff_shexp ? (hp.shexp_gated ? 2 : 1) : 0;
     start(p, "ffn_add", f);
-    bind(p, {W(w_h), W(w_moe), W(w_sh), f.gated == 2 ? L.shexp_gate_inp : W(w_h), W(w_x2),
-             l + 1 < hp.n_layers ? layers[l + 1].attn_norm : output_norm, W(w_x)});
+    bind(p, {r.h, r.moe, r.sh, f.gated == 2 ? L.shexp_gate_inp : r.h, r.x2,
+             l + 1 < hp.n_layers ? layers[l + 1].attn_norm : output_norm, r.x});
     [p.enc setThreadgroupMemoryLength:32 atIndex:0];
     groups(p, T, 1, 1, wideGroup());
     barrier(p);
 }
 
-void GatedDeltaMetal::Impl::encodeHead(Pass& p, uint32_t T, uint32_t rows) {
-    mul(p, head, W(w_x + size_t(T - rows) * hp.n_embd * sizeof(float)), W(w_logits), rows);  // ffn_add normalised it
+/// The experts of many tokens, sorted by expert, and the next layer's input.
+void GatedDeltaMetal::Impl::encodeBackWide(Pass& p, uint32_t l, uint32_t T, const Served& s) {
+    const Layer& L = layers[l];
+    const Room& r = large;
+    const uint32_t K = std::min(hp.n_experts_used, hp.n_experts), E = hp.n_embd, ff = hp.n_ff_exp;
+    const MetalMatrixUnits::Weights gate{nil, 0, L.e_gate_row, 0, ff, E, static_cast<uint32_t>(L.e_gate)},
+        up{nil, 0, L.e_up_row, 0, ff, E, static_cast<uint32_t>(L.e_up)}, down{nil, 0, L.e_down_row, 0, E, ff, static_cast<uint32_t>(L.e_down)};
+    units.gather(p.enc, at(r.tokens), s.rows * K, at(r.x2), at(r.gathered), E);
+    // The shared expert's results stay in half precision between its products, so the units have to do all three.
+    const bool shared = hp.n_ff_shexp > 0;
+    const bool shared_units = shared && T >= MetalMatrixUnits::kMinBatch && units.supports(unit(L.sh_gate)) &&
+                              units.supports(unit(L.sh_up)) && units.supports(unit(L.sh_down));
+    const Ref first_half = r.shh, both = after(r.shh, size_t(T) * hp.n_ff_shexp * 2);
+    if (shared && !shared_units) {
+        auto* sp = reinterpret_cast<Pair*>(static_cast<uint8_t*>(r.shpairs.buf.contents) + r.shpairs.off);
+        for (uint32_t t = 0; t < T; ++t) {
+            sp[t] = {weights.gpuAddress + L.sh_gate.at.off, weights.gpuAddress + L.sh_up.at.off, weights.gpuAddress + L.sh_down.at.off, 1.0f, t};
+        }
+        Args a;
+        a.rows = hp.n_ff_shexp;
+        a.cols = E;
+        a.row_bytes = L.sh_gate.row_bytes;
+        a.row_bytes2 = L.sh_up.row_bytes;
+        start(p, "expert_in", a, L.sh_gate.type, L.sh_up.type);
+        bind(p, {r.shpairs, r.x2, r.shh});
+        groups(p, rowGroups(a.rows), T, 1, 4);
+    }
+    if (shared_units) units.multiply(p.enc, unit(L.sh_gate), at(r.x2), at(first_half), T, {.half_out = true});
+    barrier(p);
+    units.gateUp(p.enc, gate, up, at(r.experts), s.experts, s.most, at(r.gathered), at(r.hidden));
+    if (shared_units) units.multiply(p.enc, unit(L.sh_up), at(r.x2), at(both), T, {.gate = at(first_half)});
+    barrier(p);
+    units.down(p.enc, down, at(r.experts), s.experts, s.most, at(r.hidden), at(r.out));
+    if (shared_units) units.multiply(p.enc, unit(L.sh_down), at(both), at(r.sh), T, {.half_x = true});
+    if (shared && !shared_units) {
+        Args b;
+        b.rows = E;
+        b.cols = hp.n_ff_shexp;
+        b.used = 1;
+        b.row_bytes = L.sh_down.row_bytes;
+        start(p, "expert_out", b, L.sh_down.type);
+        bind(p, {r.shpairs, r.shh, r.sh});
+        groups(p, rowGroups(b.rows), T, 1, 4);
+    }
+    barrier(p);
+    units.reduce(p.enc, at(r.out), at(r.shares), at(r.pairs), at(after(r.h, size_t(s.first) * E * sizeof(float))), s.rows, K, E);
+    barrier(p);
+    p.dispatches += shared_units ? 7 : 4;
+    Args f;
+    f.cols = E;
+    f.eps = hp.rms_norm_eps;
+    f.gated = hp.n_ff_shexp ? (hp.shexp_gated ? 2 : 1) : 0;
+    f.flag = 1;
+    start(p, "ffn_add", f);
+    bind(p, {r.h, r.h, r.sh, f.gated == 2 ? L.shexp_gate_inp : r.h, r.x2, l + 1 < hp.n_layers ? layers[l + 1].attn_norm : output_norm, r.x});
+    [p.enc setThreadgroupMemoryLength:32 atIndex:0];
+    groups(p, T, 1, 1, wideGroup());
+    barrier(p);
+}
+
+void GatedDeltaMetal::Impl::encodeHead(Pass& p, uint32_t T, const Room& r, uint32_t rows) {
+    mul(p, head, after(r.x, size_t(T - rows) * hp.n_embd * sizeof(float)), W(w_logits), rows);  // ffn_add normalised it
     barrier(p);
 }
 
@@ -1178,6 +1372,105 @@ void GatedDeltaMetal::Impl::guess(uint32_t l, const float* scores, uint32_t T, u
     cache->prefetch(l, order.data(), n);
 }
 
+bool GatedDeltaMetal::Impl::choose(const float* scores, float* p, uint32_t* best, float* shares) const {
+    const uint32_t N = hp.n_experts, K = std::min(hp.n_experts_used, N);
+    for (uint32_t i = 0; i < N; ++i) {
+        if (!std::isfinite(scores[i])) return false;
+        p[i] = scores[i];
+    }
+    softmax_inplace(p, N);
+    std::iota(best, best + N, 0u);
+    std::partial_sort(best, best + K, best + N, [&](uint32_t a, uint32_t b) { return p[a] != p[b] ? p[a] > p[b] : a < b; });
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < K; ++i) sum += p[best[i]];
+    const float div = hp.norm_expert_weights ? std::max(sum, 6.103515625e-5f) : 1.0f;
+    for (uint32_t i = 0; i < K; ++i) shares[i] = p[best[i]] / div * hp.expert_weights_scale;
+    return true;
+}
+
+/// Starts reading the experts many tokens will probably need in layer l, the most wanted first.
+void GatedDeltaMetal::Impl::guessWide(uint32_t l, const float* scores, uint32_t T) {
+    const uint32_t N = hp.n_experts, width = predict_width;
+    struct Job { const float* scores; uint32_t N, width; std::vector<std::atomic<uint32_t>> votes; } job{scores, N, width, std::vector<std::atomic<uint32_t>>(N)};
+    hydroxl_parallel_for(T, 32, [](uint32_t from, uint32_t to, void* ctx) {
+        Job& j = *static_cast<Job*>(ctx);
+        std::vector<uint32_t> o(j.N);
+        for (uint32_t t = from; t < to; ++t) {
+            const float* r = j.scores + size_t(t) * j.N;
+            std::iota(o.begin(), o.end(), 0u);
+            std::nth_element(o.begin(), o.begin() + j.width - 1, o.end(), [&](uint32_t a, uint32_t b) { return r[a] > r[b]; });
+            for (uint32_t i = 0; i < j.width; ++i) j.votes[o[i]].fetch_add(1, std::memory_order_relaxed);
+        }
+    }, &job);
+    std::vector<std::pair<uint32_t, uint32_t>> ranked;
+    for (uint32_t i = 0; i < N; ++i) if (const uint32_t v = job.votes[i].load()) ranked.emplace_back(v, i);
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+    std::vector<uint32_t> wanted;
+    for (const auto& r : ranked) wanted.push_back(r.second);
+    cache->prefetch(l, wanted.data(), static_cast<uint32_t>(wanted.size()), true);
+}
+
+/// What serve() does, for tokens `first` to T of a wide pass: their experts, each with the tokens that chose it.
+bool GatedDeltaMetal::Impl::serveWide(uint32_t l, uint32_t T, uint32_t first, Served& s, std::string& error) {
+    const auto t0 = Clock::now();
+    const uint32_t N = hp.n_experts, K = std::min(hp.n_experts_used, N), rows = T - first;
+    const auto cpu = [&](const Ref& r) { return static_cast<uint8_t*>(r.buf.contents) + r.off; };
+    const float* scores = reinterpret_cast<const float*>(cpu(large.router)) + size_t(first) * N;
+    auto* pairs = reinterpret_cast<uint32_t*>(cpu(large.pairs));
+    s = Served{first, rows, 0, 0, {}};
+    struct Job { const Impl* self; const float* scores; uint32_t N, K; uint32_t* ids; float* shares; std::atomic<bool> bad{false}; }
+        job{this, scores, N, K, pairs, reinterpret_cast<float*>(cpu(large.shares))};
+    hydroxl_parallel_for(rows, 16, [](uint32_t from, uint32_t to, void* ctx) {
+        Job& j = *static_cast<Job*>(ctx);
+        std::vector<float> p(j.N);
+        std::vector<uint32_t> o(j.N);
+        for (uint32_t t = from; t < to; ++t) {
+            if (!j.self->choose(j.scores + size_t(t) * j.N, p.data(), o.data(), j.shares + size_t(t) * j.K)) j.bad = true;
+            std::copy(o.begin(), o.begin() + j.K, j.ids + size_t(t) * j.K);
+        }
+    }, &job);
+    if (job.bad) {
+        error = "The GPU produced invalid router scores in layer " + std::to_string(l);
+        return false;
+    }
+    std::vector<uint32_t> count(N, 0), place(N, 0);
+    for (size_t i = 0; i < size_t(rows) * K; ++i) ++count[pairs[i]];
+    ids.clear();
+    uint32_t sum = 0;
+    for (uint32_t e = 0; e < N; ++e) {
+        if (!count[e]) continue;
+        ids.push_back(e);
+        place[e] = sum;
+        sum += count[e];
+        s.most = std::max(s.most, count[e]);
+    }
+    s.experts = static_cast<uint32_t>(ids.size());
+    got.resize(ids.size());
+    if (!cache->acquire(l, ids.data(), s.experts, got.data(), error)) return false;
+    held.emplace_back(l, ids);
+    // The next layers' guesses come after what this one needed.
+    for (uint32_t d = 0; d < guessed(l); ++d) {
+        if (l + 1 + d + 1 == hp.n_layers) break;  // few tokens need the last layer's experts
+        guessWide(l + 1 + d, reinterpret_cast<const float*>(cpu(large.next)) + size_t(d) * T * N, T);
+    }
+    auto* list = reinterpret_cast<MetalMatrixUnits::Expert*>(cpu(large.experts));
+    for (uint32_t i = 0; i < s.experts; ++i) {
+        list[i] = {address(got[i].gate), address(got[i].up), address(got[i].down), place[ids[i]], count[ids[i]]};
+    }
+    auto* tokens = reinterpret_cast<uint32_t*>(cpu(large.tokens));
+    for (size_t i = 0; i < size_t(rows) * K; ++i) {  // from expert numbers to places in the sorted list
+        const uint32_t at = place[pairs[i]]++;
+        tokens[at] = first + static_cast<uint32_t>(i / K);
+        pairs[i] = at;
+    }
+    s.by_use = ids;
+    std::stable_sort(s.by_use.begin(), s.by_use.end(), [&](uint32_t a, uint32_t b) { return count[a] > count[b]; });
+    st.cpu_ops += rows;
+    ++st.handoffs;
+    st.serve_ms += msSince(t0);
+    return true;
+}
+
 /// Turns a layer's router scores into experts the GPU can read. The choice is made by the code the CPU graph uses.
 bool GatedDeltaMetal::Impl::serve(uint32_t l, uint32_t T, std::string& error) {
     const auto t0 = Clock::now();
@@ -1190,24 +1483,15 @@ bool GatedDeltaMetal::Impl::serve(uint32_t l, uint32_t T, std::string& error) {
     }
 
     ids.clear();
+    std::vector<float> shares(K);
     for (uint32_t t = 0; t < T; ++t) {
-        std::copy(scores + size_t(t) * N, scores + size_t(t + 1) * N, probs.begin());
-        for (float v : probs) {
-            if (!std::isfinite(v)) {
-                error = "The GPU produced invalid router scores in layer " + std::to_string(l);
-                return false;
-            }
+        if (!choose(scores + size_t(t) * N, probs.data(), order.data(), shares.data())) {
+            error = "The GPU produced invalid router scores in layer " + std::to_string(l);
+            return false;
         }
-        softmax_inplace(probs.data(), N);
-        std::iota(order.begin(), order.end(), 0u);
-        std::partial_sort(order.begin(), order.begin() + K, order.end(),
-                          [&](uint32_t a, uint32_t b) { return probs[a] != probs[b] ? probs[a] > probs[b] : a < b; });
-        float sum = 0.0f;
-        for (uint32_t i = 0; i < K; ++i) sum += probs[order[i]];
-        const float div = hp.norm_expert_weights ? std::max(sum, 6.103515625e-5f) : 1.0f;
         for (uint32_t i = 0; i < K; ++i) {
             Pair& q = pairs[size_t(t) * K + i];
-            q.weight = probs[order[i]] / div * hp.expert_weights_scale;
+            q.weight = shares[i];
             q.token = t;
             q.gate = order[i];  // the expert's number, until its address is known
             ids.push_back(order[i]);
@@ -1240,18 +1524,18 @@ bool GatedDeltaMetal::Impl::runSplit(uint32_t T, uint32_t pos, uint32_t logits, 
         p = begin();
         if (l > 0) encodeBack(p, l - 1, T);
         if (l < hp.n_layers) {
-            encodeFront(p, l, T, pos);
+            encodeFront(p, l, T, pos, small);
             [p.enc setComputePipelineState:pipe("copy")];
-            bind(p, {W(w_router), S(s_scores + l * scores_stride)}, 0);
+            bind(p, {small.router, S(s_scores + l * scores_stride)}, 0);
             threads(p, NSUInteger(T) * N, 1, 1, 256);
             ++p.dispatches;
             if (const uint32_t g = guessed(l)) {
-                bind(p, {W(w_next), S(s_scores + l * scores_stride + size_t(T) * N * sizeof(float))}, 0);
+                bind(p, {small.next, S(s_scores + l * scores_stride + size_t(T) * N * sizeof(float))}, 0);
                 threads(p, NSUInteger(T) * N * g, 1, 1, 256);
                 ++p.dispatches;
             }
         } else if (logits) {
-            encodeHead(p, T, logits);
+            encodeHead(p, T, small, logits);
             shareLogits(p, "copy", logits);
         }
         [p.enc endEncoding];
@@ -1260,6 +1544,39 @@ bool GatedDeltaMetal::Impl::runSplit(uint32_t T, uint32_t pos, uint32_t logits, 
         const bool ok = finish(p, error);
         releaseHeld();
         if (!ok || (l < hp.n_layers && !serve(l, T, error))) return false;
+    }
+    return true;
+}
+
+/// Many tokens at once, a command buffer per layer. Each expert is read once for all tokens that chose it, and the next
+/// layers' experts are fetched while the GPU works.
+bool GatedDeltaMetal::Impl::runWide(uint32_t T, uint32_t pos, bool logits, std::string& error) {
+    cache->allowGrowth(true);
+    // A pass goes through every layer, so the oldest experts are those it needs next. What it used least makes room
+    // instead, and every layer keeps its favourites for the tokens that follow.
+    const uint32_t keep = (cache->capacity() - 2 * hp.n_experts) / hp.n_layers;
+    Served s;
+    for (uint32_t l = 0; l <= hp.n_layers; ++l) {
+        if (l == hp.n_layers && !logits) break;  // the state is complete
+        const auto t0 = Clock::now();
+        Pass p = begin();
+        units.restart();
+        if (l > 0) encodeBackWide(p, l - 1, T, s);
+        if (l < hp.n_layers) {
+            encodeFront(p, l, T, pos, large);
+        } else {
+            encodeHead(p, T, large);
+            shareLogits(p, "copy");
+        }
+        [p.enc endEncoding];
+        st.encode_ms += msSince(t0);
+        [p.cb commit];
+        const bool ok = finish(p, error);
+        releaseHeld();
+        if (!ok) return false;
+        if (l > 0 && s.by_use.size() > keep) cache->demote(l - 1, s.by_use.data() + keep, static_cast<uint32_t>(s.by_use.size()) - keep);
+        const bool last = l + 1 == hp.n_layers;
+        if (l < hp.n_layers && !(last && !logits) && !serveWide(l, T, last ? T - 1 : 0, s, error)) return false;
     }
     return true;
 }
@@ -1291,13 +1608,13 @@ GatedDeltaMetal::Impl::Token GatedDeltaMetal::Impl::encodeToken(uint32_t pos, bo
         barrier(p);
     };
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
-        encodeFront(p, l, 1, pos);
+        encodeFront(p, l, 1, pos, small);
         [p.enc setComputePipelineState:pipe("share")];
-        bind(p, {W(w_router), S(s_scores + l * scores_stride)}, 0);
+        bind(p, {small.router, S(s_scores + l * scores_stride)}, 0);
         threads(p, N, 1, 1, 256);
         ++p.dispatches;
         if (const uint32_t g = guessed(l)) {
-            bind(p, {W(w_next), S(s_scores + l * scores_stride + size_t(N) * sizeof(float))}, 0);
+            bind(p, {small.next, S(s_scores + l * scores_stride + size_t(N) * sizeof(float))}, 0);
             threads(p, N * g, 1, 1, 256);
             ++p.dispatches;
         }
@@ -1305,7 +1622,7 @@ GatedDeltaMetal::Impl::Token GatedDeltaMetal::Impl::encodeToken(uint32_t pos, bo
         encodeBack(p, l, 1);
     }
     if (logits) {
-        encodeHead(p, 1);
+        encodeHead(p, 1, small);
         shareLogits(p, "share");
     }
     signal(false);
@@ -1450,14 +1767,18 @@ bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t
     const uint32_t E = hp.n_embd, half = hp.n_rope_dim / 2, K = std::min(hp.n_experts_used, hp.n_experts);
     auto* base = static_cast<uint8_t*>(shared.contents);
     for (uint32_t done = 0; done < count;) {
-        const uint32_t T = std::min(tile(), count - done);
+        const bool many = large.wide && !every && count - done >= kWideFrom;
+        const uint32_t T = std::min(many ? kWide : tile(), count - done);
         const bool last = done + T == count;
+        const Room& room = many ? large : small;
+        auto* in = reinterpret_cast<float*>(static_cast<uint8_t*>(room.in.buf.contents) + room.in.off);
+        auto* rotation = reinterpret_cast<float*>(static_cast<uint8_t*>(room.rot.buf.contents) + room.rot.off);
         for (uint32_t t = 0; t < T; ++t) {
-            if (!model->embedToken(tokens[done + t], reinterpret_cast<float*>(base + s_in) + size_t(t) * E)) {
+            if (!model->embedToken(tokens[done + t], in + size_t(t) * E)) {
                 error = "Invalid token_id=" + std::to_string(tokens[done + t]);
                 return false;
             }
-            float* rot = reinterpret_cast<float*>(base + s_rot) + size_t(t) * half * 2;
+            float* rot = rotation + size_t(t) * half * 2;
             for (uint32_t i = 0; i < half; ++i) {  // as rope_apply_ext computes it
                 const float theta = hp.rope_freq_scale / std::pow(hp.rope_freq_base, static_cast<float>(2 * i) / static_cast<float>(hp.n_rope_dim));
                 const float angle = static_cast<float>(pos + done + t) * theta;
@@ -1479,7 +1800,7 @@ bool GatedDeltaMetal::Impl::run(const uint32_t* tokens, uint32_t count, uint32_t
                 if (ahead.valid()) token = ahead.get();  // kept: it may still fit the next token
                 settle();
             }
-            if (!(whole ? runSignalled(pos + done, want && last, error) : runSplit(T, pos + done, !want || !last ? 0 : every ? T : 1, error))) {
+            if (!(whole ? runSignalled(pos + done, want && last, error) : many ? runWide(T, pos + done, want && last, error) : runSplit(T, pos + done, !want || !last ? 0 : every ? T : 1, error))) {
                 releaseHeld();
                 if (!whole || !signal_failed) return false;
                 // The recurrent state is half updated. Rebuild it the slower, documented way and go on like that.
@@ -1527,10 +1848,12 @@ bool GatedDeltaMetal::run(const uint32_t* tokens, uint32_t count, uint32_t pos_s
 bool GatedDeltaMetal::save(std::string& error) { @autoreleasepool { return impl_->copyState(false, error); } }
 bool GatedDeltaMetal::restore(std::string& error) { @autoreleasepool { return impl_->copyState(true, error); } }
 uint32_t GatedDeltaMetal::nextPosition() const { return impl_->next_pos; }
-uint32_t GatedDeltaMetal::maxBatch() const { return impl_->cache ? impl_->tile() : 1; }
+const std::string& GatedDeltaMetal::unitsReason() const { return impl_->units_reason; }
+uint32_t GatedDeltaMetal::maxBatch() const { return impl_->cache ? impl_->widest() : 1; }
 std::string GatedDeltaMetal::deviceName() const { return impl_->dev ? impl_->dev.name.UTF8String : ""; }
 uint64_t GatedDeltaMetal::gpuBytes() const {
-    return impl_->weights.length + impl_->state.length + impl_->work.length + impl_->shared.length + impl_->mail.length;
+    return impl_->weights.length + impl_->state.length + impl_->work.length + impl_->shared.length + impl_->mail.length +
+           impl_->wide_work.length + impl_->wide_shared.length;
 }
 bool GatedDeltaMetal::sharedSignalling() const { return impl_->signalling; }
 void GatedDeltaMetal::setSharedSignalling(bool on, uint32_t gpu_wait_polls) {
