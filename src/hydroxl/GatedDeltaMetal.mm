@@ -1320,10 +1320,8 @@ bool GatedDeltaMetal::Impl::await(const Pass& p, uint32_t value) {
 bool GatedDeltaMetal::Impl::runSignalled(uint32_t pos, bool logits, std::string& error) {
     cache->allowGrowth(false);  // the running command buffer would not know new chunks
     auto* box = reinterpret_cast<std::atomic<uint32_t>*>(mail.contents);
-    if (ahead.valid()) {
-        token = ahead.get();
-        if (token.pos != pos || token.logits != logits) token = Token{};
-    }
+    if (ahead.valid()) token = ahead.get();
+    if (token.pos != pos || token.logits != logits) token = Token{};  // also one kept from before a batch
     if (!token.pass.cb) {
         token = encodeToken(pos, logits);
         st.encode_ms += token.encode_ms;  // otherwise it happened while the GPU was busy
