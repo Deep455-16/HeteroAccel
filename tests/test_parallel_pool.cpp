@@ -9,6 +9,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <thread>
 #include <vector>
 
@@ -29,6 +31,38 @@ bool loopIsExact(uint32_t total, uint32_t chunk) {
     return true;
 }
 
+/// Work that arrives just as the workers fall asleep, after about 250 us without any. A wake-up that gets lost leaves the
+/// caller waiting forever: on x86 this now and then stopped test_arch_parity until its time was up.
+void testFallingAsleep() {
+    using Clock = std::chrono::steady_clock;
+    std::atomic<uint32_t> rounds{0};
+    std::atomic<bool> done{false};
+    std::thread watch([&] {
+        uint32_t seen = 0;
+        for (auto since = Clock::now(); !done; std::this_thread::sleep_for(std::chrono::milliseconds(20))) {
+            if (rounds != seen) {
+                seen = rounds;
+                since = Clock::now();
+            } else if (Clock::now() - since > std::chrono::seconds(60)) {
+                std::cerr << "FAIL: a worker slept through a parallel loop, after " << seen << " of them\n" << std::flush;
+                std::_Exit(1);
+            }
+        }
+    });
+    bool ok = true;
+    uint32_t random = 1;
+    for (const auto end = Clock::now() + std::chrono::seconds(2); Clock::now() < end; ++rounds) {
+        random = random * 1103515245u + 12345u;
+        const auto until = Clock::now() + std::chrono::nanoseconds(240000 + (random >> 16) % 25000);
+        while (Clock::now() < until) {}
+        ok &= loopIsExact(8, 1);
+    }
+    done = true;
+    watch.join();
+    AGR_CHECK(ok && rounds > 100);
+    std::cout << "  " << rounds << " loops began as the workers fell asleep\n";
+}
+
 } // namespace
 
 int main() {
@@ -40,6 +74,7 @@ int main() {
         ok &= loopIsExact(64, 1) && loopIsExact(3, 1);
     }
     AGR_CHECK(ok);
+    testFallingAsleep();
 
     std::atomic<bool> all{true};
     std::vector<std::thread> callers;

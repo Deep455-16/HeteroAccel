@@ -157,8 +157,11 @@ public:
         done_count_.store(0, std::memory_order_relaxed);
 
         const uint64_t next_gen = gen_.load(std::memory_order_relaxed) + 1u;
-        gen_.store(next_gen, std::memory_order_release);
-        if (sleeping_.load(std::memory_order_acquire) > 0) {
+        // Sequentially consistent, as in worker_loop(): this thread announces work and then looks for sleepers, a worker
+        // announces its sleep and then looks for work. With weaker ordering a processor may look first (x86 does), both
+        // see nothing, and the worker sleeps through the job while this thread waits for it forever.
+        gen_.store(next_gen, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
             std::lock_guard<std::mutex> lk(mu_);
             cv_.notify_all();
         }
@@ -228,9 +231,9 @@ private:
                 }
             }
             if (gen_.load(std::memory_order_acquire) == seen) {
-                sleeping_.fetch_add(1, std::memory_order_acq_rel);
+                sleeping_.fetch_add(1, std::memory_order_seq_cst);
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return gen_.load(std::memory_order_acquire) != seen; });
+                cv_.wait(lk, [&] { return gen_.load(std::memory_order_seq_cst) != seen; });
                 sleeping_.fetch_sub(1, std::memory_order_acq_rel);
             }
             (void)woke;

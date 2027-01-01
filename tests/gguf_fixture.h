@@ -247,12 +247,18 @@ struct TinyLlamaSpec {
     uint64_t seed = 1234;
     float    weight_scale = 0.08f;
     std::string arch = "llama";
+    uint32_t extra_words = 0;  ///< More words in the vocabulary, which makes the end token rarer
 };
 
 // Writes a minimal Llama-architecture GGUF (F32 weights). Returns vocabulary size.
 inline uint32_t writeTinyLlama(const std::string& path, const TinyLlamaSpec& sp = {}) {
     GgufWriter w;
     TinyVocab vocab = makeSpmVocab();
+    for (uint32_t i = 0; i < sp.extra_words; ++i) {
+        vocab.tokens.push_back("\xE2\x96\x81w" + std::to_string(i));
+        vocab.scores.push_back(-3.0f);
+        vocab.types.push_back(1);
+    }
     const uint32_t n_vocab = (uint32_t)vocab.tokens.size();
     const uint32_t head_dim = sp.n_embd / sp.n_head;
 

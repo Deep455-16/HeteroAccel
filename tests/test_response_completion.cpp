@@ -554,9 +554,10 @@ void testBackend(const std::string& name, const MakeEngine& make, const std::str
     req.top_k = 0;
     req.top_p = 1.0f;
 
-    // Random weights choose the end token about every 300 tokens, so some seed gives a long answer.
+    // Random weights choose every token about equally often, so some seed gives a long answer: with 1,500 words nearly every
+    // second one. Which one it is depends on the system's random numbers.
     InferenceResult whole;
-    for (req.seed = 1; req.seed < 400; ++req.seed) {
+    for (req.seed = 1; req.seed < 1000; ++req.seed) {
         whole = e->run(req);
         if (!whole.success || (whole.output_tokens > 1100 && whole.finish_reason == finish::kEos)) break;
     }
@@ -708,6 +709,7 @@ int main(int argc, char** argv) {
     const std::string model = "test_response_completion.gguf";
     fixture::TinyLlamaSpec spec;
     spec.n_ctx = 4096;
+    spec.extra_words = 1200;
     fixture::writeTinyLlama(model, spec);
     testBackend("HydroXL CPU", [] { return std::make_unique<HydroXLCpuEngineAdapter>(); }, model);
     testBackend("llama.cpp CPU", [] { return std::make_unique<LlamaCppEngineAdapter>("llamacpp_cpu", "cpu"); }, model);
