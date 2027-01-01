@@ -2129,7 +2129,7 @@ bool HydroXLMetalEngineAdapter::initialize_delta(uint32_t max_seq, std::string& 
     // Staying well below what the system recommends for the GPU keeps the machine responsive.
     const uint64_t limit = hydroxl::GatedDeltaMetal::workingSetLimit() / 100 * 85;
     const uint64_t room = limit > fixed ? limit - fixed : 0;
-    const uint64_t budget = std::min({expertBudget(fixed), room, model_->expertBytes() + model_->expertBytes() / 8 + (64ull << 20)});
+    const uint64_t budget = std::min<uint64_t>({expertBudget(fixed), room, model_->expertBytes() + model_->expertBytes() / 8 + (64ull << 20)});
     delta_ = std::make_unique<hydroxl::GatedDeltaMetal>();
     if (!delta_->init(*model_, max_seq, budget, error)) {
         error = "hydroxl_metal cannot run '" + hp.arch_name + "': " + error + ". Use hydroxl_cpu.";
