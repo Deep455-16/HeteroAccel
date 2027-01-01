@@ -9086,6 +9086,14 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                     } else {
                         if (!runPrefillOp("moe_batch_reduce_residual", "F32", bh, bh,
                                           [&](id<MTLComputeCommandEncoder> e) {
+                            impl_->telemetryDispatches += 1;
+                            if (experts_on_units) {  // their outputs are in half precision
+                                impl_->lastSelectedKernel = "matrix_units_reduce";
+                                impl_->lastKernelReason   = "expert outputs in half precision";
+                                impl_->units.reduce(e, impl_->stateMoeOut, impl_->stateBatchTopWeights, impl_->stateBatchTokPairOff,
+                                                    impl_->stateBatchHidden, B, hp.n_experts_used, hp.n_embd);
+                                return;
+                            }
                             MoeDecodeReducePC rpc{hp.n_embd, hp.n_experts_used};
                             [e setComputePipelineState:impl_->psoMoeBatchReduce];
                             [e setBuffer:impl_->stateBatchHidden offset:0 atIndex:0];
@@ -9094,7 +9102,6 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                             [e setBuffer:impl_->stateBatchTokPairOff offset:0 atIndex:3];
                             [e setBytes:&rpc length:sizeof(rpc) atIndex:4];
                             [e dispatchThreads:MTLSizeMake(hp.n_embd, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                            impl_->telemetryDispatches += 1;
                         })) return false;
                     }
                 } else {
@@ -9103,6 +9110,7 @@ bool MetalTensorOps::forwardBatchGpu(const HydroXLModel& /*model*/,
                                       bh, bff, [&](id<MTLComputeCommandEncoder> e) {
                         impl_->encodeQMatmul(e, lb.ffn_gate, impl_->stateBatchNormed, impl_->stateBatchFfnGate, B);
                     })) return false;
+                    alongside = true;
                     if (!runPrefillOp("ffn_up_matmul_batch", ggmlTypeShortName(lb.ffn_up.type),
                                       bh, bff, [&](id<MTLComputeCommandEncoder> e) {
                         impl_->encodeQMatmul(e, lb.ffn_up, impl_->stateBatchNormed, impl_->stateBatchFfnUp, B);

@@ -467,7 +467,9 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
             recorded_first_token = true;
         }
 
-        if ((!req.ignore_eos && tokenizer_->isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
+        const bool fed = static_cast<size_t>(i) < req.feed_token_ids.size();
+        if (fed) next_tok = static_cast<hydroxl::TokenID>(req.feed_token_ids[static_cast<size_t>(i)]);
+        if ((!fed && tokenizer_->isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
             finish_reason = generation::finish::kEos;
             break;
         }
@@ -1116,7 +1118,9 @@ bool HydroXLVulkanEngineAdapter::run_stream(const InferenceRequest& req,
             recorded_first_token = true;
         }
 
-        if ((!req.ignore_eos && tokenizer_->isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
+        const bool fed = static_cast<size_t>(i) < req.feed_token_ids.size();
+        if (fed) next_tok = static_cast<hydroxl::TokenID>(req.feed_token_ids[static_cast<size_t>(i)]);
+        if ((!fed && tokenizer_->isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
             finish_reason = generation::finish::kEos;
             break;
         }
@@ -1688,7 +1692,9 @@ bool runHydroXLStreamLoopEx(const std::string& backend_id,
             recorded_first_token = true;
         }
 
-        if ((!req.ignore_eos && tokenizer.isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
+        const bool fed = static_cast<size_t>(i) < req.feed_token_ids.size();
+        if (fed) next_tok = static_cast<hydroxl::TokenID>(req.feed_token_ids[static_cast<size_t>(i)]);
+        if ((!fed && tokenizer.isEndOfGeneration(next_tok)) || next_tok == hydroxl::TOKEN_INVALID) {
             cpu_sample_detok_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - ts0).count();
             finish_reason = generation::finish::kEos;

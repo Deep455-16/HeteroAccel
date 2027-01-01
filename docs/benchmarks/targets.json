@@ -1,0 +1,10 @@
+{
+  "about": "Speed targets, used by: hydroxl bench and hydroxl bench --report. Models that are not named get targets from the weights they read per token and the bandwidth of the machine",
+  "machines": [
+    {"machine": "Apple M5 Pro, 15 threads, 24 GiB", "gpu_read_gbps": 240}
+  ],
+  "models": [
+    {"model": "Qwen_Qwen3-30B-A3B-IQ4_XS.gguf", "decode_min": 95, "decode_goal": 110}
+  ],
+  "times_llama_cpp": {"min": 1.5, "goal": 1.7}
+}

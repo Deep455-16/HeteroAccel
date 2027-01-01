@@ -210,6 +210,37 @@ void testPerformanceObjectives() {
     CHECK(objectiveFor(moe120, 24 * GiB).target_tps == 35, "A 120B model that exceeds memory aims for 35 tok/s");
     CHECK(objectiveFor(moe120, 128 * GiB).target_tps == 50, "The same model in enough memory aims for 50 tok/s");
 
+    // Targets that follow from the weights read per token (1.8478 GB) and 240 GB/s.
+    ModelFacts moe30;
+    moe30.name = "moe30.gguf";
+    moe30.size_bytes = 15 * GiB;
+    moe30.experts = 128;
+    moe30.layers = 48;
+    moe30.bytes_per_token = 1847800000ull;
+    const Objective o30 = objectiveFor(moe30, 24 * GiB, 240);
+    CHECK(o30.target_tps >= 94 && o30.target_tps <= 96 && o30.goal_tps >= 109 && o30.goal_tps <= 111, "A 30B mixture of experts: about 95, goal about 110");
+    CHECK(o30.limit_tps > 129 && o30.limit_tps < 131, "One pass per token allows about 130");
+    CHECK(objectiveFor(moe30, 24 * GiB).target_tps == 50 && objectiveFor(moe30, 24 * GiB).goal_tps == 0, "Without a known bandwidth the floor applies");
+    CHECK(verdictFor(o30, 101, 0).status == kAchieved && verdictFor(o30, 90, 0).status == kBelow, "Verdicts use the model's own target");
+    ModelFacts dense24 = moe30;
+    dense24.bytes_per_token = 14000000000ull;  // at most 17 tok/s
+    CHECK(objectiveFor(dense24, 24 * GiB, 240).target_tps == 50 && verdictFor(objectiveFor(dense24, 24 * GiB, 240), 15, 0).status == kHardwareLimited,
+          "A target beyond the memory's bandwidth is the hardware's limit, not silently lowered");
+
+    std::string terr;
+    const auto targets = parseTargets(R"({"machines":[{"machine":"m","gpu_read_gbps":240}],"models":[{"model":"moe30.gguf","decode_min":97,"decode_goal":120}],
+        "times_llama_cpp":{"min":1.5,"goal":1.7}})", terr);
+    CHECK(terr.empty() && targets.llama_cpp_min == 1.5 && targets.llama_cpp_goal == 1.7, "Targets are read");
+    CHECK(applyTargets(targets, "m", "hydroxl_cpu", moe30) == 0 && moe30.wanted_tps == 0, "They hold for the GPU");
+    CHECK(applyTargets(targets, "other", "hydroxl_metal", moe30) == 0, "And for the machine they were made for");
+    CHECK(applyTargets(targets, "m", "hydroxl_metal", moe30) == 240 && objectiveFor(moe30, 24 * GiB, 240).target_tps == 97 &&
+          objectiveFor(moe30, 24 * GiB, 240).goal_tps == 120, "A named model gets its own");
+    for (const char* bad : {"", "[]", "{}", R"({"machines":[{"machine":"m","gpu_read_gbps":0}],"models":[],"times_llama_cpp":{"min":1,"goal":2}})",
+                            R"({"machines":[],"models":[{"model":"a","decode_min":9,"decode_goal":8}],"times_llama_cpp":{"min":1,"goal":2}})"}) {
+        terr.clear();
+        CHECK(parseTargets(bad, terr).models.empty() && !terr.empty(), "Broken targets are rejected");
+    }
+
     Measured r;
     r.sustained_tps = 60;
     r.runs = 1;

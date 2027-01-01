@@ -18,6 +18,9 @@ struct ModelFacts {
     uint64_t parameters = 0;
     uint64_t size_bytes = 0;
     uint32_t experts = 0;
+    uint32_t layers = 0;
+    uint64_t bytes_per_token = 0;  ///< Weights read for one token: of the experts only those that are used
+    double   wanted_tps = 0, wanted_goal_tps = 0;  ///< From targets.json, 0 if it does not name the model
 };
 ModelFacts modelFacts(const std::string& path);
 
@@ -31,13 +34,31 @@ struct Measured {
     bool     experts_paged = false;  ///< Experts were read from disk while running
     double   waiting_ms_per_token = 0;  ///< Of that, time spent waiting for them
     uint64_t memory_bytes = 0;       ///< Installed memory
+    double   memory_gbps = 0;        ///< What the GPU reads per second (targets.json); 0 on the CPU or if unknown
 };
 
 struct Objective {
     std::string tier;
     double      target_tps = 0;
+    double      goal_tps = 0;        ///< Worth reaching, above the target; 0 if there is none
+    double      limit_tps = 0;       ///< More is impossible when every token reads its weights once; 0 if unknown
 };
-Objective objectiveFor(const ModelFacts& m, uint64_t memory_bytes);
+/// Every model has the floor of its class (50 tok/s, 35 for the largest). A model that fits into memory gets more on a
+/// GPU of known bandwidth: reading its weights sets the pace, plus a fixed cost per layer.
+Objective objectiveFor(const ModelFacts& m, uint64_t memory_bytes, double memory_gbps = 0);
+
+/// `targets.json` in the benchmark directory.
+struct Targets {
+    struct Model { std::string model; double decode_min = 0, decode_goal = 0; };
+    std::map<std::string, double> gpu_read_gbps;  ///< By machine
+    std::vector<Model> models;
+    double llama_cpp_min = 0, llama_cpp_goal = 0; ///< Times as fast as llama.cpp
+};
+Targets parseTargets(const std::string& json, std::string& error);
+/// Reads them; anything missing or broken leaves the floors in place and is reported in `error`.
+Targets loadTargets(const HydroXLConfig& cfg, std::string& error);
+/// Enters the targets for this model and returns the bandwidth of this machine for that backend.
+double applyTargets(const Targets& t, const std::string& machine, const std::string& backend, ModelFacts& m);
 
 inline constexpr const char* kAchieved = "TARGET ACHIEVED";
 inline constexpr const char* kBelow = "BELOW TARGET";
@@ -52,6 +73,8 @@ struct Verdict {
 /// TARGET ACHIEVED needs at least three runs, and new prompts if experts are paged: a repeated prompt finds its
 /// experts in memory, which normal use does not.
 Verdict judge(const ModelFacts& m, const Measured& r);
+/// The same for a stored result that had enough runs.
+Verdict verdictFor(const Objective& objective, double sustained_tps, double waiting_ms_per_token, int runs = 0);
 
 /// "Apple M5 Pro, 15 threads, 24 GiB": results are only compared on the same kind of machine.
 std::string machineName();

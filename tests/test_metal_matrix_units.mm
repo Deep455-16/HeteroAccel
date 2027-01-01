@@ -136,9 +136,9 @@ void testMultiply() {
 }
 
 void testExperts() {
-    const uint32_t n_experts = 7, ff = 256, dim = 512, batch = 150;
+    const uint32_t n_experts = 9, ff = 256, dim = 512, batch = 150;
     // Tokens per expert: none, a few, just over a tile, more than one threadgroup's share.
-    const std::vector<uint32_t> counts = {0, 3, 49, 150, 17, 1, 33};
+    const std::vector<uint32_t> counts = {0, 3, 49, 150, 17, 1, 33, 60, 25};
     std::vector<uint32_t> offsets(n_experts), tokens, active;
     for (uint32_t x = 0; x < n_experts; ++x) {
         offsets[x] = static_cast<uint32_t>(tokens.size());
@@ -157,7 +157,7 @@ void testExperts() {
         const auto wg = weights(gate, tg, n_experts * ff, dim, n_experts), wu = weights(up, tg, n_experts * ff, dim, n_experts),
                    wd = weights(down, td, n_experts * dim, ff, n_experts);
         id<MTLBuffer> bx = buffer(x), gathered = buffer(std::vector<__fp16>(size_t(pairs + 64) * dim)),
-                      act = buffer(std::vector<__fp16>(size_t(pairs + 64) * ff)), out = buffer(std::vector<float>(size_t(pairs + 64) * dim));
+                      act = buffer(std::vector<__fp16>(size_t(pairs + 64) * ff)), out = buffer(std::vector<__fp16>(size_t(pairs + 64) * dim));
         check(run([&](id<MTLComputeCommandEncoder> e) {
             g_units.gather(e, g, bx, gathered, dim);
             g_units.gateUp(e, wg, wu, g, gathered, act);
@@ -178,9 +178,9 @@ void testExperts() {
             }
         }
         const __fp16* ga = static_cast<const __fp16*>(act.contents);
-        const float*  go = static_cast<const float*>(out.contents);
+        const __fp16* go = static_cast<const __fp16*>(out.contents);
         compare(std::string("gate/up ") + toString(tg), want_act, [&](size_t i) { return double(ga[i]); });
-        compare(std::string("down ") + toString(td), want_out, [&](size_t i) { return go[i]; });
+        compare(std::string("down ") + toString(td), want_out, [&](size_t i) { return double(go[i]); });
     }
 }
 
@@ -221,6 +221,23 @@ void testAttention() {
     }
 }
 
+void testReduce() {
+    const uint32_t batch = 21, used = 3, dim = 256, n = batch * used;
+    const auto out = halves(noise(size_t(n) * dim, 2.0f));
+    const auto weights = noise(n, 1.0f), hidden = noise(size_t(batch) * dim, 3.0f);
+    std::vector<uint32_t> pairs(n);
+    std::iota(pairs.begin(), pairs.end(), 0u);
+    std::shuffle(pairs.begin(), pairs.end(), g_rng);
+    id<MTLBuffer> bh = buffer(hidden), bo = buffer(out), bw = buffer(weights), bp = buffer(pairs);
+    check(run([&](id<MTLComputeCommandEncoder> e) { g_units.reduce(e, bo, bw, bp, bh, batch, used, dim); }), "reduce runs");
+    std::vector<double> want(hidden.begin(), hidden.end());
+    for (uint32_t b = 0; b < batch; ++b)
+        for (uint32_t s = b * used; s < (b + 1) * used; ++s)
+            for (uint32_t d = 0; d < dim; ++d) want[size_t(b) * dim + d] += double(weights[s]) * double(out[size_t(pairs[s]) * dim + d]);
+    const float* got = static_cast<const float*>(bh.contents);
+    compare("reduce", want, [&](size_t i) { return got[i]; });
+}
+
 void testRest() {
     const uint32_t dim = 64;
     const auto x = noise(size_t(5) * dim, 1.0f);
@@ -258,6 +275,7 @@ int main() {
             testMultiply();
             testExperts();
             testAttention();
+            testReduce();
             testRest();
         }
     }

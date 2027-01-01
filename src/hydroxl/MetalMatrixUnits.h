@@ -62,8 +62,11 @@ public:
     /// act[pair] = silu(gate * x) * (up * x), in half precision.
     void gateUp(id<MTLComputeCommandEncoder> enc, const Weights& gate, const Weights& up, const Groups& g,
                 id<MTLBuffer> gathered, id<MTLBuffer> act);
-    /// out[pair] = down * act[pair], in float.
+    /// out[pair] = down * act[pair], in half precision.
     void down(id<MTLComputeCommandEncoder> enc, const Weights& w, const Groups& g, id<MTLBuffer> act, id<MTLBuffer> out);
+    /// hidden[token] += sum of out[pairs[token][i]] * weights[token][i] over its experts.
+    void reduce(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> out, id<MTLBuffer> weights, id<MTLBuffer> pairs,
+                id<MTLBuffer> hidden, uint32_t batch, uint32_t experts_used, uint32_t dim);
     /// Grouped-query attention over a cache of half-precision keys and values [layer][head][position][dim].
     void attend(id<MTLComputeCommandEncoder> enc, const Attention& a, id<MTLBuffer> q, id<MTLBuffer> keys,
                 id<MTLBuffer> values, id<MTLBuffer> out);

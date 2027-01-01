@@ -1,5 +1,5 @@
 {
-  "about": "llama-bench -ngl 99 -p 32,128,512,1024 -n 128 -r 3, tokens per second",
+  "about": "llama-bench -p 32,128,512,1024 -n 128 -r 3, tokens per second. Metal: -ngl 99. CPU: -dev none -ngl 0 -nopo 1 -t 15, for models that do not fit into GPU memory; with Metal those can crash the machine",
   "references": [
     {
       "model": "Qwen_Qwen3-30B-A3B-IQ4_XS.gguf",
@@ -11,6 +11,18 @@
         "pp512": 1551.8,
         "pp1024": 1469.9,
         "tg128": 93.35
+      }
+    },
+    {
+      "model": "Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, CPU",
+      "tests": {
+        "pp32": 14.08,
+        "pp128": 23.56,
+        "pp512": 24.40,
+        "pp1024": 24.07,
+        "tg128": 15.72
       }
     }
   ]

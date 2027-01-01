@@ -37,7 +37,8 @@ struct InferenceRequest {
     /// Check guessed tokens several at a time when that is expected to be faster (SpeculativeDecoder).
     /// Every token is still sampled from the model's own scores.
     bool speculate = false;
-    bool ignore_eos = false;                   ///< Generate max_new_tokens in any case (benchmarks)
+    /// Benchmarks only: the tokens to continue with, whatever the model would have chosen and even if one ends the text.
+    std::vector<int> feed_token_ids;
 
     // Phase 38 telemetry & tracing controls
     bool collect_op_trace = false;             ///< Record per-op hardware GPU timestamps (diagnostic mode)

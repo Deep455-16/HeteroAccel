@@ -37,6 +37,7 @@ struct Rows {
     uint4 head[4];
     half  factor[4];
     uint  lo[4], hi[4];
+    uint  fifth[8];   // Q5_K: the fifth bits of 256 weights
 };
 
 inline uint word(device const uchar* p) { return as_type<uint>(uchar4(*(device const packed_uchar4*)p)); }
@@ -51,7 +52,13 @@ inline void read_head(uint type, thread Rows& v) {
     for (ushort r = 0; r < 4; ++r) {
         device const uchar* b = v.at[r];
         if (type == 23) v.head[r].xy = *(device const uint2*)b;
-        else if (type == 12 || type == 13) v.head[r] = *(device const uint4*)b;
+        else if (type == 12 || type == 13) {
+            v.head[r] = *(device const uint4*)b;
+            if (type == 13) {
+                v.fifth[r] = *(device const uint*)(b + 16u + v.column[r]);
+                v.fifth[4 + r] = *(device const uint*)(b + 32u + v.column[r]);
+            }
+        }
         else if (type == 14) {
             v.head[r] = uint4(word(b + 192), word(b + 196), word(b + 200), word(b + 204));
             v.factor[r] = half_at(b + 208);
@@ -68,16 +75,15 @@ inline void read_codes(uint type, thread Rows& v, uint s) {
         if (type == 23) {         // IQ4_XS: 256 weights in 136 bytes
             v.lo[r] = *(device const uint*)(b + 8u + s * 16u + c);
         } else if (type == 12) {  // Q4_K: in 144 bytes
+            if (s & 1u) continue;  // one word holds the codes of two steps
             device const uchar* q = b + 16u + (s >> 1) * 32u + c;
-            v.lo[r] = (*(device const uint*)q >> (4u * (s & 1u))) & 0x0f0f0f0fu;
-            v.hi[r] = (*(device const uint*)(q + 16) >> (4u * (s & 1u))) & 0x0f0f0f0fu;
+            v.lo[r] = *(device const uint*)q;
+            v.hi[r] = *(device const uint*)(q + 16);
         } else if (type == 13) {  // Q5_K: in 176 bytes
+            if (s & 1u) continue;
             device const uchar* q = b + 48u + (s >> 1) * 32u + c;
-            device const uchar* h = b + 16u + c;
-            v.lo[r] = ((*(device const uint*)q >> (4u * (s & 1u))) & 0x0f0f0f0fu) |
-                      (((*(device const uint*)h >> s) & 0x01010101u) << 4);
-            v.hi[r] = ((*(device const uint*)(q + 16) >> (4u * (s & 1u))) & 0x0f0f0f0fu) |
-                      (((*(device const uint*)(h + 16) >> s) & 0x01010101u) << 4);
+            v.lo[r] = *(device const uint*)q;
+            v.hi[r] = *(device const uint*)(q + 16);
         } else if (type == 14) {  // Q6_K: in 210 bytes
             const uint part = s >> 2, sub = s & 3u;
             device const uchar* q = b + part * 64u + (sub & 1u) * 32u + c;
@@ -118,8 +124,13 @@ template<class T> inline void unpack(uint type, thread T& w, thread const Rows& 
             }
             const float2 d = float2(as_type<half2>(h.x));
             const half4 scale = half4(half(d.x * float(up))), low = half4(half(-d.y * float(down)));
-            lo = fma(half4(as_type<uchar4>(v.lo[r])), scale, low);
-            hi = fma(half4(as_type<uchar4>(v.hi[r])), scale, low);
+            uint a = (v.lo[r] >> (4u * (s & 1u))) & 0x0f0f0f0fu, b = (v.hi[r] >> (4u * (s & 1u))) & 0x0f0f0f0fu;
+            if (type == 13) {
+                a |= ((v.fifth[r] >> s) & 0x01010101u) << 4;
+                b |= ((v.fifth[4 + r] >> s) & 0x01010101u) << 4;
+            }
+            lo = fma(half4(as_type<uchar4>(a)), scale, low);
+            hi = fma(half4(as_type<uchar4>(b)), scale, low);
         } else if (type == 14) {
             const float d = float(v.factor[r]);
             lo = (half4(as_type<uchar4>(v.lo[r])) - 32.0h) * half(d * float(char(byte_of(h, 2u * s))));
@@ -222,6 +233,14 @@ kernel void gather(device const float4* x [[buffer(0)]], device const uint* toke
     y[ulong(at.y) * dim4 + at.x] = half4(x[ulong(tokens[at.y]) * dim4 + at.x]);
 }
 
+/// hidden[token] += the outputs of its experts, each with its weight.
+kernel void reduce(device float4* hidden [[buffer(0)]], device const half4* out [[buffer(1)]], device const float* weights [[buffer(2)]],
+                   device const uint* pairs [[buffer(3)]], constant uint2& p [[buffer(4)]], uint2 id [[thread_position_in_grid]]) {
+    float4 sum = 0;
+    for (uint s = id.y * p.y; s < (id.y + 1) * p.y; ++s) sum += weights[s] * float4(out[ulong(pairs[s]) * p.x + id.x]);
+    hidden[ulong(id.y) * p.x + id.x] += sum;
+}
+
 /// Copies one row to the front.
 kernel void move_row(device float4* x [[buffer(0)]], constant uint2& p [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     x[i] = x[ulong(p.x) * p.y + i];
@@ -245,15 +264,18 @@ template<int N> inline void gate_up_tile(device const uchar* A, device const uch
     y.store(d);
 }
 
-template<int N> inline void down_tile(device const uchar* A, device half* X, device float* Y, constant GroupArgs& p,
+template<int N> inline void down_tile(device const uchar* A, device half* X, device half* Y, constant GroupArgs& p,
                                       uint expert, uint row, uint pair, uint count) {
     const Product<N> op;
     using W32 = decltype(op.template get_right_input_cooperative_tensor<half, half, float>());
     auto c = op.template get_destination_cooperative_tensor<Rows32<half, N>, W32, float>();
+    auto y = op.template get_destination_cooperative_tensor<Rows32<half, N>, W32, half>();
     product<N>(TYPE_A, op, c, A + p.offset_a + expert * p.slice_a + row * p.row_a, p.row_a, X + ulong(pair) * p.cols, p.cols);
-    auto d = tensor<device float, dextents<int, 2>, tensor_inline>(Y + ulong(pair) * p.rows + row,
+    #pragma unroll
+    for (ushort i = 0; i < c.get_capacity(); ++i) y[i] = half(clamp(c[i], -65504.0f, 65504.0f));
+    auto d = tensor<device half, dextents<int, 2>, tensor_inline>(Y + ulong(pair) * p.rows + row,
         dextents<int, 2>(32, min(N, int(count))), array<int, 2>{1, int(p.rows)});
-    c.store(d);
+    y.store(d);
 }
 
 // x = 32 rows per SIMD group, y = active expert, z = 128 tokens of it
@@ -280,7 +302,7 @@ kernel void gate_up(device const uchar* A [[buffer(0)]], device const uchar* B [
 #undef CALL
 }
 
-kernel void down(device const uchar* A [[buffer(0)]], device half* X [[buffer(2)]], device float* Y [[buffer(3)]],
+kernel void down(device const uchar* A [[buffer(0)]], device half* X [[buffer(2)]], device half* Y [[buffer(3)]],
                  constant GroupArgs& p [[buffer(4)]], device const uint* counts [[buffer(5)]],
                  device const uint* offsets [[buffer(6)]], device const uint* active [[buffer(7)]],
                  uint3 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint sgs [[simdgroups_per_threadgroup]]) {
@@ -408,7 +430,7 @@ bool packed(uint32_t type) {
 
 bool MetalMatrixUnits::prepare(const std::vector<Weights>& dense, const std::vector<std::pair<Weights, Weights>>& gate_up,
                                const std::vector<Weights>& down) {
-    bool ok = pipeline("attend") && pipeline("gather") && pipeline("move_row") && pipeline("multiply_f32");
+    bool ok = pipeline("attend") && pipeline("gather") && pipeline("reduce") && pipeline("move_row") && pipeline("multiply_f32");
     for (const auto& w : dense) ok &= !packed(w.type) || pipeline("multiply", w.type);
     for (const auto& w : gate_up) ok &= !packed(w.first.type) || !packed(w.second.type) || pipeline("gate_up", w.first.type, w.second.type);
     for (const auto& w : down) ok &= !packed(w.type) || pipeline("down", w.type);
@@ -565,6 +587,18 @@ void MetalMatrixUnits::down(id<MTLComputeCommandEncoder> enc, const Weights& w, 
     [enc setBuffer:g.active offset:0 atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake((w.rows + 127) / 128, std::min(g.n_experts, g.n_pairs), (g.batch + 127) / 128)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void MetalMatrixUnits::reduce(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> out, id<MTLBuffer> weights, id<MTLBuffer> pairs,
+                              id<MTLBuffer> hidden, uint32_t batch, uint32_t experts_used, uint32_t dim) {
+    const uint32_t args[2] = {dim / 4, experts_used};
+    [enc setComputePipelineState:pipeline("reduce")];
+    [enc setBuffer:hidden offset:0 atIndex:0];
+    [enc setBuffer:out offset:0 atIndex:1];
+    [enc setBuffer:weights offset:0 atIndex:2];
+    [enc setBuffer:pairs offset:0 atIndex:3];
+    [enc setBytes:args length:sizeof(args) atIndex:4];
+    [enc dispatchThreads:MTLSizeMake(dim / 4, batch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 void MetalMatrixUnits::attend(id<MTLComputeCommandEncoder> enc, const Attention& a, id<MTLBuffer> q, id<MTLBuffer> keys,

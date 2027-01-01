@@ -216,6 +216,9 @@ int runBench(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
 
     const std::string machine = machineName();
     const ModelFacts facts = modelFacts(model_path);
+    std::string targets_error;
+    const Targets speed_targets = loadTargets(cfg, targets_error);
+    if (!targets_error.empty()) std::cerr << "targets.json: " << targets_error << "\n";
     bool any_ok = false;
     bool first_json = true;
     std::ostringstream json_out;
@@ -423,7 +426,9 @@ int runBench(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
         m.experts_paged = experts.active;
         m.waiting_ms_per_token = experts.active ? experts.perTokenMs(experts.stall_ns) : 0.0;
         m.memory_bytes = sys_before.total_physical_bytes;
-        const Verdict verdict = judge(facts, m);
+        ModelFacts judged = facts;
+        m.memory_gbps = applyTargets(speed_targets, machine, bid, judged);
+        const Verdict verdict = judge(judged, m);
         if (measured) *measured = m.sustained_tps;
         // Share of the decoding time in which the GPU was at work, from its own clock. The CPU may be working then, too.
         const double gpu_share = decode_ms > 0 ? std::min(1.0, decode_gpu_ms / decode_ms) : 0.0;
@@ -437,6 +442,7 @@ int runBench(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
                  << "      \"reason\": \"" << term::jsonEscape(verdict.reason) << "\",\n"
                  << "      \"tier\": \"" << verdict.objective.tier << "\",\n"
                  << "      \"target_tps\": " << verdict.objective.target_tps << ",\n"
+                 << "      \"goal_tps\": " << verdict.objective.goal_tps << ",\n"
                  << "      \"peak_above_90_tps\": " << (m.peak_tps > 90.0 ? "true" : "false") << ",\n"
                  << "      \"model_name\": \"" << term::jsonEscape(facts.name) << "\",\n"
                  << "      \"architecture\": \"" << term::jsonEscape(facts.architecture) << "\",\n"
@@ -519,8 +525,8 @@ int runBench(const HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
     return any_ok ? 0 : 1;
 }
 
-/// Prompt speed and decode speed as llama-bench measures them: random tokens, an empty context for decoding, and no
-/// early end. Compared with llama-bench itself where that was measured on this machine.
+/// Prompt speed and decode speed as llama-bench measures them: random tokens, also while decoding, and an empty
+/// context. Compared with llama-bench itself where that was measured on this machine.
 int runStandardBench(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
     const std::string model_path = cfg.resolvePath(cmd.model.empty() ? cfg.default_model : cmd.model);
     agr::hydroxl::GGUFLoader gguf;
@@ -579,7 +585,7 @@ int runStandardBench(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
             agr::orchestration::InferenceRequest ireq;
             for (int i = 0; i < std::max(1, prompt); ++i) ireq.prompt_token_ids.push_back(static_cast<int>(rng() % vocab));
             ireq.max_new_tokens = std::max(1, decode);
-            ireq.ignore_eos = true;
+            for (int i = 0; i < ireq.max_new_tokens; ++i) ireq.feed_token_ids.push_back(static_cast<int>(rng() % vocab));
             const auto res = engine->run(ireq);
             if (!res.success || res.backend_used != backend || (decode && res.output_tokens != decode) ||
                 (prompt && res.prompt_tokens != prompt)) {
