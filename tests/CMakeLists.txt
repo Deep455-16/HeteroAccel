@@ -555,6 +555,15 @@ if(AGR_USE_METAL)
         ${llama_cpp_SOURCE_DIR}/ggml/src
     )
     set_tests_properties(test_metal_matrix_units PROPERTIES TIMEOUT 180)
+    agr_add_test(test_metal_projections test_metal_projections.mm)
+    set_source_files_properties(test_metal_projections.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(test_metal_projections PRIVATE agr_sdk agr_compat llama ggml)
+    target_include_directories(test_metal_projections PRIVATE
+        ${llama_cpp_SOURCE_DIR}/include
+        ${llama_cpp_SOURCE_DIR}/ggml/include
+        ${llama_cpp_SOURCE_DIR}/ggml/src
+    )
+    set_tests_properties(test_metal_projections PROPERTIES TIMEOUT 180)
 endif()
 
 # M2.5 - Universal Conversational Intelligence & Chat Correctness regression suite

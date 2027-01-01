@@ -19,6 +19,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace agr::hydroxl;
@@ -309,17 +310,21 @@ int main() {
         write(s, "test_metal_decode_f32.gguf", true);
         write(s, "test_metal_decode.gguf", false);
         const Scores cpu = onCpu("test_metal_decode_f32.gguf");
-        // the whole context in one threadgroup per head, and spread over several
-        for (const char* part : {"64", "4"}) {
+        // The whole context in one threadgroup per head, and spread over several. Products that take norms and sums along,
+        // as small models use them, and separate steps, as large ones do.
+        const std::pair<const char*, const char*> routes[] = {{"64", "1"}, {"4", "1"}, {"64", "0"}};
+        for (const auto& [part, combined] : routes) {
             setEnv("HETEROACCEL_METAL_ATTENTION_PART", part);
+            setEnv("HETEROACCEL_METAL_COMBINED_STEPS", combined);
             Scores gpu;
             if (!onMetal(s, "test_metal_decode.gguf", gpu)) return 0;
             const double d = difference(cpu, gpu);
-            std::cout << "  " << s.label << ", " << part << " tokens per part: largest relative difference " << d << "\n";
+            std::cout << "  " << s.label << ", " << part << " tokens per part, combined steps " << combined << ": largest relative difference " << d << "\n";
             check(d < 2e-3, s.label + " matches the CPU");
         }
     }
     setEnv("HETEROACCEL_METAL_ATTENTION_PART", nullptr);
+    setEnv("HETEROACCEL_METAL_COMBINED_STEPS", nullptr);
     std::remove("test_metal_decode_f32.gguf");
     std::remove("test_metal_decode.gguf");
 #else

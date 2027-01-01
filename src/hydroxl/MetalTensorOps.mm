@@ -4,6 +4,7 @@
 // and trustworthy operation-level execution telemetry.
 #include "hydroxl/MetalTensorOps.h"
 #include "hydroxl/MetalMatrixUnits.h"
+#include "hydroxl/MetalProjections.h"
 #include "hydroxl/HydroXLDequant.h"
 #include "hydroxl/HydroXLForwardPass.h"
 #include "hydroxl/HydroXLOps.h"
@@ -6114,6 +6115,7 @@ struct LayerBindings {
     ResolvedMatvecPlan plan_q, plan_k, plan_v, plan_out;
     ResolvedMatvecPlan plan_ffn_gate, plan_ffn_up, plan_ffn_down;
     ResolvedMatvecPlan plan_router;
+    bool combined = false;  ///< one token: the products take norms and sums along (MetalProjections)
 };
 
 inline const char* ggmlTypeShortName(GGMLType t) {
@@ -6256,6 +6258,7 @@ struct MetalTensorOps::Impl {
     uint32_t splitCbLayer   = 6;
     bool useFuseMoeRms      = false;
     bool useOnePassAttention = false;
+    bool useCombined = false;
     bool useRunAhead = false;
     /// The pass for the token after the current one, queued while the current one was still running.
     struct Ahead {
@@ -6324,6 +6327,8 @@ struct MetalTensorOps::Impl {
     uint32_t     stateMaxSeq = 0;
     uint32_t     stateBatchCap = 1;
     MetalMatrixUnits units;                  ///< Prompt batches, where the GPU has matrix units
+    MetalProjections projections;            ///< Single tokens: products that take norms and sums along
+    bool             combinedHead = false;   ///< ... also the one that gives the logits
     id<MTLBuffer> stateMoeGathered = nil;    ///< Inputs of the experts, sorted by expert (units only)
 
     F32Binding              bindOutputNorm;
@@ -6907,6 +6912,24 @@ struct MetalTensorOps::Impl {
         return {q.buf, q.byte_offset, q.row_bytes, q.slice_bytes, q.rows, q.cols, static_cast<uint32_t>(q.type)};
     }
 
+    /// Whether the products of this layer shall take its norms and sums along when there is one token.
+    bool prepareCombined(const LayerBindings& lb, const Qwen2HParams& hp) {
+        // Measured on an M5 Pro: 3 to 5% faster with 1024 dimensions, no difference with 2048, 2% slower with 3072 or experts.
+        constexpr uint32_t kMostDimensions = 1024u;
+        if (!useCombined || hp.is_moe || hp.n_embd > kMostDimensions || lb.post_attn_norm.valid || lb.post_ffn_norm.valid ||
+            hp.ffn_activation != FFNActivation::SWIGLU) return false;
+        id<MTLBuffer> norm = lb.attn_norm.buf;
+        bool ok = projections.prepare({.a = unitWeights(lb.ffn_gate), .b = unitWeights(lb.ffn_up), .norm = norm});
+        for (const QuantBinding* q : {&lb.attn_q, &lb.attn_k, &lb.attn_v}) ok = ok && projections.prepare({.a = unitWeights(*q), .norm = norm});
+        for (const QuantBinding* q : {&lb.attn_output, &lb.ffn_down}) ok = ok && projections.prepare({.a = unitWeights(*q), .add = true});
+        return ok;
+    }
+
+    void encodeProjection(id<MTLComputeCommandEncoder> enc, const MetalProjections::Job& job) {
+        projections.encode(enc, job);
+        telemetryDispatches += 1;
+    }
+
     /// Multiplies on the matrix units if they can take these weights and there are enough tokens to gain from it.
     bool encodeOnUnits(id<MTLComputeCommandEncoder> enc, const MetalMatrixUnits::Weights& w, id<MTLBuffer> x_buf,
                        id<MTLBuffer> out_buf, uint32_t batch_n, const MetalMatrixUnits::Product& how = {}) {
@@ -7117,6 +7140,7 @@ bool MetalTensorOps::initialize(std::string& error_out) {
         impl_->library = lib;
         impl_->unifiedMemory = [chosen hasUnifiedMemory];
         impl_->units.init(chosen);
+        impl_->projections.init(chosen);
         impl_->deviceNameStr = [[chosen name] UTF8String] ? [[chosen name] UTF8String] : "Apple GPU";
         impl_->recommendedMaxWorkingSet = static_cast<uint64_t>([chosen recommendedMaxWorkingSetSize]);
 
@@ -7672,6 +7696,7 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
         impl_->m25MoeRow        = envFlag("HETEROACCEL_METAL_M25_MOE_ROW",     true);
         impl_->useParArgmax     = envFlag("HETEROACCEL_METAL_PAR_ARGMAX",      true);
         impl_->useFlashGqa      = envFlag("HETEROACCEL_METAL_FLASH_GQA",       true);
+        impl_->useCombined = envFlag("HETEROACCEL_METAL_COMBINED_STEPS", true);
         impl_->useOnePassAttention = envFlag("HETEROACCEL_METAL_ONE_PASS_ATTENTION", true);
         impl_->useRunAhead         = envFlag("HETEROACCEL_METAL_RUN_AHEAD",          true);
         if (const char* v = std::getenv("HETEROACCEL_METAL_ATTENTION_PART")) {  // tests use it to divide short contexts
@@ -7752,7 +7777,10 @@ bool MetalTensorOps::prepareTransformerState(const Qwen2HParams& hp, uint32_t ma
             lb.plan_k   = impl_->resolveMatvecPlan(lb.attn_k);
             lb.plan_v   = impl_->resolveMatvecPlan(lb.attn_v);
             lb.plan_out = impl_->resolveMatvecPlan(lb.attn_output);
+            lb.combined = impl_->prepareCombined(lb, hp);
         }
+        impl_->combinedHead = impl_->useCombined && hp.n_layers > 0u && impl_->layerBindings.back().combined &&
+            impl_->projections.prepare({.a = Impl::unitWeights(impl_->bindLmHead), .norm = impl_->bindOutputNorm.buf});
 
         if (impl_->units.available() && batch_cap >= MetalMatrixUnits::kMinBatch) {
             std::vector<MetalMatrixUnits::Weights> dense, down;
@@ -8037,11 +8065,23 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
             bool attn_norm_done = false;
             bool output_norm_done = false;
 
+            // What follows attention in a layer whose products take norms and sums along
+            const auto encodeCombinedRest = [&](const LayerBindings& lb) {
+                impl_->encodeProjection(e, {.a = Impl::unitWeights(lb.attn_output), .x = impl_->stateAttnOut, .out = impl_->stateHidden, .add = true});
+                barrier();
+                impl_->encodeProjection(e, {.a = Impl::unitWeights(lb.ffn_gate), .b = Impl::unitWeights(lb.ffn_up), .x = impl_->stateHidden,
+                                            .out = impl_->stateFfnGate, .norm = lb.ffn_norm.buf, .eps = hp.rms_norm_eps});
+                barrier();
+                impl_->encodeProjection(e, {.a = Impl::unitWeights(lb.ffn_down), .x = impl_->stateFfnGate, .out = impl_->stateHidden, .add = true});
+                barrier();
+            };
+
             // 2. Transformer layers (zero heap allocations inside loop)
             for (uint32_t l = 0; l < hp.n_layers; ++l) {
                 const auto& lb = impl_->layerBindings[l];
+                const bool combined = lb.combined && !attn_norm_done;
 
-                if (!attn_norm_done) {
+                if (!attn_norm_done && !combined) {
                     impl_->encodeRmsSingle(e, impl_->stateHidden, lb.attn_norm.buf, impl_->stateNormed,
                                            hp.n_embd, hp.rms_norm_eps);
                     barrier();
@@ -8049,7 +8089,15 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                 attn_norm_done = false;
 
                 // Independent Q, K, V projections read stateNormed, write disjoint buffers
-                if (impl_->m2Fqkv && impl_->psoQkvFused &&
+                if (combined) {
+                    const auto project = [&](const QuantBinding& q, id<MTLBuffer> to) {
+                        impl_->encodeProjection(e, {.a = Impl::unitWeights(q), .x = impl_->stateHidden, .out = to,
+                                                    .norm = lb.attn_norm.buf, .eps = hp.rms_norm_eps});
+                    };
+                    project(lb.attn_q, impl_->stateQ);
+                    project(lb.attn_k, impl_->stateK);
+                    project(lb.attn_v, impl_->stateV);
+                } else if (impl_->m2Fqkv && impl_->psoQkvFused &&
                     lb.attn_q.type == GGMLType::IQ4_XS &&
                     lb.attn_k.type == GGMLType::Q8_0 &&
                     lb.attn_v.type == GGMLType::Q5_K &&
@@ -8190,6 +8238,9 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                 }
                 barrier();
 
+                if (combined) {
+                    encodeCombinedRest(lb);
+                } else {
                 // Attention output projection
                 impl_->encodeQMatvecFast(e, lb.plan_out, lb.attn_output, impl_->stateAttnOut, impl_->stateAttnProj);
                 barrier();
@@ -8381,6 +8432,7 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
                     }
                     barrier();
                 }
+                }
 
                 // S1.2: 2-CB early-commit overlap so GPU starts cb0 while CPU encodes cb1
                 if (do_split_cb && !ahead && cb0 == nil && (l + 1u == impl_->splitCbLayer)) {
@@ -8395,12 +8447,17 @@ bool MetalTensorOps::forwardTokenGpu(const HydroXLModel& /*model*/,
 
             // 3. Final output RMSNorm + optional LM head + optional greedy argmax / GPU sample filter
             if (want_head) {
-                if (!output_norm_done) {
-                    impl_->encodeRmsSingle(e, impl_->stateHidden, impl_->bindOutputNorm.buf, impl_->stateNormed,
-                                           hp.n_embd, hp.rms_norm_eps);
-                    barrier();
+                if (!output_norm_done && impl_->combinedHead) {
+                    impl_->encodeProjection(e, {.a = Impl::unitWeights(impl_->bindLmHead), .x = impl_->stateHidden, .out = impl_->stateLogits,
+                                                .norm = impl_->bindOutputNorm.buf, .eps = hp.rms_norm_eps});
+                } else {
+                    if (!output_norm_done) {
+                        impl_->encodeRmsSingle(e, impl_->stateHidden, impl_->bindOutputNorm.buf, impl_->stateNormed,
+                                               hp.n_embd, hp.rms_norm_eps);
+                        barrier();
+                    }
+                    impl_->encodeQMatvecFast(e, impl_->planLmHead, impl_->bindLmHead, impl_->stateNormed, impl_->stateLogits);
                 }
-                impl_->encodeQMatvecFast(e, impl_->planLmHead, impl_->bindLmHead, impl_->stateNormed, impl_->stateLogits);
 
                 const bool sf_active = impl_->useGpuSampleFilter && sample_filter != nullptr &&
                                        sample_filter->enabled && use_par_argmax &&
