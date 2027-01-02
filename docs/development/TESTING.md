@@ -35,6 +35,8 @@ cmake -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DHETEROACCEL_ENABLE_METAL
 cmake --build build-asan --parallel && ctest --test-dir build-asan --output-on-failure -j 2
 ```
 
+`test_p24_python_bindings` always stops in this build, because Python itself is not built with the memory checker. It has to pass in a normal build.
+
 ## What GitHub runs
 
 | Workflow | What |
