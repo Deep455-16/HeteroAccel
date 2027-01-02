@@ -37,6 +37,18 @@ function Get-HydroXLFile {
     }
 }
 
+function Get-HydroXLHash {
+    # SHA-256 without Get-FileHash, which Windows PowerShell does not find when it was started from PowerShell 7.
+    param([string]$Path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        try { return [BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '' } finally { $stream.Dispose() }
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 function Test-HydroXLPlatform {
     # Throws, with the reason, if there is no package for this computer.
     $source = 'You can build HydroXL from source: https://github.com/Deep455-16/HeteroAccel#install'
@@ -147,7 +159,7 @@ function Install-HydroXL {
         Write-Output "Downloading HydroXL $found for windows-x86_64 ..."
         $archive = Join-Path $work $file
         if (-not (Get-HydroXLFile "$base/download/v$found/$file" $archive)) { throw "The package $file is missing." }
-        if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $want) {
+        if ((Get-HydroXLHash $archive) -ine $want) {
             throw 'The download does not match its published checksum. Nothing was installed.'
         }
 
