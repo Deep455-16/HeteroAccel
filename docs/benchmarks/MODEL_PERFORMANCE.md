@@ -1,7 +1,7 @@
 # Performance by model
 
 Measured on 1 and 2 January 2027 on an Apple M5 Pro (5 + 10 CPU cores, 16 GPU cores, 24 GB unified memory, macOS 26.5), greedy
-decoding, context 2048. Only models that were actually run are listed. Raw results: [benchmarks/README.md](README.md).
+decoding, context 2048. Only models that were actually run are listed. All results as tables: [README.md](README.md).
 
 `hydroxl bench --report` prints this overview from the stored results, `hydroxl bench --check` repeats the baselines.
 
@@ -45,25 +45,25 @@ Measured on 2 January 2027, tok/s. Only the same kind of processor is compared.
 
 | CPU against CPU | 30B, HydroXL | llama.cpp | | 80B, HydroXL | llama.cpp ¹ | |
 |---|---:|---:|---:|---:|---:|---:|
-| pp32 | 236 | 99.8 | **2.4×** | 70 | 14.1 | **5.0×** |
-| pp128 | 385 | 130.8 | **2.9×** | 94 | 23.6 | **4.0×** |
-| pp512 | 407 | 162.3 | **2.5×** | 148 | 24.4 | **6.1×** |
-| pp1024 | 384 | 142.3 | **2.7×** | 149 | 24.1 | **6.2×** |
-| tg128 | 76.9 | 70.8 | 1.09× | 32.1 | 15.7 | **2.0×** |
+| pp32 | 248 | 99.8 | **2.5×** | 70 | 14.1 | **5.0×** |
+| pp128 | 374 | 130.8 | **2.9×** | 94 | 23.6 | **4.0×** |
+| pp512 | 403 | 162.3 | **2.5×** | 148 | 24.4 | **6.1×** |
+| pp1024 | 382 | 142.3 | **2.7×** | 149 | 24.1 | **6.2×** |
+| tg128 | 77.2 | 70.8 | 1.09× | 32.1 | 15.7 | **2.0×** |
 
 ¹ Measured on 1 January with 15 threads only. Another number of threads could be faster.
 
 On the GPU HydroXL runs the 80B at 84 (pp32), 197 (pp128), 398 (pp512), 595 (pp1024) and 52.0 tok/s (tg128). llama.cpp has no GPU
 figure for it: the model does not fit into GPU memory, and **loading it with llama.cpp on Metal made this Mac restart**.
 
-- **30B on the CPU:** HydroXL is the mean of two sessions ([1](hydroxl_standard_20270102_115331.json), [2](hydroxl_standard_20270102_115526.json)). For llama.cpp the best of 10 and 15
+- **30B on the CPU:** HydroXL is the newest record ([second session](hydroxl_standard_20270102_115526.json); the [first](hydroxl_standard_20270102_115331.json) is within 11%). For llama.cpp the best of 10 and 15
   threads in two sessions counts ([second session](llama_bench_cpu_30b_20270102.json)).
 - **Raw results:** [30B, GPU](hydroxl_standard_20270102_115702.json), [80B, GPU](hydroxl_standard_20270102_121153.json), [80B, CPU](hydroxl_standard_20270102_115552.json). The pp32 result of the 80B varied by
   13 tok/s between runs on the GPU and by 24 on the CPU.
 
 ### Why prompts on the CPU became faster
 
-On the morning of 2 January the 30B read 512 tokens at about 120 to 138 tok/s and was behind llama.cpp. Now it is 407.
+On the morning of 2 January the 30B read 512 tokens at about 120 to 138 tok/s and was behind llama.cpp. Now it is 403.
 
 - **Matrix instructions (I8MM)** multiply 4 rows with 4 tokens at once, for ten formats (`QuantTiles.cpp`). Every processor is asked at
   run time; without them the older kernels are used. Apple has them since the M2.

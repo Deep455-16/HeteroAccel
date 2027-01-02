@@ -1,0 +1,59 @@
+{
+  "about": "Names and sizes for the tables and images that scripts/make_readme_charts.py writes. 'bytes' is the size of all files of the model.",
+  "models": [
+    {
+      "file": "Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf",
+      "name": "Qwen3-Coder-Next 80B",
+      "format": "Q4_1",
+      "bytes": 50225817504
+    },
+    {
+      "file": "Qwen_Qwen3-30B-A3B-IQ4_XS.gguf",
+      "name": "Qwen3 30B-A3B",
+      "format": "IQ4_XS",
+      "bytes": 16458003104
+    },
+    {
+      "file": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+      "name": "Llama 3.2 3B Instruct",
+      "format": "Q4_K_M",
+      "bytes": 2019377696
+    },
+    {
+      "file": "Qwen_Qwen3-1.7B-Q4_K_M.gguf",
+      "name": "Qwen3 1.7B",
+      "format": "Q4_K_M",
+      "bytes": 1282439584
+    },
+    {
+      "file": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+      "name": "Llama 3.2 1B Instruct",
+      "format": "Q4_K_M",
+      "bytes": 807694464
+    },
+    {
+      "file": "Qwen_Qwen3-0.6B-Q8_0.gguf",
+      "name": "Qwen3 0.6B",
+      "format": "Q8_0",
+      "bytes": 804753824
+    },
+    {
+      "file": "Qwen_Qwen3-0.6B-Q4_K_M.gguf",
+      "name": "Qwen3 0.6B",
+      "format": "Q4_K_M",
+      "bytes": 484220320
+    },
+    {
+      "file": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
+      "name": "Qwen2.5 0.5B Instruct",
+      "format": "Q4_K_M",
+      "bytes": 491400032
+    }
+  ],
+  "machines": {
+    "Apple M5 Pro, 15 threads, 24 GiB": {
+      "device": "Apple M5 Pro, 24 GB",
+      "system": "macOS 26.5"
+    }
+  }
+}
