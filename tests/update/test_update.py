@@ -164,6 +164,19 @@ class Package(Base):
         self.run_exe("update", "--rollback")
         self.assertEqual(self.version(), "1.1.0")
 
+    def test_file_held_by_another_program(self):
+        """A virus scanner opens new programs for a moment. Windows does not rename an open file, other systems do."""
+        self.publish()
+        self.run_exe("update", "--yes")
+        scanner = open(self.previous, "rb")
+        timer = threading.Timer(3, scanner.close)
+        timer.start()
+        try:
+            self.run_exe("update", "--rollback")
+        finally:
+            timer.join()
+        self.assertEqual((self.version(), self.version(self.previous)), ("1.0.0", "1.1.0"))
+
     def test_confirmation(self):
         self.publish()
         self.assertIn("cancelled", self.run_exe("update", answer="n\n"))
