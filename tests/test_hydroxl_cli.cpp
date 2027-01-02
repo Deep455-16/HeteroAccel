@@ -203,6 +203,31 @@ void testConfigAndModelDiscovery() {
     CHECK(read && mistyped.context_length == 0 && warnings.str().find("max_tokens = 2O48 is neither") != std::string::npos &&
               warnings.str().find("context_length") == std::string::npos, "A limit that cannot be read is reported");
 
+    // Windows paths come back as they were saved ...
+    const std::vector<std::string> folders = {R"(C:\Users\me\.lmstudio\models)", R"(D:\models\)", R"(\\server\share\new)", "/home/me/a b", R"(odd "name")"};
+    HydroXLConfig windows = cfg;
+    windows.external_dirs = folders;
+    windows.default_model = R"(D:\models\new\file.gguf)";
+    windows.cache_dir = R"(C:\temp\)";
+    windows.system_prompt = R"(Say "hi" and C:\\x)";
+    CHECK(windows.save(), "Config with Windows paths is saved");
+    HydroXLConfig back;
+    CHECK(back.load(tmp.string()) && back.external_dirs == folders && back.default_model == windows.default_model && back.cache_dir == windows.cache_dir &&
+              back.system_prompt == windows.system_prompt, "Windows paths survive saving and loading");
+    CHECK(back.save() && back.load(tmp.string()) && back.external_dirs == folders, "... however often");
+    // ... and files written by older versions or by hand, with single backslashes, load too
+    std::ofstream(cfg.config_path) << R"([model]
+default_path = "D:\models\new\file.gguf"  # a comment
+directories = ['C:\raw\', "models"]
+external_directories = ["C:\Users\me\.lmstudio\models", "D:\models\", "\\server\share\new", "D:\\escaped\\path", plain]
+[runtime]
+system_prompt = "Be brief."
+)";
+    HydroXLConfig older;
+    CHECK(older.load(tmp.string()) && older.default_model == R"(D:\models\new\file.gguf)" && older.system_prompt == "Be brief.", "An older file with a Windows path loads");
+    CHECK(older.model_dirs == std::vector<std::string>({R"(C:\raw\)", "models"}), "Single quotes change nothing");
+    CHECK(older.external_dirs == std::vector<std::string>({folders[0], folders[1], folders[2], R"(D:\escaped\path)", "plain"}), "An older folder list loads");
+
     auto found = scanModels(loaded);
     CHECK(found.size() == 1 && found[0].filename == "bad.gguf", "scanModels finds GGUF files");
 

@@ -23,11 +23,31 @@ std::string trim(const std::string& s) {
     return s.substr(a, b - a);
 }
 
+/// The text between double quotes. `\\` and `\"` stand for one character, as quoted() writes them. Older files, and people,
+/// write Windows paths with single backslashes: text with any other backslash is taken as it is.
+std::string unescaped(const std::string& s) {
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != '\\') { out += s[i]; continue; }
+        if (i + 1 == s.size() || (s[i + 1] != '\\' && s[i + 1] != '"')) return s;
+        out += s[++i];
+    }
+    return out;
+}
+
+std::string quoted(const std::string& s) {
+    std::string out = "\"";
+    for (const char c : s) {
+        if (c == '\\' || c == '"') out += '\\';
+        out += c;
+    }
+    return out + "\"";
+}
+
 std::string stripQuotes(std::string s) {
     s = trim(s);
-    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
-        return s.substr(1, s.size() - 2);
-    }
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') return unescaped(s.substr(1, s.size() - 2));
+    if (s.size() >= 2 && s.front() == '\'' && s.back() == '\'') return s.substr(1, s.size() - 2);
     return s;
 }
 
@@ -52,28 +72,24 @@ std::vector<std::string> parseStringArray(const std::string& val) {
     std::string t = trim(val);
     if (t.size() < 2 || t.front() != '[' || t.back() != ']') return out;
     t = t.substr(1, t.size() - 2);
-    std::string cur;
-    bool in_str = false;
-    char q = 0;
-    for (size_t i = 0; i < t.size(); ++i) {
-        char c = t[i];
-        if (in_str) {
-            if (c == '\\' && i + 1 < t.size()) { cur.push_back(t[++i]); continue; }
-            if (c == q) in_str = false;
-            else cur.push_back(c);
-        } else {
-            if (c == '"' || c == '\'') { in_str = true; q = c; }
-            else if (c == ',') {
-                std::string item = trim(cur);
-                if (!item.empty()) out.push_back(stripQuotes(item));
-                cur.clear();
-            } else if (!std::isspace(static_cast<unsigned char>(c))) {
-                cur.push_back(c);
+    for (size_t i = 0; i < t.size();) {
+        if (t[i] == ',' || std::isspace(static_cast<unsigned char>(t[i]))) { ++i; continue; }
+        size_t end = i + 1;
+        if (t[i] == '"' || t[i] == '\'') {
+            for (; end < t.size() && t[end] != t[i]; ++end) {
+                if (t[i] != '"' || t[end] != '\\' || end + 1 == t.size()) continue;
+                // `"D:\models\"`: a folder that ends with a single backslash, not an escaped quote
+                const size_t next = t.find_first_not_of(" \t", end + 2);
+                if (t[end + 1] == '"' && (next == std::string::npos || t[next] == ',')) continue;
+                ++end;
             }
+            end = std::min(end + 1, t.size());
+        } else {
+            while (end < t.size() && t[end] != ',') ++end;
         }
+        if (std::string item = stripQuotes(t.substr(i, end - i)); !item.empty()) out.push_back(std::move(item));
+        i = end;
     }
-    std::string item = trim(cur);
-    if (!item.empty()) out.push_back(stripQuotes(item));
     return out;
 }
 
@@ -90,7 +106,7 @@ std::string formatArray(const std::vector<std::string>& v) {
     o << "[";
     for (size_t i = 0; i < v.size(); ++i) {
         if (i) o << ", ";
-        o << "\"" << v[i] << "\"";
+        o << quoted(v[i]);
     }
     o << "]";
     return o.str();
@@ -214,11 +230,11 @@ bool HydroXLConfig::save(std::string* err_out) const {
     }
     out << "# HydroXL Runtime Configuration\n\n"
         << "[model]\n"
-        << "default_path = \"" << default_model << "\"\n"
+        << "default_path = " << quoted(default_model) << "\n"
         << "directories = " << formatArray(model_dirs) << "\n"
         << "external_directories = " << formatArray(external_dirs) << "\n\n"
         << "[runtime]\n"
-        << "default_backend = \"" << default_backend << "\"\n"
+        << "default_backend = " << quoted(default_backend) << "\n"
         << "context_length = " << (context_length > 0 ? std::to_string(context_length) : "\"auto\"") << "\n"
         << "max_tokens = " << (max_tokens > 0 ? std::to_string(max_tokens) : "\"unlimited\"") << "\n"
         << "temperature = " << temperature << "\n"
@@ -227,25 +243,25 @@ bool HydroXLConfig::save(std::string* err_out) const {
         << "repeat_penalty = " << repeat_penalty << "\n"
         << "seed = " << seed << "\n"
         << "threads = " << threads << "\n"
-        << "chat_mode = \"" << chat_mode << "\"\n"
+        << "chat_mode = " << quoted(chat_mode) << "\n"
         << "think = " << (think ? "true" : "false") << "\n"
         << "runtime_identity = " << (runtime_identity ? "true" : "false") << "\n"
         << "math_assist = " << (math_assist ? "true" : "false") << "\n"
         << "reuse_kv_prefix = " << (reuse_kv_prefix ? "true" : "false") << "\n"
-        << "system_prompt = \"" << system_prompt << "\"\n"
+        << "system_prompt = " << quoted(system_prompt) << "\n"
         << "verbose = " << (verbose ? "true" : "false") << "\n\n"
         << "[benchmark]\n"
-        << "prompt = \"" << bench_prompt << "\"\n"
+        << "prompt = " << quoted(bench_prompt) << "\n"
         << "context_length = " << bench_context_length << "\n"
         << "max_tokens = " << bench_max_tokens << "\n"
         << "warmup_runs = " << bench_warmup_runs << "\n"
         << "measured_runs = " << bench_measured_runs << "\n"
-        << "output_dir = \"" << bench_output_dir << "\"\n"
-        << "log_dir = \"" << bench_log_dir << "\"\n\n"
+        << "output_dir = " << quoted(bench_output_dir) << "\n"
+        << "log_dir = " << quoted(bench_log_dir) << "\n\n"
         << "[paths]\n"
-        << "history_dir = \"" << history_dir << "\"\n"
-        << "log_dir = \"" << log_dir << "\"\n"
-        << "cache_dir = \"" << cache_dir << "\"\n";
+        << "history_dir = " << quoted(history_dir) << "\n"
+        << "log_dir = " << quoted(log_dir) << "\n"
+        << "cache_dir = " << quoted(cache_dir) << "\n";
     return out.good();
 }
 
