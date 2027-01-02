@@ -905,8 +905,8 @@ int runAllModels(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
         for (const char* t : tests) std::cout << std::right << std::setw(10) << t;
         std::cout << "\n";
     } else {
-        std::cout << "  Backend     Prefill     Decode       TTFT      Peak  Pressure       Swap  Prompts\n  " << std::setw(static_cast<int>(w)) << ""
-                  << "                tok/s      tok/s         ms    memory                 MiB\n";
+        std::cout << "  Backend     Prefill     Decode       TTFT        Peak  Pressure       Swap  Prompts\n  " << std::setw(static_cast<int>(w)) << ""
+                  << "                tok/s      tok/s         ms      memory                 MiB\n";
     }
     for (const auto& e : entries) {
         std::cout << "  " << std::left << std::setw(static_cast<int>(w)) << e.model.name << std::right << std::fixed;
@@ -925,7 +925,7 @@ int runAllModels(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
             const json& r = e.result;
             std::cout << "  " << std::left << std::setw(8) << backendLabel(r.value("backend", "")) << std::right << std::setprecision(1) << std::setw(11)
                       << r.value("prefill_tps_median", 0.0) << std::setw(11) << r.value("decode_tps_median", 0.0) << std::setw(11) << r.value("ttft_ms_median", 0.0)
-                      << std::setw(10) << term::formatBytes(r.value("peak_rss_bytes", uint64_t{0})) << "  " << std::left << std::setw(8) << r.value("memory_pressure", "")
+                      << std::setw(12) << term::formatBytes(r.value("peak_rss_bytes", uint64_t{0})) << "  " << std::left << std::setw(8) << r.value("memory_pressure", "")
                       << std::right << std::setw(11) << std::showpos << static_cast<double>(r.value("swap_delta_bytes", int64_t{0})) / (1024.0 * 1024.0) << std::noshowpos
                       << "  " << r.value("prompt_mode", "") << "\n";
         }
