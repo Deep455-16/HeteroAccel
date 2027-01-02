@@ -12,7 +12,7 @@
 ### Install with one command
 
 `scripts/install.sh` and `scripts/install.ps1` do everything below and put the program on the `PATH`: [guide](../guides/INSTALL.md).
-They take the newest release from `releases/latest/download/SHA256SUMS`, so they work only after the first release.
+They take the newest release from `releases/latest/download/SHA256SUMS`.
 
 ### Install a package by hand
 
@@ -98,7 +98,6 @@ To replace a key, first ship a release that trusts both the old and the new one.
 2. Rehearse: `gh workflow run release.yml -f mode=dry-run` builds and tests every package, publishing nothing.
 3. `git tag -a vX.Y.Z -m "HydroXL X.Y.Z" && git push origin vX.Y.Z`. The tag must match `VERSION`.
 4. `gh workflow run installers.yml -f published=true` runs the one-line install with the published release on all three systems.
-5. After the **first** release: in `README.md` and `docs/guides/INSTALL.md`, put the one-line install first and remove "available with the next release".
 
 `gh workflow run release.yml -f mode=nightly` refreshes the `nightly` pre-release.
 

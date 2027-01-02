@@ -59,8 +59,8 @@ To check where a package comes from, use GitHub's build record: `gh attestation 
 
 `hydroxl update` downloads a list of packages (`manifest.json`), compares size and SHA-256, tries the new version, and only then replaces the old one.
 
-- If the program was built with a release key, it also demands a valid Ed25519 signature of that list, and refuses the update without one.
-- **No release key is set up yet.** Until there is one, updates are as safe as the GitHub account and HTTPS, and `hydroxl update` says so.
+- It also demands a valid Ed25519 signature of that list, and refuses the update without one. The public key is part of the program since 0.37.0.
+- A program built without a release key cannot check this. Its updates are as safe as the GitHub account and HTTPS, and `hydroxl update` says so.
 - In a source checkout, `update` uses Git and builds the new source. It never throws your changes away.
 
 More: [installing, updating and releasing](docs/development/RELEASING.md#trust-model).

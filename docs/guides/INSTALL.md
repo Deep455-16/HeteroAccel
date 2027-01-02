@@ -1,7 +1,5 @@
 # Installing and removing
 
-> **The one-line install is available with the next release.** Until then, [build from source](../development/BUILDING.md).
-
 ## macOS and Linux
 
 ```bash

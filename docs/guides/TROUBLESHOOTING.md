@@ -7,7 +7,6 @@ Start with `hydroxl diagnostics`. It shows the processor, graphics, memory, back
 | Problem | What to do |
 |---|---|
 | `hydroxl: command not found` right after installing | Open a new terminal. If that does not help, add `~/.local/bin` to your `PATH` |
-| The installer says that no release has been published | Until the next release, [build from source](../development/BUILDING.md) |
 | The installer says that your computer is not supported | It names what is missing. Building from source may still work |
 | `HydroXL CLI binary not found` | You are in a source checkout that is not built: `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --target hydroxl-cli --parallel` |
 
