@@ -1,5 +1,5 @@
 {
-  "about": "llama-bench -p 32,128,512,1024 -n 128 -r 3, tokens per second. Metal: -ngl 99. CPU: -dev none -ngl 0 -nopo 1 -t 15, for models that do not fit into GPU memory; with Metal those can crash the machine",
+  "about": "llama-bench -p 32,128,512,1024 -n 128, tokens per second. 'backend' says what may be compared with it: a CPU with a CPU, a GPU with a GPU. Metal: -ngl 99. CPU: -dev none -ngl 0, for every test the fastest number of threads tried (10 and 15 for the 30B, 5, 10 and 15 for the small models; only 15, with -nopo 1, for the 80B). Models that do not fit into GPU memory can crash the machine with Metal",
   "references": [
     {
       "model": "Qwen_Qwen3-30B-A3B-IQ4_XS.gguf",
@@ -11,7 +11,8 @@
         "pp512": 1551.8,
         "pp1024": 1469.9,
         "tg128": 93.35
-      }
+      },
+      "backend": "metal"
     },
     {
       "model": "Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf",
@@ -23,7 +24,8 @@
         "pp512": 24.4,
         "pp1024": 24.07,
         "tg128": 15.72
-      }
+      },
+      "backend": "cpu"
     },
     {
       "model": "Qwen_Qwen3-0.6B-Q4_K_M.gguf",
@@ -35,7 +37,8 @@
         "pp512": 12712.44,
         "pp1024": 11007.32,
         "tg128": 348.75
-      }
+      },
+      "backend": "metal"
     },
     {
       "model": "Qwen_Qwen3-0.6B-Q8_0.gguf",
@@ -47,7 +50,8 @@
         "pp512": 12700.85,
         "pp1024": 11008.91,
         "tg128": 283.86
-      }
+      },
+      "backend": "metal"
     },
     {
       "model": "Qwen_Qwen3-1.7B-Q4_K_M.gguf",
@@ -59,7 +63,8 @@
         "pp512": 5381.87,
         "pp1024": 5045.41,
         "tg128": 187.84
-      }
+      },
+      "backend": "metal"
     },
     {
       "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
@@ -71,7 +76,8 @@
         "pp512": 8147.03,
         "pp1024": 7745.67,
         "tg128": 268.85
-      }
+      },
+      "backend": "metal"
     },
     {
       "model": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
@@ -83,6 +89,85 @@
         "pp512": 2777.88,
         "pp1024": 2668.78,
         "tg128": 115.59
+      },
+      "backend": "metal"
+    },
+    {
+      "model": "Qwen_Qwen3-30B-A3B-IQ4_XS.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, CPU, best of 10 and 15 threads, two sessions",
+      "backend": "cpu",
+      "tests": {
+        "pp32": 99.8,
+        "pp128": 130.8,
+        "pp512": 162.3,
+        "pp1024": 142.3,
+        "tg128": 70.8
+      }
+    },
+    {
+      "model": "Qwen_Qwen3-0.6B-Q4_K_M.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, CPU, best of 5, 10 and 15 threads",
+      "backend": "cpu",
+      "tests": {
+        "pp32": 1797.3,
+        "pp128": 1738.0,
+        "pp512": 1628.1,
+        "pp1024": 1435.4,
+        "tg128": 309.6
+      }
+    },
+    {
+      "model": "Qwen_Qwen3-0.6B-Q8_0.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, CPU, best of 5, 10 and 15 threads",
+      "backend": "cpu",
+      "tests": {
+        "pp32": 2326.1,
+        "pp128": 2161.4,
+        "pp512": 2124.1,
+        "pp1024": 1769.0,
+        "tg128": 271.5
+      }
+    },
+    {
+      "model": "Qwen_Qwen3-1.7B-Q4_K_M.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, CPU, best of 5, 10 and 15 threads",
+      "backend": "cpu",
+      "tests": {
+        "pp32": 640.1,
+        "pp128": 632.3,
+        "pp512": 645.3,
+        "pp1024": 620.1,
+        "tg128": 145.7
+      }
+    },
+    {
+      "model": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, CPU, best of 5, 10 and 15 threads",
+      "backend": "cpu",
+      "tests": {
+        "pp32": 1034.2,
+        "pp128": 1098.8,
+        "pp512": 1108.2,
+        "pp1024": 1039.9,
+        "tg128": 219.5
+      }
+    },
+    {
+      "model": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+      "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+      "version": "47c786924, CPU, best of 5, 10 and 15 threads",
+      "backend": "cpu",
+      "tests": {
+        "pp32": 352.3,
+        "pp128": 345.7,
+        "pp512": 364.7,
+        "pp1024": 355.8,
+        "tg128": 89.3
       }
     }
   ]

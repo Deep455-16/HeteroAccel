@@ -93,6 +93,10 @@ inline constexpr double kRegressionTolerance = 0.10;
 struct Reference {
     std::string model, machine, version;
     std::map<std::string, double> tests;  ///< "pp512" or "tg128" -> tokens per second
+    std::string backend;                  ///< "cpu" or "metal"; empty in old files
+
+    /// Only the same kind of processor is a fair comparison: CPU with CPU, GPU with GPU.
+    bool comparableTo(const std::string& hydroxl_backend) const { return backend.empty() || hydroxl_backend == "hydroxl_" + backend; }
 };
 std::vector<Reference> parseReferences(const std::string& json, std::string& error);
 

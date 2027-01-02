@@ -232,7 +232,7 @@ std::vector<Reference> parseReferences(const std::string& text, std::string& err
     }
     try {
         for (const auto& e : j["references"]) {
-            Reference r{e.at("model").get<std::string>(), e.at("machine").get<std::string>(), e.at("version").get<std::string>(), {}};
+            Reference r{e.at("model").get<std::string>(), e.at("machine").get<std::string>(), e.at("version").get<std::string>(), {}, e.value("backend", std::string())};
             for (const auto& t : e.at("tests").items()) r.tests[t.key()] = t.value().get<double>();
             out.push_back(r);
         }

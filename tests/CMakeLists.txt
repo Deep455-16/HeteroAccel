@@ -337,6 +337,7 @@ set_tests_properties(
 
 
 agr_add_test(test_parallel_pool test_parallel_pool.cpp)
+agr_add_test(test_quant_tiles test_quant_tiles.cpp)
 
 # Phase 27 - HydroXL Universal Model & Quantization Support
 agr_add_test(test_p27_quant_decoders test_p27_quant_decoders.cpp)

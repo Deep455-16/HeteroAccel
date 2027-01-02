@@ -326,7 +326,10 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
     hydroxl::ExpertCache* const experts = model_->expertCache();
     if (experts) experts->resetStats();
     auto t_prefill_start = std::chrono::steady_clock::now();
-    constexpr size_t kCpuPrefillChunk = 32;
+    constexpr size_t kCpuPrefillChunk = hydroxl::kCpuPromptBatch;
+    // A pass can take seconds with a large model, so it also looks between layers whether it is still wanted.
+    const auto unwanted = [&] { return (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) || deadline.expired(); };
+    hydroxl::StopScope stop_scope(*forward_pass_, unwanted);
     std::vector<uint32_t> chunk_ids;
     for (size_t pi = cpu_prefix_common; pi < prompt_tokens.size(); ) {
         if (req.cancel_flag && req.cancel_flag->load(std::memory_order_acquire)) {
@@ -347,6 +350,7 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
         chunk_ids.resize(cnt);
         for (size_t k = 0; k < cnt; ++k) chunk_ids[k] = static_cast<uint32_t>(prompt_tokens[pi + k]);
         if (!forward_pass_->forwardBatch(chunk_ids.data(), static_cast<uint32_t>(cnt), pos, logits, compute_logits)) {
+            if (unwanted()) continue;  // the checks above say why
             kv_prefix_tokens_.clear();
             res.success = false;
             res.error = "Prefill failed: " + forward_pass_->lastError();
@@ -356,6 +360,7 @@ bool HydroXLCpuEngineAdapter::run_stream(const InferenceRequest& req,
         pos += static_cast<uint32_t>(cnt);
         pi += cnt;
     }
+    stop_scope.end();
     if (req.reuse_kv_prefix) {
         kv_prefix_tokens_ = prompt_tokens;
     }

@@ -100,9 +100,8 @@ void GatedDeltaGraph::deltaLayer(uint32_t l, const float* x, uint32_t count, flo
     std::vector<float> qkv(static_cast<size_t>(count) * channels);
     std::vector<float> gate(static_cast<size_t>(count) * vd);
     std::vector<float> ba(static_cast<size_t>(count) * 2 * hv);
-    matmul_auto(w.gdn_qkv, w.gdn_qkv_view, 0, x, qkv.data(), count, channels, hp.n_embd);
-    matmul_auto(w.gdn_gate, w.gdn_gate_view, 0, x, gate.data(), count, vd, hp.n_embd);
-    matmul_auto(w.gdn_ba, w.gdn_ba_view, 0, x, ba.data(), count, 2 * hv, hp.n_embd);
+    matmuls_auto({{w.gdn_qkv, w.gdn_qkv_view, channels, qkv.data()}, {w.gdn_gate, w.gdn_gate_view, vd, gate.data()},
+                  {w.gdn_ba, w.gdn_ba_view, 2 * hv, ba.data()}}, x, count, hp.n_embd);
 
     // Depthwise causal convolution over [state | new tokens], then SiLU.
     std::vector<float>& st = conv_state_[l];
@@ -111,7 +110,7 @@ void GatedDeltaGraph::deltaLayer(uint32_t l, const float* x, uint32_t count, flo
     std::copy(st.begin(), st.end(), seq.begin());
     std::copy(qkv.begin(), qkv.end(), seq.begin() + static_cast<std::ptrdiff_t>(hist));
     const float* kernel = w.gdn_conv.data();  // [channels][width]
-    for (uint32_t t = 0; t < count; ++t) {
+    for_tokens(count, [&](uint32_t t) {
         float* o = qkv.data() + static_cast<size_t>(t) * channels;
         for (uint32_t c = 0; c < channels; ++c) {
             float s = 0.0f;
@@ -120,12 +119,12 @@ void GatedDeltaGraph::deltaLayer(uint32_t l, const float* x, uint32_t count, flo
             }
             o[c] = s * sigmoid(s);
         }
-    }
+    });
     std::copy(seq.end() - static_cast<std::ptrdiff_t>(hist), seq.end(), st.begin());
 
     // Normalise keys/queries; the 1/sqrt(dim) attention scale lands on the query.
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(dim));
-    for (uint32_t t = 0; t < count; ++t) {
+    for_tokens(count, [&](uint32_t t) {
         float* q = qkv.data() + static_cast<size_t>(t) * channels;
         float* k = q + kd;
         for (uint32_t h = 0; h < hk; ++h) {
@@ -133,7 +132,7 @@ void GatedDeltaGraph::deltaLayer(uint32_t l, const float* x, uint32_t count, flo
             l2_normalize(k + static_cast<size_t>(h) * dim, dim, hp.rms_norm_eps);
         }
         for (uint32_t i = 0; i < kd; ++i) q[i] *= q_scale;
-    }
+    });
 
     // Value heads are independent, so they are the unit of parallelism.
     std::vector<float> mixed(static_cast<size_t>(count) * vd);
@@ -180,21 +179,22 @@ bool GatedDeltaGraph::attentionLayer(uint32_t l, const float* x, uint32_t count,
     std::vector<float> qg(static_cast<size_t>(count) * 2 * qd);
     std::vector<float> q(static_cast<size_t>(count) * qd), g(static_cast<size_t>(count) * qd);
     std::vector<float> k(static_cast<size_t>(count) * kvd), v(static_cast<size_t>(count) * kvd);
-    matmul_auto(w.attn_q, w.attn_q_view, 0, x, qg.data(), count, 2 * qd, hp.n_embd);
-    matmul_auto(w.attn_k, w.attn_k_view, 0, x, k.data(), count, kvd, hp.n_embd);
-    matmul_auto(w.attn_v, w.attn_v_view, 0, x, v.data(), count, kvd, hp.n_embd);
+    matmuls_auto({{w.attn_q, w.attn_q_view, 2 * qd, qg.data()}, {w.attn_k, w.attn_k_view, kvd, k.data()},
+                  {w.attn_v, w.attn_v_view, kvd, v.data()}}, x, count, hp.n_embd);
     for (size_t h = 0; h < static_cast<size_t>(count) * nh; ++h) {
         std::memcpy(q.data() + h * hd, qg.data() + 2 * h * hd, hd * sizeof(float));
         std::memcpy(g.data() + h * hd, qg.data() + (2 * h + 1) * hd, hd * sizeof(float));
     }
-    for (uint32_t t = 0; t < count; ++t) {
+    for_tokens(count, [&](uint32_t t) {
         float* qt = q.data() + static_cast<size_t>(t) * qd;
         float* kt = k.data() + static_cast<size_t>(t) * kvd;
         per_head_rms_norm(qt, w.attn_q_norm.data(), nh, hd, hp.rms_norm_eps);
         per_head_rms_norm(kt, w.attn_k_norm.data(), nkv, hd, hp.rms_norm_eps);
         rope_apply_ext(qt, nh, kt, nkv, hd, hp.n_rope_dim, pos_start + t, hp.rope_freq_base,
                        hp.rope_freq_scale, hp.rope_type == RoPEType::NEOX);
-        if (!kv_->writeKV(slot, pos_start + t, kt, v.data() + static_cast<size_t>(t) * kvd)) {
+    });
+    for (uint32_t t = 0; t < count; ++t) {
+        if (!kv_->writeKV(slot, pos_start + t, k.data() + static_cast<size_t>(t) * kvd, v.data() + static_cast<size_t>(t) * kvd)) {
             error = "KV cache write failed at layer " + std::to_string(l);
             return false;
         }
@@ -205,13 +205,16 @@ bool GatedDeltaGraph::attentionLayer(uint32_t l, const float* x, uint32_t count,
         error = "Attention failed at layer " + std::to_string(l);
         return false;
     }
-    for (size_t i = 0; i < a.size(); ++i) a[i] *= sigmoid(g[i]);
+    for_tokens(count, [&](uint32_t t) {
+        for (size_t i = static_cast<size_t>(t) * qd; i < static_cast<size_t>(t + 1) * qd; ++i) a[i] *= sigmoid(g[i]);
+    });
     matmul_auto(w.attn_out, w.attn_out_view, 0, a.data(), out, count, hp.n_embd, qd);
     return true;
 }
 
 bool GatedDeltaGraph::run(const uint32_t* tokens, uint32_t count, uint32_t pos_start,
-                          std::vector<float>& logits, bool compute_logits, std::string& error, bool every) {
+                          std::vector<float>& logits, bool compute_logits, std::string& error, bool every,
+                          const std::function<bool()>& stop) {
     const auto& hp = model_->hparams();
     if (pos_start == 0) reset();
     if (pos_start != next_pos_) {
@@ -234,12 +237,16 @@ bool GatedDeltaGraph::run(const uint32_t* tokens, uint32_t count, uint32_t pos_s
     // A failure below leaves layers at different positions; only position 0 is valid then.
     next_pos_ = UINT32_MAX;
     auto normAll = [&](const std::vector<float>& weight) {
-        for (uint32_t t = 0; t < count; ++t) {
+        for_tokens(count, [&](uint32_t t) {
             const size_t o = static_cast<size_t>(t) * E;
             rms_norm(hidden.data() + o, weight.data(), normed.data() + o, E, hp.rms_norm_eps);
-        }
+        });
     };
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
+        if (stop && stop()) {
+            error = "Stopped";
+            return false;
+        }
         const auto& w = model_->layer(l);
         normAll(w.attn_norm);
         if (hp.isRecurrentLayer(l)) {

@@ -484,6 +484,7 @@ add_library(agr_hydroxl STATIC
     src/hydroxl/HydroXLForwardPass.cpp
     src/hydroxl/HydroXLEngine.cpp
     src/hydroxl/KernelSelector.cpp
+    src/hydroxl/QuantTiles.cpp
     src/hydroxl/VulkanTensorOps.cpp
 )
 

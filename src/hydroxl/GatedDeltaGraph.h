@@ -16,6 +16,7 @@
 #include "hydroxl/HydroXLModel.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -35,7 +36,8 @@ public:
     /// Run `count` consecutive tokens from pos_start; optionally produce the last token's logits,
     /// or with `every` those after each token [count * vocab].
     bool run(const uint32_t* tokens, uint32_t count, uint32_t pos_start,
-             std::vector<float>& logits, bool compute_logits, std::string& error, bool every = false);
+             std::vector<float>& logits, bool compute_logits, std::string& error, bool every = false,
+             const std::function<bool()>& stop = {});
 
     /// Keep a copy of the recurrent state, and go back to it. The KV cache needs no copy.
     void save();

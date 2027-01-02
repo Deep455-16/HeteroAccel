@@ -5,6 +5,7 @@
 
 #include "hydroxl/HydroXLOps.h"
 #include "hydroxl/HydroXLDequant.h"
+#include "hydroxl/QuantTiles.h"
 #include "hardware/CPUDetector.h"
 
 #include <algorithm>
@@ -144,41 +145,48 @@ public:
     unsigned workers() const noexcept { return n_workers_; }
     unsigned totalThreads() const noexcept { return n_workers_ + 1u; }
 
+    /// `few`: leave the last fifth of the threads asleep, for work that waits for memory more than for arithmetic.
     bool parallel_for(uint32_t total, uint32_t chunk,
-                      void (*fn)(uint32_t, uint32_t, void*), void* ctx) noexcept {
+                      void (*fn)(uint32_t, uint32_t, void*), void* ctx, bool few) noexcept {
         if (n_workers_ == 0 || total == 0 || !fn) return false;
         if (!busy_.try_lock()) return false;
 
-        fn_ = fn;
-        ctx_ = ctx;
-        total_ = total;
-        chunk_ = (chunk > 0) ? chunk : 1u;
-        next_.store(0, std::memory_order_relaxed);
-        done_count_.store(0, std::memory_order_relaxed);
+        // Close the last job first. A thread that is late for it may already read the values below, but it can only take
+        // work by changing next_ from the value it saw before, and that fails from here on.
+        const uint64_t job = ++job_;
+        next_.store(pack(job, kClosed), std::memory_order_relaxed);
+        fn_.store(fn, std::memory_order_release);
+        ctx_.store(ctx, std::memory_order_release);
+        total_.store(total, std::memory_order_release);
+        chunk = (std::max)(1u, chunk);
+        chunk_.store(chunk, std::memory_order_release);
+        least_.store(few ? chunk : (chunk + 3u) / 4u, std::memory_order_release);
+        done_.store(0, std::memory_order_relaxed);
+        next_.store(pack(job, 0), std::memory_order_release);
 
-        const uint64_t next_gen = gen_.load(std::memory_order_relaxed) + 1u;
         // Sequentially consistent, as in worker_loop(): this thread announces work and then looks for sleepers, a worker
         // announces its sleep and then looks for work. With weaker ordering a processor may look first (x86 does), both
         // see nothing, and the worker sleeps through the job while this thread waits for it forever.
-        gen_.store(next_gen, std::memory_order_seq_cst);
-        if (sleeping_.load(std::memory_order_seq_cst) > 0) {
-            std::lock_guard<std::mutex> lk(mu_);
-            cv_.notify_all();
+        for (Group* g = groups_; g < groups_ + (few ? 1 : 2); ++g) {
+            g->gen.store(job, std::memory_order_seq_cst);
+            if (g->sleeping.load(std::memory_order_seq_cst) > 0) {
+                std::lock_guard<std::mutex> lk(g->mu);
+                g->cv.notify_all();
+            }
         }
 
         drain(); // calling thread participates
 
-        // Hybrid spin-wait for completion (avoids CV wakeup latency during decode).
+        // Wait for the work, not for the workers: one that the system has paused, or that is still waking up, holds
+        // nobody up unless it has taken a part. Spinning avoids the time a condition variable needs to wake up.
         unsigned spins = 0;
-        while (done_count_.load(std::memory_order_acquire) < n_workers_) {
+        while (done_.load(std::memory_order_acquire) < total) {
             if (++spins < 2000u) {
                 cpu_pause();
             } else {
                 std::this_thread::yield();
             }
         }
-        fn_ = nullptr;
-        ctx_ = nullptr;
         busy_.unlock();
         return true;
     }
@@ -195,24 +203,47 @@ private:
         }
         n_workers_ = (total > 1u) ? (total - 1u) : 0u;
         for (unsigned i = 0; i < n_workers_; ++i) {
-            std::thread([this] { worker_loop(); }).detach();
+            Group& group = groups_[i + 1u < total - total / 5u ? 0 : 1];  // the caller is the first thread
+            std::thread([this, &group] { worker_loop(group); }).detach();
         }
     }
 
+    static constexpr uint32_t kClosed = 0xFFFFFFFFu;
+    static constexpr uint64_t pack(uint64_t job, uint32_t item) noexcept { return (job << 32) | item; }
+
+    /// Takes parts of the current job until none are left.
     void drain() noexcept {
-        auto fn = fn_;
-        void* ctx = ctx_;
-        const uint32_t total = total_;
-        const uint32_t chunk = chunk_;
+        uint64_t at = next_.load(std::memory_order_acquire);
         for (;;) {
-            const uint32_t b = next_.fetch_add(chunk, std::memory_order_relaxed);
-            if (b >= total) break;
-            const uint32_t e = (std::min)(b + chunk, total);
+            const auto fn = fn_.load(std::memory_order_acquire);
+            void* const ctx = ctx_.load(std::memory_order_acquire);
+            const uint32_t total = total_.load(std::memory_order_acquire);
+            const uint32_t chunk = chunk_.load(std::memory_order_acquire);
+            const uint32_t least = least_.load(std::memory_order_acquire);
+            const uint32_t b = static_cast<uint32_t>(at);
+            if (b >= total) return;
+            // Smaller parts towards the end, so that nobody waits long for the thread that took the last one.
+            const uint32_t left = total - b;
+            const uint32_t part = (std::min)(chunk, (std::max)(left / (2u * (n_workers_ + 1u)), least));
+            const uint32_t e = left > part ? b + part : total;
+            // Succeeds only if next_ still holds what was read above, so the values belong to the same job. That job
+            // cannot end before this part is done.
+            if (!next_.compare_exchange_weak(at, (at & ~uint64_t{0xFFFFFFFFu}) | e, std::memory_order_acq_rel, std::memory_order_acquire)) continue;
             fn(b, e, ctx);
+            done_.fetch_add(e - b, std::memory_order_acq_rel);
+            at = next_.load(std::memory_order_acquire);
         }
     }
 
-    void worker_loop() noexcept {
+    /// Threads that wake up and sleep together.
+    struct Group {
+        std::mutex mu;
+        std::condition_variable cv;
+        alignas(128) std::atomic<uint64_t> gen{0};  ///< Last job for this group
+        alignas(128) std::atomic<unsigned> sleeping{0};
+    };
+
+    void worker_loop(Group& group) noexcept {
 #if defined(__APPLE__)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
@@ -220,9 +251,8 @@ private:
         for (;;) {
             // Spin ~250 us before sleeping on condition_variable.
             auto t0 = std::chrono::steady_clock::now();
-            bool woke = false;
             unsigned spins = 0;
-            while (gen_.load(std::memory_order_acquire) == seen) {
+            while (group.gen.load(std::memory_order_acquire) == seen) {
                 cpu_pause();
                 if ((++spins & 255u) == 0u) {
                     if (std::chrono::steady_clock::now() - t0 >= std::chrono::microseconds(250)) {
@@ -230,37 +260,34 @@ private:
                     }
                 }
             }
-            if (gen_.load(std::memory_order_acquire) == seen) {
-                sleeping_.fetch_add(1, std::memory_order_seq_cst);
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&] { return gen_.load(std::memory_order_seq_cst) != seen; });
-                sleeping_.fetch_sub(1, std::memory_order_acq_rel);
+            if (group.gen.load(std::memory_order_acquire) == seen) {
+                group.sleeping.fetch_add(1, std::memory_order_seq_cst);
+                std::unique_lock<std::mutex> lk(group.mu);
+                group.cv.wait(lk, [&] { return group.gen.load(std::memory_order_seq_cst) != seen; });
+                group.sleeping.fetch_sub(1, std::memory_order_acq_rel);
             }
-            (void)woke;
-            seen = gen_.load(std::memory_order_acquire);
+            seen = group.gen.load(std::memory_order_acquire);
             drain();
-            done_count_.fetch_add(1, std::memory_order_release);
         }
     }
 
     unsigned n_workers_ = 0;
     std::mutex busy_;
-    std::mutex mu_;
-    std::condition_variable cv_;
+    uint64_t job_ = 0;  ///< Guarded by busy_
+    Group groups_[2];   ///< The second one only takes part in work for all threads
 
-    alignas(128) std::atomic<uint64_t> gen_{0};
-    alignas(128) std::atomic<uint32_t> next_{0};
-    alignas(128) std::atomic<unsigned> done_count_{0};
-    alignas(128) std::atomic<unsigned> sleeping_{0};
+    alignas(128) std::atomic<uint64_t> next_{kClosed};  ///< Number of the job and its next item, in one value
+    alignas(128) std::atomic<uint32_t> done_{0};        ///< Finished items of the job
 
-    void (*fn_)(uint32_t, uint32_t, void*) = nullptr;
-    void* ctx_ = nullptr;
-    uint32_t total_ = 0;
-    uint32_t chunk_ = 1;
+    alignas(128) std::atomic<void (*)(uint32_t, uint32_t, void*)> fn_{nullptr};
+    std::atomic<void*> ctx_{nullptr};
+    std::atomic<uint32_t> total_{0};
+    std::atomic<uint32_t> chunk_{1};  ///< Items taken at once, at the start of a job
+    std::atomic<uint32_t> least_{1};  ///< and at its end
 };
 
 template <typename Fn>
-inline void parallel_for_lambda(uint32_t total, uint32_t chunk, Fn&& fn) noexcept {
+inline void parallel_for_lambda(uint32_t total, uint32_t chunk, Fn&& fn, bool few = false) noexcept {
     auto& pool = ParallelPool::instance();
     if (pool.workers() == 0 || total <= 1) {
         fn(0, total);
@@ -270,7 +297,7 @@ inline void parallel_for_lambda(uint32_t total, uint32_t chunk, Fn&& fn) noexcep
         using FnT = typename std::remove_reference<Fn>::type;
         (*static_cast<FnT*>(ctx))(b, e);
     };
-    if (!pool.parallel_for(total, chunk, tramp, &fn)) {
+    if (!pool.parallel_for(total, chunk, tramp, &fn, few)) {
         fn(0, total);
     }
 }
@@ -310,10 +337,10 @@ inline void matvec_rows(const float* A, const float* x, float* out,
 
 void hydroxl_parallel_for(uint32_t total, uint32_t chunk,
                           void (*fn)(uint32_t begin, uint32_t end, void* ctx),
-                          void* ctx) noexcept {
+                          void* ctx, bool few) noexcept {
     if (!fn || total == 0) return;
     auto& pool = ParallelPool::instance();
-    if (pool.workers() == 0 || total <= 1 || !pool.parallel_for(total, chunk, fn, ctx)) {
+    if (pool.workers() == 0 || total <= 1 || !pool.parallel_for(total, chunk, fn, ctx, few)) {
         fn(0, total, ctx);
     }
 }
@@ -384,7 +411,7 @@ bool matvec(const float* A, const float* x, float* out,
             const uint32_t chunk = (std::max)(1u, m_rows / (nt * 4u));
             parallel_for_lambda(m_rows, chunk, [&](uint32_t b, uint32_t e) {
                 matvec_rows(A, x, out, b, e, k_cols);
-            });
+            }, true);
             return true;
         }
     }
@@ -428,7 +455,7 @@ bool matvec_quant(GGMLType type, const uint8_t* raw_rows,
             constexpr size_t kParallelThresholdElems = 1u << 16;
             if (static_cast<size_t>(m_rows) * k_cols >= kParallelThresholdElems && hydroxl_cpu_thread_count() > 1) {
                 const uint32_t chunk = (std::max)(1u, m_rows / (hydroxl_cpu_thread_count() * 4u));
-                parallel_for_lambda(m_rows, chunk, run_rows);
+                parallel_for_lambda(m_rows, chunk, run_rows, true);
             } else {
                 run_rows(0, m_rows);
             }
@@ -446,10 +473,77 @@ bool matvec_quant(GGMLType type, const uint8_t* raw_rows,
     const size_t elems = static_cast<size_t>(m_rows) * k_cols;
     if (elems >= kParallelThresholdElems && hydroxl_cpu_thread_count() > 1) {
         const uint32_t chunk = (std::max)(1u, m_rows / (hydroxl_cpu_thread_count() * 4u));
-        parallel_for_lambda(m_rows, chunk, run_rows);
+        parallel_for_lambda(m_rows, chunk, run_rows, true);
     } else {
         run_rows(0, m_rows);
     }
+    return true;
+}
+
+namespace {
+
+/// Input vectors in one of the two integer formats, two by two for quant_tiles_multiply().
+void quantizePairs(TileInputs& in, bool super, const float* X, uint32_t batch, uint32_t k_cols) noexcept {
+    in.reset(super, (batch + 1) / 2, k_cols);
+    hydroxl_parallel_rows((batch + 1) / 2, [&](uint32_t b, uint32_t e) {
+        thread_local PairWriter writer;
+        for (uint32_t p = b; p < e; ++p) {
+            const float* x = X + static_cast<size_t>(2 * p) * k_cols;
+            writer.write(in, p, x, 2 * p + 1 < batch ? x + k_cols : nullptr);
+        }
+    });
+}
+
+} // namespace
+
+bool matmul_quant_shared(const SharedInputMatrix* m, uint32_t n, const float* X, uint32_t batch, uint32_t k_cols) noexcept {
+    const bool tiles = batch >= kFastBatch;
+    if (batch != 1 && !tiles) return false;
+    bool used[2] = {false, false};  // [1]: formats with super blocks
+    uint32_t total = 0;
+    constexpr uint32_t kRows = 16;  // in one part of the parallel loop for batches
+    for (uint32_t i = 0; i < n; ++i) {
+        const bool super = quant_uses_q8_k_dot(m[i].type);
+        if (!m[i].rows || !quant_supports_q8_dot(m[i].type) || k_cols % (super ? 256u : 32u) != 0) return false;
+        if (tiles && !quant_tiles_supported(m[i].type, k_cols)) return false;
+        used[super] = true;
+        total += tiles ? (m[i].n_rows + kRows - 1) / kRows : m[i].n_rows;
+    }
+    if (tiles) {
+        thread_local TileInputs tl_in[2];
+        TileInputs* in = tl_in;  // the caller's, also on the other threads
+        for (const bool super : {false, true}) if (used[super]) quantizePairs(in[super], super, X, batch, k_cols);
+        hydroxl_parallel_rows(total, [=](uint32_t b, uint32_t e) {
+            uint32_t i = 0, first = 0;
+            for (uint32_t part = b; part < e; ++part) {
+                for (uint32_t parts; part - first >= (parts = (m[i].n_rows + kRows - 1) / kRows); ++i) first += parts;
+                const uint32_t row = (part - first) * kRows;
+                quant_tiles_multiply(m[i].type, m[i].rows + static_cast<size_t>(row) * m[i].row_bytes, m[i].row_bytes,
+                                     (std::min)(kRows, m[i].n_rows - row), in[quant_uses_q8_k_dot(m[i].type)], 0, batch, m[i].out + row, m[i].n_rows);
+            }
+        });
+        return true;
+    }
+    thread_local std::vector<BlockQ8_K> tl_big;
+    thread_local std::vector<BlockQ8_0> tl_small;
+    if (used[1]) {
+        tl_big.resize(k_cols / 256);
+        quantize_row_q8_K(X, tl_big.data(), k_cols);
+    }
+    if (used[0]) {
+        tl_small.resize(k_cols / 32);
+        quantize_row_q8_0(X, tl_small.data(), k_cols);
+    }
+    const BlockQ8_K* big = tl_big.data();
+    const BlockQ8_0* small = tl_small.data();
+    hydroxl_parallel_rows(total, [=](uint32_t b, uint32_t e) {
+        uint32_t i = 0, first = 0;
+        for (uint32_t row = b; row < e; ++row) {
+            while (row - first >= m[i].n_rows) first += m[i++].n_rows;
+            m[i].out[row - first] = dot_quant_row_q8(m[i].type, m[i].rows + static_cast<size_t>(row - first) * m[i].row_bytes,
+                                                     quant_uses_q8_k_dot(m[i].type) ? static_cast<const void*>(big) : small, k_cols);
+        }
+    }, 1, true);
     return true;
 }
 
@@ -460,9 +554,7 @@ bool matmul(const float* A, const float* X, float* out,
 
 #if (defined(__APPLE__) && defined(AGR_HAVE_ACCELERATE) && AGR_HAVE_ACCELERATE) || \
     (defined(AGR_HAVE_CBLAS) && AGR_HAVE_CBLAS)
-    // BLAS rounds differently from matvec. Small batches stay exact, so that checking guessed tokens
-    // (at most SpeculativeDecoder's max_pass) gives the very scores that single steps would.
-    if (batch >= 16) {
+    if (batch >= kFastBatch) {
         // out[batch, m_rows] = X[batch, k_cols] * A^T[k_cols, m_rows]
         cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
                     static_cast<int>(batch), static_cast<int>(m_rows), static_cast<int>(k_cols),
@@ -517,6 +609,11 @@ bool matmul_quant(GGMLType type, const uint8_t* raw_rows,
     const bool use_q8 = quant_supports_q8_dot(type);
     const bool use_q8k = quant_uses_q8_k_dot(type);
     const bool aligned = use_q8 && (use_q8k ? ((k_cols % 256) == 0) : ((k_cols % 32) == 0));
+
+    if (batch >= kFastBatch) {
+        const SharedInputMatrix one{type, raw_rows, stride, m_rows, out};
+        if (matmul_quant_shared(&one, 1, X, batch, k_cols)) return true;
+    }
 
     if (aligned) {
         thread_local std::vector<BlockQ8_K> tl_q8k;
@@ -603,25 +700,41 @@ bool rope_apply_ext(float* q, uint32_t n_heads,
     if (n_heads == 0 || n_kv_heads == 0) return false;
 
     uint32_t half = rope_dim / 2;
-    constexpr uint32_t kStackPairs = 128;
-    float cos_stack[kStackPairs];
-    float sin_stack[kStackPairs];
-    std::vector<float> cos_heap, sin_heap;
-    float* cos_tab = cos_stack;
-    float* sin_tab = sin_stack;
-    if (half > kStackPairs) {
-        cos_heap.resize(half);
-        sin_heap.resize(half);
-        cos_tab = cos_heap.data();
-        sin_tab = sin_heap.data();
+    // Every layer asks for the same factors, and for one token at a time also for the same position.
+    struct Last {
+        float base = 0.0f, scale = 0.0f;
+        uint32_t dim = 0, pos = 0;
+        bool angles = false;
+        std::vector<float> factors, theta, cosine, sine;
+    };
+    thread_local Last last;
+    const size_t n_factors = freq_factors ? half : 0u;
+    if (last.dim != rope_dim || last.base != freq_base || last.scale != freq_scale || last.factors.size() != n_factors ||
+        (n_factors > 0 && std::memcmp(last.factors.data(), freq_factors, n_factors * sizeof(float)) != 0)) {
+        last.base = freq_base;
+        last.scale = freq_scale;
+        last.dim = rope_dim;
+        last.angles = false;
+        last.factors.assign(freq_factors, freq_factors + n_factors);
+        last.theta.resize(half);
+        last.cosine.resize(half);
+        last.sine.resize(half);
+        for (uint32_t i = 0; i < half; ++i) {
+            last.theta[i] = freq_scale / std::pow(freq_base, static_cast<float>(2 * i) / static_cast<float>(rope_dim));
+            if (freq_factors) last.theta[i] /= freq_factors[i];
+        }
     }
-    for (uint32_t i = 0; i < half; ++i) {
-        float theta = freq_scale / std::pow(freq_base, static_cast<float>(2 * i) / static_cast<float>(rope_dim));
-        if (freq_factors) theta /= freq_factors[i];
-        float angle = static_cast<float>(pos) * theta;
-        cos_tab[i] = std::cos(angle);
-        sin_tab[i] = std::sin(angle);
+    if (!last.angles || last.pos != pos) {
+        for (uint32_t i = 0; i < half; ++i) {
+            const float angle = static_cast<float>(pos) * last.theta[i];
+            last.cosine[i] = std::cos(angle);
+            last.sine[i] = std::sin(angle);
+        }
+        last.pos = pos;
+        last.angles = true;
     }
+    const float* cos_tab = last.cosine.data();
+    const float* sin_tab = last.sine.data();
 
     auto rotate_heads = [&](float* buf, uint32_t count) {
         for (uint32_t h = 0; h < count; ++h) {
@@ -665,8 +778,34 @@ void silu_inplace(float* x, uint32_t n) noexcept {
     }
 }
 
+namespace {
+
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+/// e^x to about one unit in the last place, for x limited to what a float can hold.
+inline float32x4_t expVector(float32x4_t x) noexcept {
+    x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87.3f)), vdupq_n_f32(88.3f));
+    const float32x4_t n = vrndnq_f32(vmulq_n_f32(x, 1.44269504088896341f));
+    float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.693145751953125f));
+    r = vfmsq_f32(r, n, vdupq_n_f32(1.42860677e-6f));
+    float32x4_t p = vdupq_n_f32(1.0f / 720.0f);
+    for (const float c : {1.0f / 120.0f, 1.0f / 24.0f, 1.0f / 6.0f, 0.5f, 1.0f, 1.0f}) p = vfmaq_f32(vdupq_n_f32(c), p, r);
+    const int32x4_t power = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(power));
+}
+#endif
+
+} // namespace
+
 void swiglu(const float* gate, const float* up, float* out, uint32_t n) noexcept {
-    for (uint32_t i = 0; i < n; ++i) {
+    uint32_t i = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t g = vld1q_f32(gate + i);
+        vst1q_f32(out + i, vmulq_f32(vdivq_f32(g, vaddq_f32(one, expVector(vnegq_f32(g)))), vld1q_f32(up + i)));
+    }
+#endif
+    for (; i < n; ++i) {
         float g = gate[i];
         float activated = g / (1.0f + std::exp(-g));
         out[i] = activated * up[i];
@@ -709,6 +848,27 @@ void residual_add(float* a, const float* b, uint32_t n) noexcept {
 }
 
 void softmax_inplace(float* x, uint32_t n) noexcept {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    if (n >= 4) {
+        uint32_t i = 0;
+        float32x4_t most = vld1q_f32(x);
+        for (; i + 4 <= n; i += 4) most = vmaxq_f32(most, vld1q_f32(x + i));
+        float mx = vmaxvq_f32(most);
+        for (; i < n; ++i) mx = std::max(mx, x[i]);
+        float32x4_t total = vdupq_n_f32(0.0f);
+        for (i = 0; i + 4 <= n; i += 4) {
+            const float32x4_t e = expVector(vsubq_f32(vld1q_f32(x + i), vdupq_n_f32(mx)));
+            vst1q_f32(x + i, e);
+            total = vaddq_f32(total, e);
+        }
+        float sum = vaddvq_f32(total);
+        for (; i < n; ++i) sum += x[i] = std::exp(x[i] - mx);
+        const float inv = 1.0f / sum;  // at least one term is 1
+        for (i = 0; i + 4 <= n; i += 4) vst1q_f32(x + i, vmulq_n_f32(vld1q_f32(x + i), inv));
+        for (; i < n; ++i) x[i] *= inv;
+        return;
+    }
+#endif
     if (n == 0) return;
     float mx = *std::max_element(x, x + n);
     float sum = 0.0f;
@@ -786,7 +946,7 @@ bool causal_attention(const float* q,
             for (uint32_t h = hb; h < he; ++h) {
                 run_head(h, tl_scores.data());
             }
-        });
+        }, true);
         return true;
     }
 
@@ -820,6 +980,40 @@ bool causal_attention_batch(const float* q_batch,
     const uint32_t q_dim = n_heads * head_dim;
     const uint32_t total_work = batch * n_heads;
     const uint32_t heads_per_kv = n_heads / n_kv_heads;
+
+#if (defined(__APPLE__) && defined(AGR_HAVE_ACCELERATE) && AGR_HAVE_ACCELERATE) || \
+    (defined(AGR_HAVE_CBLAS) && AGR_HAVE_CBLAS)
+    if (batch >= kFastBatch && attn_logit_softcap <= 0.0f) {
+        // One head and a group of tokens at a time, as two matrix products.
+        constexpr uint32_t kGroup = 64;
+        const uint32_t groups = (batch + kGroup - 1) / kGroup;
+        parallel_for_lambda(groups * n_heads, 1u, [&](uint32_t ub, uint32_t ue) {
+          for (uint32_t unit = ub; unit < ue; ++unit) {
+            thread_local std::vector<float> scores;
+            const uint32_t h = unit % n_heads, first = unit / n_heads * kGroup, n = (std::min)(kGroup, batch - first);
+            const uint32_t seen = pos_start + first + n;  // positions the last token of the group looks at
+            const uint32_t from = sliding_window > 0 && pos_start + first + 1u > sliding_window ? pos_start + first + 1u - sliding_window : 0u;
+            const uint32_t width = seen - from;
+            scores.resize(static_cast<size_t>(n) * width);
+            const size_t at = static_cast<size_t>(first) * q_dim + static_cast<size_t>(h) * head_dim;
+            const size_t kv = (static_cast<size_t>(h / heads_per_kv) * max_seq_len + from) * head_dim;
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, static_cast<int>(n), static_cast<int>(width), static_cast<int>(head_dim),
+                        scale, q_batch + at, static_cast<int>(q_dim), k_cache + kv, static_cast<int>(head_dim), 0.0f, scores.data(), static_cast<int>(width));
+            for (uint32_t t = 0; t < n; ++t) {
+                float* s = scores.data() + static_cast<size_t>(t) * width;
+                const uint32_t end = pos_start + first + t + 1u - from;
+                const uint32_t begin = sliding_window > 0 && end > sliding_window ? end - sliding_window : 0u;
+                softmax_inplace(s + begin, end - begin);
+                std::fill(s, s + begin, 0.0f);
+                std::fill(s + end, s + width, 0.0f);
+            }
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, static_cast<int>(n), static_cast<int>(head_dim), static_cast<int>(width),
+                        1.0f, scores.data(), static_cast<int>(width), v_cache + kv, static_cast<int>(head_dim), 0.0f, out_batch + at, static_cast<int>(q_dim));
+          }
+        });
+        return true;
+    }
+#endif
 
     parallel_for_lambda(total_work, (std::max)(1u, total_work / (hydroxl_cpu_thread_count() * 2u)),
                         [&](uint32_t wb, uint32_t we) {

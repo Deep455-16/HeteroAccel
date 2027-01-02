@@ -121,12 +121,9 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
                                            {n_embd}, normed_.data(), n_embd);
         }
 
-        matvec_auto(w.attn_q, w.attn_q_view, 0, normed_.data(), q_buf_.data(),
-                    n_heads * head_dim, n_embd);
-        matvec_auto(w.attn_k, w.attn_k_view, 0, normed_.data(), k_buf_.data(),
-                    n_kv   * head_dim, n_embd);
-        matvec_auto(w.attn_v, w.attn_v_view, 0, normed_.data(), v_buf_.data(),
-                    n_kv   * head_dim, n_embd);
+        matmuls_auto({{w.attn_q, w.attn_q_view, n_heads * head_dim, q_buf_.data()},
+                      {w.attn_k, w.attn_k_view, n_kv * head_dim, k_buf_.data()},
+                      {w.attn_v, w.attn_v_view, n_kv * head_dim, v_buf_.data()}}, normed_.data(), 1, n_embd);
 
         if (!w.attn_q_bias.empty()) residual_add(q_buf_.data(), w.attn_q_bias.data(), n_heads * head_dim);
         if (!w.attn_k_bias.empty()) residual_add(k_buf_.data(), w.attn_k_bias.data(), n_kv * head_dim);
@@ -232,8 +229,8 @@ bool HydroXLForwardPass::forward(uint32_t token_id, uint32_t pos,
                                                {n_embd}, ffn_out_.data(), n_embd);
             }
         } else {
-            matvec_auto(w.ffn_gate, w.ffn_gate_view, 0, normed_.data(), gate_buf_.data(), n_ff, n_embd);
-            matvec_auto(w.ffn_up,   w.ffn_up_view,   0, normed_.data(), up_buf_.data(),   n_ff, n_embd);
+            matmuls_auto({{w.ffn_gate, w.ffn_gate_view, n_ff, gate_buf_.data()}, {w.ffn_up, w.ffn_up_view, n_ff, up_buf_.data()}},
+                         normed_.data(), 1, n_embd);
             if (hp.ffn_activation == FFNActivation::GEGLU) {
                 geglu(gate_buf_.data(), up_buf_.data(), ffn_buf_.data(), n_ff);
             } else {
@@ -311,7 +308,7 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
     if (ExpertCache* c = model_->expertCache()) c->tick(count);
     const Qwen2HParams& hp = model_->hparams();
     if (hp.graph == GraphKind::GATED_DELTA_HYBRID) {
-        return delta_graph_.run(tokens, count, pos_start, logits, compute_logits, last_error_, every);
+        return delta_graph_.run(tokens, count, pos_start, logits, compute_logits, last_error_, every, stop_);
     }
     const uint32_t n_embd     = hp.n_embd;
     const uint32_t n_heads    = hp.n_heads;
@@ -359,26 +356,30 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
     }
 
     for (uint32_t l = 0; l < hp.n_layers; ++l) {
+        if (stop_ && stop_()) {
+            last_error_ = "Stopped";
+            return false;
+        }
         const Qwen2LayerWeights& w = model_->layer(l);
         const bool trace_layer = trace_on && debug_trace_->shouldTraceLayer(l, hp.n_layers);
 
-        for (uint32_t t = 0; t < count; ++t) {
+        for_tokens(count, [&](uint32_t t) {
             rms_norm(hidden_b.data() + static_cast<size_t>(t) * n_embd,
                      w.attn_norm.data(),
                      normed_b.data() + static_cast<size_t>(t) * n_embd,
                      n_embd, hp.rms_norm_eps);
-        }
+        });
         if (trace_layer) {
             debug_trace_->recordFloatStage("attn_norm", static_cast<int32_t>(l), last_pos,
                                            "blk." + std::to_string(l) + ".attn_norm",
                                            {n_embd}, normed_b.data() + static_cast<size_t>(last_t) * n_embd, n_embd);
         }
 
-        matmul_auto(w.attn_q, w.attn_q_view, 0, normed_b.data(), q_b.data(), count, q_dim, n_embd);
-        matmul_auto(w.attn_k, w.attn_k_view, 0, normed_b.data(), k_b.data(), count, kv_dim, n_embd);
-        matmul_auto(w.attn_v, w.attn_v_view, 0, normed_b.data(), v_b.data(), count, kv_dim, n_embd);
+        matmuls_auto({{w.attn_q, w.attn_q_view, q_dim, q_b.data()},
+                      {w.attn_k, w.attn_k_view, kv_dim, k_b.data()},
+                      {w.attn_v, w.attn_v_view, kv_dim, v_b.data()}}, normed_b.data(), count, n_embd);
 
-        for (uint32_t t = 0; t < count; ++t) {
+        for_tokens(count, [&](uint32_t t) {
             float* qt = q_b.data() + static_cast<size_t>(t) * q_dim;
             float* kt = k_b.data() + static_cast<size_t>(t) * kv_dim;
             float* vt = v_b.data() + static_cast<size_t>(t) * kv_dim;
@@ -407,7 +408,10 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
                 debug_trace_->recordFloatStage("k_normed_roped", static_cast<int32_t>(l), last_pos, lp + "Kcur",
                                                {n_kv, head_dim}, kt, kv_dim);
             }
-            if (!kv_cache_->writeKV(l, pos_start + t, kt, vt)) {
+        });
+        for (uint32_t t = 0; t < count; ++t) {
+            if (!kv_cache_->writeKV(l, pos_start + t, k_b.data() + static_cast<size_t>(t) * kv_dim,
+                                    v_b.data() + static_cast<size_t>(t) * kv_dim)) {
                 last_error_ = "KV cache write failed in forwardBatch";
                 return false;
             }
@@ -430,7 +434,7 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
 
         matmul_auto(w.attn_out, w.attn_out_view, 0, attn_b.data(), proj_b.data(), count, n_embd, q_dim);
         scale_inplace(proj_b, hp.residual_scale);
-        for (uint32_t t = 0; t < count; ++t) {
+        for_tokens(count, [&](uint32_t t) {
             float* pt = proj_b.data() + static_cast<size_t>(t) * n_embd;
             if (!w.post_attn_norm.empty()) {
                 rms_norm(pt, w.post_attn_norm.data(), pt, n_embd, hp.rms_norm_eps);
@@ -439,7 +443,7 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
             residual_add(ht, pt, n_embd);
             rms_norm(ht, w.ffn_norm.data(), normed_b.data() + static_cast<size_t>(t) * n_embd,
                      n_embd, hp.rms_norm_eps);
-        }
+        });
         if (trace_layer) {
             debug_trace_->recordFloatStage("ffn_inp", static_cast<int32_t>(l), last_pos,
                                            "blk." + std::to_string(l) + ".ffn_inp",
@@ -465,12 +469,15 @@ bool HydroXLForwardPass::forwardBatch(const uint32_t* tokens, uint32_t count, ui
             std::vector<float> g_b(static_cast<size_t>(count) * n_ff);
             std::vector<float> u_b(static_cast<size_t>(count) * n_ff);
             std::vector<float> a_b(static_cast<size_t>(count) * n_ff);
-            matmul_auto(w.ffn_gate, w.ffn_gate_view, 0, normed_b.data(), g_b.data(), count, n_ff, n_embd);
-            matmul_auto(w.ffn_up,   w.ffn_up_view,   0, normed_b.data(), u_b.data(), count, n_ff, n_embd);
+            matmuls_auto({{w.ffn_gate, w.ffn_gate_view, n_ff, g_b.data()}, {w.ffn_up, w.ffn_up_view, n_ff, u_b.data()}},
+                         normed_b.data(), count, n_embd);
             if (hp.ffn_activation == FFNActivation::GEGLU) {
-                geglu(g_b.data(), u_b.data(), a_b.data(), count * n_ff);
+                for_tokens(count, [&](uint32_t t) {
+                    const size_t at = static_cast<size_t>(t) * n_ff;
+                    geglu(g_b.data() + at, u_b.data() + at, a_b.data() + at, n_ff);
+                });
             } else {
-                swiglu(g_b.data(), u_b.data(), a_b.data(), count * n_ff);
+                swiglu_batch(g_b.data(), u_b.data(), a_b.data(), count, n_ff);
             }
             matmul_auto(w.ffn_down, w.ffn_down_view, 0, a_b.data(), ffn_out_b.data(), count, n_embd, n_ff);
             if (!w.post_ffn_norm.empty()) {

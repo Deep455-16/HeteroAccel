@@ -287,6 +287,29 @@ void testCpuForwardBatchParity(const std::string& moe_path) {
     CHECK(fp2.forwardBatch(toks.data(), static_cast<uint32_t>(toks.size()), 0, l_batch, true), "forwardBatch");
     const double cs = cosineSim(l_single, l_batch);
     CHECK(cs > 0.9995, "CPU forwardBatch matches single-token forward (cos=" + std::to_string(cs) + ")");
+
+    // Large passes have kernels, attention and an expert layer of their own. The scores after every token must still agree.
+    std::vector<uint32_t> many;
+    for (uint32_t i = 0; i < 53; ++i) many.push_back((i * 37u + 11u) % 100u);
+    kv1.reset();
+    kv2.reset();
+    std::vector<float> every, one;
+    CHECK(fp2.forwardBatch(many.data(), 32, 0, every, true, true), "pass of 32 tokens");
+    std::vector<float> rest;
+    CHECK(fp2.forwardBatch(many.data() + 32, 21, 32, rest, true, true), "pass of 21 tokens behind it");
+    every.insert(every.end(), rest.begin(), rest.end());
+    double worst = 1.0;
+    for (uint32_t i = 0; i < 53; ++i) {
+        CHECK(fp1.forward(many[i], i, one, true), "single forward");
+        const auto at = every.begin() + static_cast<std::ptrdiff_t>(i * one.size());
+        worst = std::min(worst, cosineSim(one, std::vector<float>(at, at + static_cast<std::ptrdiff_t>(one.size()))));
+    }
+    CHECK(worst > 0.9995, "large passes match single tokens after every token (worst cos=" + std::to_string(worst) + ")");
+
+    int layers = 0;
+    fp2.setStop([&] { return ++layers > 1; });
+    CHECK(!fp2.forwardBatch(many.data(), 32, 0, every, true) && fp2.lastError() == "Stopped" && layers == 2, "a pass stops between layers");
+    fp2.setStop(nullptr);
 }
 
 void testVulkanSoftwareClassifier() {

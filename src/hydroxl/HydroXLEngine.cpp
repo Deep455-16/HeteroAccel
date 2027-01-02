@@ -5,6 +5,7 @@
 #include "engine/ExecutionEngineRegistry.h"
 #include "generation/GenerationBudget.h"
 #include "hydroxl/GGUFLoader.h"
+#include "hydroxl/HydroXLOps.h"
 
 #include <algorithm>
 #include <chrono>
@@ -238,13 +239,14 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
     // ---- Reset KV cache for new conversation ----
     kv_cache_->reset();
 
-    // ---- Prefill (batched prompt tokens, chunks of 32) ----
+    // ---- Prefill (batched prompt tokens) ----
     std::vector<float> logits;
     uint32_t pos = 0;
 
     auto t_prefill0 = std::chrono::steady_clock::now();
-    constexpr size_t kPrefillChunk = 32;
+    constexpr size_t kPrefillChunk = hydroxl::kCpuPromptBatch;
     std::vector<uint32_t> chunk_ids;
+    hydroxl::StopScope stop_scope(*forward_pass_, [&ctx] { return ctx.cancel_flag && ctx.cancel_flag->load(); });
     for (size_t pi = 0; pi < prompt_tokens.size(); ) {
         if (ctx.cancel_flag && ctx.cancel_flag->load()) {
             result.success = false;
@@ -262,6 +264,7 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
         chunk_ids.resize(cnt);
         for (size_t k = 0; k < cnt; ++k) chunk_ids[k] = static_cast<uint32_t>(prompt_tokens[pi + k]);
         if (!forward_pass_->forwardBatch(chunk_ids.data(), static_cast<uint32_t>(cnt), pos, logits, is_last_chunk)) {
+            if (ctx.cancel_flag && ctx.cancel_flag->load()) continue;  // reported above
             result.success = false;
             result.error   = "Forward pass failed: " + forward_pass_->lastError();
             return result;
@@ -269,6 +272,7 @@ ExecutionResult HydroXLEngine::doGenerate(const ExecutionContext& ctx,
         pos += static_cast<uint32_t>(cnt);
         pi += cnt;
     }
+    stop_scope.end();
     auto t_prefill1 = std::chrono::steady_clock::now();
     result.telemetry.prompt_eval_ms =
         std::chrono::duration<double, std::milli>(t_prefill1 - t_prefill0).count();

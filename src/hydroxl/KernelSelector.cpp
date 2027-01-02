@@ -2,6 +2,7 @@
 // Phase 39: Deterministic, explainable kernel selection across Metal, Vulkan, and CPU.
 
 #include "hydroxl/KernelSelector.h"
+#include "hydroxl/QuantTiles.h"
 
 #include <mutex>
 #include <sstream>
@@ -406,6 +407,12 @@ KernelDecision KernelSelector::select(const KernelContext& ctx) {
         case KernelOpKind::MOE_DOWN:
             if (isQ8DotSupported(ctx.quant_type)) {
                 d.uses_q8_activation = true;
+                if (ctx.cpu_info.has_arm_i8mm && ctx.batch >= kFastBatch) {
+                    d.kernel_name = "cpu_neon_i8mm_q8_tiles";
+                    d.tile_n = 4;
+                    d.reason = "ARM64 I8MM matrix products, 4 rows x 4 tokens, for " + qn;
+                    return d;
+                }
                 if (use_neon_dp) {
                     d.kernel_name = (ctx.batch >= 4) ? "cpu_neon_dotprod_q8_batch4" : "cpu_neon_dotprod_q8";
                     d.tile_n = (ctx.batch >= 4) ? 4 : 1;

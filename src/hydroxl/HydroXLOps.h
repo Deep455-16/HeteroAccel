@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace agr {
 namespace hydroxl {
@@ -47,6 +48,20 @@ bool matvec_quant(GGMLType type, const uint8_t* raw_rows,
 bool matmul(const float* A, const float* X, float* out,
             uint32_t batch, uint32_t m_rows, uint32_t k_cols) noexcept;
 
+/// One of several matrices that are multiplied with the same input.
+struct SharedInputMatrix {
+    GGMLType type;
+    const uint8_t* rows;
+    uint64_t row_bytes;
+    uint32_t n_rows;
+    float* out;  ///< [batch, n_rows]
+};
+
+/// matmul_quant() for all `n` matrices at once: the input is converted once, and there is one parallel loop, because
+/// starting one costs as much as a small matrix. For single tokens and whole batches. Returns false without computing
+/// anything if the batch size or one of the matrices needs another path.
+bool matmul_quant_shared(const SharedInputMatrix* m, uint32_t n, const float* X, uint32_t batch, uint32_t k_cols) noexcept;
+
 /// Phase 39: Batched quantized matrix multiply:
 /// out[b, m] = dot(dequant(A_row[m]), X[b]), pre-quantizing X to Q8_K/Q8_0 once
 /// and reusing each weight row across up to 4 tokens per pass.
@@ -56,13 +71,28 @@ bool matmul_quant(GGMLType type, const uint8_t* raw_rows,
                   uint64_t row_bytes = 0) noexcept;
 
 /// Phase 39: Dispatch `total` independent work items across HydroXL's tuned worker pool.
-/// Returns true if dispatched across worker threads (or executed inline when pool is busy).
+/// Runs on the calling thread alone while the pool is busy. `few` leaves a fifth of the threads asleep: single tokens wait
+/// for memory more than for arithmetic, and all threads at once only get in each other's way there.
 void hydroxl_parallel_for(uint32_t total, uint32_t chunk,
                           void (*fn)(uint32_t begin, uint32_t end, void* ctx),
-                          void* ctx) noexcept;
+                          void* ctx, bool few = false) noexcept;
 
 /// Phase 39: Active thread count (including calling thread) used by HydroXL's CPU pool.
 uint32_t hydroxl_cpu_thread_count() noexcept;
+
+/// fn(begin, end) for parts of [0, total), on all threads. Every part but the last is a multiple of `step`.
+template <typename Fn>
+void hydroxl_parallel_rows(uint32_t total, Fn&& fn, uint32_t step = 1, bool few = false) {
+    const uint32_t parts = (hydroxl_cpu_thread_count() > 0 ? hydroxl_cpu_thread_count() : 1u) * 4u;
+    const uint32_t chunk = (total / parts + step - 1u) / step * step;
+    hydroxl_parallel_for(total, chunk > step ? chunk : step,
+                         [](uint32_t b, uint32_t e, void* p) { (*static_cast<const std::remove_reference_t<Fn>*>(p))(b, e); },
+                         const_cast<void*>(static_cast<const void*>(&fn)), few);
+}
+
+/// Prompt tokens the CPU reads per pass. In larger passes every expert gets more tokens at once and is read from memory or
+/// disk less often. Measured with 32 to 512 tokens on an M5 Pro: 512 was the fastest from 512 tokens on, for 30B and 80B.
+inline constexpr uint32_t kCpuPromptBatch = 512;
 
 /// Phase 39: Batched causal GQA attention for `batch` consecutive positions starting at `pos_start`.
 /// Q is [batch, n_heads * head_dim], out is [batch, n_heads * head_dim].

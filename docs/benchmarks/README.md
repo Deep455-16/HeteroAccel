@@ -4,7 +4,7 @@ This directory preserves machine-readable JSON benchmark evidence for every vali
 
 ---
 
-## Latest: M18–M24 (1 January 2027)
+## Latest: M18–M24 (1 January 2027) and CPU prompts (2 January 2027)
 
 Current figures, targets and the comparison with llama.cpp are in [MODEL_PERFORMANCE.md](../MODEL_PERFORMANCE.md). Overall speed is all
 tokens divided by all the time.
@@ -100,7 +100,22 @@ Expect the *new prompts* figure in use. With a repeated prompt the experts it ne
 |---|---|
 | [`baselines.json`](baselines.json) | Speeds that `hydroxl bench --check` repeats and protects |
 | [`targets.json`](targets.json) | Targets per model and the memory bandwidth of the machine |
-| [`llama_cpp_reference.json`](llama_cpp_reference.json) | `llama-bench` on this Mac: 30B and small models on Metal, 80B on the CPU |
+| [`llama_cpp_reference.json`](llama_cpp_reference.json) | `llama-bench` on this Mac: 30B and small models on Metal and on the CPU, 80B on the CPU |
+| [`hydroxl_bench_20270102_121612.json`](hydroxl_bench_20270102_121612.json) | Coder-Next 80B, `hydroxl_cpu`, new prompts, 128 tok, from `bench --check`: `31.8 tok/s` overall |
+| [`hydroxl_bench_20270102_121542.json`](hydroxl_bench_20270102_121542.json) | Coder-Next 80B, `hydroxl_metal`, new prompts, 128 tok, from `bench --check`: `50.5 tok/s` overall |
+| [`hydroxl_bench_20270102_121523.json`](hydroxl_bench_20270102_121523.json) | 30B-A3B, `hydroxl_cpu`, new prompts, 256 tok, from `bench --check`: `87.1 tok/s` overall |
+| [`hydroxl_bench_20270102_121502.json`](hydroxl_bench_20270102_121502.json) | 30B-A3B, `hydroxl_metal`, repeated prompt, 256 tok, from `bench --check`: `120.0 tok/s` overall |
+| [`hydroxl_standard_20270102_121153.json`](hydroxl_standard_20270102_121153.json) | Coder-Next 80B, `hydroxl_metal`, `bench --standard`, 3 runs, tok/s: pp32 `84.2`, pp128 `197.2`, pp512 `398.0`, pp1024 `595.2`, tg128 `52.0` |
+| [`hydroxl_standard_20270102_120025.json`](hydroxl_standard_20270102_120025.json) | Qwen3 1.7B Q4_K_M, `hydroxl_cpu`, `bench --standard`, 3 runs, tok/s: pp32 `791.5`, pp128 `915.9`, pp512 `982.2`, pp1024 `959.5`, tg128 `160.9` |
+| [`hydroxl_standard_20270102_120003.json`](hydroxl_standard_20270102_120003.json) | Qwen3 0.6B Q8_0, `hydroxl_cpu`, `bench --standard`, 3 runs, tok/s: pp32 `1814.7`, pp128 `2384.2`, pp512 `2511.6`, pp1024 `2485.0`, tg128 `254.7` |
+| [`hydroxl_standard_20270102_115939.json`](hydroxl_standard_20270102_115939.json) | Qwen3 0.6B Q4_K_M, `hydroxl_cpu`, `bench --standard`, 3 runs, tok/s: pp32 `1805.0`, pp128 `2344.9`, pp512 `2554.1`, pp1024 `2510.1`, tg128 `335.5` |
+| [`hydroxl_standard_20270102_115803.json`](hydroxl_standard_20270102_115803.json) | Llama 3.2 3B Q4_K_M, `hydroxl_cpu`, `bench --standard`, 3 runs, tok/s: pp32 `451.1`, pp128 `519.1`, pp512 `529.4`, pp1024 `502.5`, tg128 `98.7` |
+| [`hydroxl_standard_20270102_115728.json`](hydroxl_standard_20270102_115728.json) | Llama 3.2 1B Q4_K_M, `hydroxl_cpu`, `bench --standard`, 3 runs, tok/s: pp32 `1353.1`, pp128 `1646.7`, pp512 `1612.3`, pp1024 `1375.3`, tg128 `224.3` |
+| [`hydroxl_standard_20270102_115702.json`](hydroxl_standard_20270102_115702.json) | 30B-A3B, `hydroxl_metal`, `bench --standard`, 3 runs, tok/s: pp32 `524.9`, pp128 `1277.7`, pp512 `2211.3`, pp1024 `2506.4`, tg128 `117.1` |
+| [`hydroxl_standard_20270102_115552.json`](hydroxl_standard_20270102_115552.json) | Coder-Next 80B, `hydroxl_cpu`, `bench --standard`, 3 runs, tok/s: pp32 `70.2`, pp128 `93.5`, pp512 `147.9`, pp1024 `148.6`, tg128 `32.1` |
+| [`hydroxl_standard_20270102_115526.json`](hydroxl_standard_20270102_115526.json) | 30B-A3B, second session, `hydroxl_cpu`, `bench --standard`, 3 runs, tok/s: pp32 `248.2`, pp128 `374.4`, pp512 `402.9`, pp1024 `381.9`, tg128 `77.2` |
+| [`hydroxl_standard_20270102_115331.json`](hydroxl_standard_20270102_115331.json) | 30B-A3B, `hydroxl_cpu`, `bench --standard`, 3 runs, tok/s: pp32 `223.1`, pp128 `396.4`, pp512 `411.5`, pp1024 `385.4`, tg128 `76.6` |
+| [`llama_bench_cpu_30b_20270102.json`](llama_bench_cpu_30b_20270102.json) | `llama-bench` with the 30B-A3B on the CPU, 10 and 15 threads |
 | [`llama_bench_small_models_20270101.json`](llama_bench_small_models_20270101.json) | Full `llama-bench` output for the five small models, without and with flash attention |
 | [`hydroxl_bench_20270101_165307.json`](hydroxl_bench_20270101_165307.json) | 30B-A3B, `hydroxl_metal`, repeated prompt, 256 tok, 1+5 runs: `120.36 tok/s` overall, 120.2–120.4 per run, `NORMAL`, `0 MiB` swap |
 | [`hydroxl_bench_20270101_165122.json`](hydroxl_bench_20270101_165122.json) | 30B-A3B, `hydroxl_metal`, new prompts, 1,024 tok, 1+2 runs: `114.26 tok/s` overall, 113.4–115.2 per run, `NORMAL`, `0 MiB` swap |

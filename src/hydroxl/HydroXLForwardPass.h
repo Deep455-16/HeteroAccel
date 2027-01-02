@@ -28,6 +28,9 @@
 #include "hydroxl/HydroXLDebugTrace.h"
 
 #include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace agr {
@@ -61,6 +64,10 @@ public:
                       std::vector<float>& logits,
                       bool compute_logits = true, bool every = false);
 
+    /// Asked before every layer of forwardBatch(). Once it says yes, the pass ends with an error, and what was fed since the
+    /// last reset is unusable.
+    void setStop(std::function<bool()> stop) { stop_ = std::move(stop); }
+
     /// Recurrent state only: keep a copy, and go back to it.
     void saveState() { delta_graph_.save(); }
     bool restoreState() { return delta_graph_.restore(); }
@@ -83,6 +90,8 @@ private:
 
     GatedDeltaGraph delta_graph_;  ///< used when hparams().graph == GATED_DELTA_HYBRID
 
+    std::function<bool()> stop_;
+
     mutable std::string last_error_;
 
     // Scratch buffers (reused across tokens to avoid repeated allocation)
@@ -98,6 +107,19 @@ private:
     std::vector<float> ffn_buf_;    ///< [n_ff or n_ff_exp]
     std::vector<float> ffn_out_;    ///< [n_embd]
     std::vector<float> attn_scores_;///< [max_seq_len] scratch for causal attention
+};
+
+/// Sets a stop condition for as long as it lives, or until end().
+class StopScope {
+public:
+    StopScope(HydroXLForwardPass& pass, std::function<bool()> stop) : pass_(pass) { pass_.setStop(std::move(stop)); }
+    ~StopScope() { end(); }
+    StopScope(const StopScope&) = delete;
+    StopScope& operator=(const StopScope&) = delete;
+    void end() { pass_.setStop(nullptr); }
+
+private:
+    HydroXLForwardPass& pass_;
 };
 
 } // namespace hydroxl

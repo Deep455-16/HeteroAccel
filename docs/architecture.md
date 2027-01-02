@@ -45,6 +45,7 @@ HydroXL parses GGUF v2/v3 files directly and executes full transformer and spars
 | `HydroXLTypes.h` | `GGMLType` enum, `GGUFTensorDesc`, model hparams, block-size constants |
 | `GGUFLoader.h/.cpp` | GGUF v2/v3 binary parser — metadata, tensor descriptors, alignment, data reads |
 | `HydroXLDequant.h/.cpp` | 15 quant formats (`F32`, `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`–`Q8_K`, `IQ4_NL`, `IQ4_XS`); Phase 39 `alignas(32)` `BlockQ8_0`/`BlockQ8_K`, vectorized row quantization, NEON+DotProd (`vqtbl1q_s8`+`vdotq_s32`) & runtime-gated AVX2+FMA `dot_quant_row_q8{_batch4}` |
+| `QuantTiles.h/.cpp` | Products of 4 rows × 4 tokens for prompts on the CPU, ten formats, with ARM's I8MM instructions where the processor has them (`quant_tiles_supported`). Other processors, Intel and AMD included, use `dot_quant_row_q8_batch4` |
 | `HydroXLOps.h/.cpp` | Phase 39 `ParallelPool` (`performance_cores`, `QOS_CLASS_USER_INTERACTIVE` on macOS, `alignas(128)` atomics, ~250 µs spin-yield), `cblas_sgemm` (Accelerate), `matmul_quant`, NEON `rms_norm`/`residual_add`/`causal_attention`, parallel `causal_attention_batch` |
 | `HydroXLKVCache.h/.cpp` | Incremental KV cache for autoregressive generation |
 | `HydroXLSampler.h/.cpp` | Greedy, temperature, top-k, top-p, repetition penalty |

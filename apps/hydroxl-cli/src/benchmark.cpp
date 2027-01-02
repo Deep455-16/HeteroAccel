@@ -656,7 +656,7 @@ int runStandardBench(const HydroXLConfig& cfg, const ParsedCommand& cmd, const I
         std::string error;
         if (f) {
             for (const auto& r : parseReferences(text.str(), error)) {
-                if (r.model == name && r.machine == machine) ref = r;
+                if (r.model == name && r.machine == machine && r.comparableTo(backend)) ref = r;
             }
             if (!error.empty()) std::cerr << "llama_cpp_reference.json: " << error << "\n";
         }

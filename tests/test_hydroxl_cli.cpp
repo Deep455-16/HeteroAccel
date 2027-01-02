@@ -314,6 +314,8 @@ void testPerformanceObjectives() {
     const auto refs = parseReferences(R"({"references":[{"model":"a.gguf","machine":"m","version":"v1, Metal","tests":{"pp512":1551.8,"tg128":93.35}}]})", err);
     CHECK(err.empty() && refs.size() == 1 && refs[0].tests.size() == 2 && refs[0].tests.at("pp512") == 1551.8 && refs[0].version == "v1, Metal",
           "llama.cpp reference speeds are read");
+    const auto cpu = parseReferences(R"({"references":[{"model":"a.gguf","machine":"m","version":"v1, CPU","backend":"cpu","tests":{"pp512":162.3}}]})", err);
+    CHECK(cpu.size() == 1 && cpu[0].comparableTo("hydroxl_cpu") && !cpu[0].comparableTo("hydroxl_metal"), "A CPU is only compared with a CPU");
     for (const char* bad : {"{", "{}", R"({"references":[{"model":"a"}]})", R"({"references":[{"model":"a","machine":"m","version":"v","tests":{"pp512":"fast"}}]})"}) {
         err.clear();
         CHECK(parseReferences(bad, err).empty() && !err.empty(), "Broken references are rejected");

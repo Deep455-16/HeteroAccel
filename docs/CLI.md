@@ -95,7 +95,7 @@ After choosing a model from the list, the settings (backend, context, warmup, ru
 | `--new-prompts` | on for models larger than memory | Use a different built-in prompt in every run. Repeating one prompt flatters models that page experts from disk, because everything it needs is already in memory |
 | `--same-prompt` | on for all others | Use the same prompt in every run |
 | `--runs <N>` | `5` | Measured runs for median/mean/stddev/min/max |
-| `--standard` | off | Measure prompts (`pp32` to `pp1024`) and decoding (`tg128`) the way `llama-bench` does, and compare with `docs/benchmarks/llama_cpp_reference.json`. Saved as `hydroxl_standard_<timestamp>.json` |
+| `--standard` | off | Measure prompts (`pp32` to `pp1024`) and decoding (`tg128`) the way `llama-bench` does, and compare with `docs/benchmarks/llama_cpp_reference.json`: a CPU with llama.cpp on the CPU, a GPU with llama.cpp on the GPU. Saved as `hydroxl_standard_<timestamp>.json` |
 | `--report` | off | Measure nothing: list every local model with its target, status and distance to llama.cpp from stored results |
 | `--check` | off | Repeat the baselines of this machine from `docs/benchmarks/baselines.json`. Exit code 3 if one is more than 10% slower |
 | `--json` | off | Emit machine-readable JSON |

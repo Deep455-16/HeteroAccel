@@ -1,0 +1,15 @@
+{
+  "timestamp": "20270102_115552",
+  "kind": "standard",
+  "model_name": "Qwen_Qwen3-Coder-Next-Q4_1-00001-of-00002.gguf",
+  "machine": "Apple M5 Pro, 15 threads, 24 GiB",
+  "backend": "hydroxl_cpu",
+  "runs": 3,
+  "tests": [
+    {"test": "pp32", "tps_mean": 70.185, "tps_stddev": 23.530},
+    {"test": "pp128", "tps_mean": 93.456, "tps_stddev": 0.292},
+    {"test": "pp512", "tps_mean": 147.854, "tps_stddev": 2.649},
+    {"test": "pp1024", "tps_mean": 148.627, "tps_stddev": 2.300},
+    {"test": "tg128", "tps_mean": 32.073, "tps_stddev": 0.454}
+  ]
+}
