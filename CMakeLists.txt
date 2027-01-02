@@ -169,6 +169,14 @@ set(LLAMA_BUILD_SERVER   OFF CACHE BOOL "" FORCE)
 set(LLAMA_CURL           OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS    OFF CACHE BOOL "Force static libraries" FORCE)
 
+# GCC 11 compiles llama.cpp's repacked kernels for Arm i8mm to code that gives wrong results (Q8_0 on a Neoverse N2).
+# GCC 12 does not. test_p37_qwen3_moe_and_scalability fails without this.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+   AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
+    message(STATUS "llama.cpp: repacked CPU kernels are off, GCC ${CMAKE_CXX_COMPILER_VERSION} miscompiles them (GCC 12 or newer is faster)")
+    set(GGML_CPU_REPACK OFF CACHE BOOL "Repacked CPU kernels in ggml/llama.cpp" FORCE)
+endif()
+
 FetchContent_Declare(
     llama_cpp
     GIT_REPOSITORY https://github.com/ggerganov/llama.cpp.git

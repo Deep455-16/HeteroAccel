@@ -117,6 +117,37 @@ struct ProcCpuInfo {
     std::set<std::pair<int,int>> physicalCoreIds; // (physical_id, core_id)
 };
 
+/// ARM kernels give the maker as a number and no model name.
+const char* armVendor(unsigned long implementer) {
+    switch (implementer) {
+        case 0x41: return "ARM";
+        case 0x42: return "Broadcom";
+        case 0x43: return "Cavium";
+        case 0x46: return "Fujitsu";
+        case 0x48: return "HiSilicon";
+        case 0x4e: return "NVIDIA";
+        case 0x51: return "Qualcomm";
+        case 0x61: return "Apple";
+        case 0x6d: return "Microsoft";
+        case 0xc0: return "Ampere";
+        default:   return "";
+    }
+}
+
+const char* armCoreName(unsigned long part) {
+    switch (part) {
+        case 0xd03: return "Cortex-A53";
+        case 0xd05: return "Cortex-A55";
+        case 0xd08: return "Cortex-A72";
+        case 0xd0b: return "Cortex-A76";
+        case 0xd0c: return "Neoverse-N1";
+        case 0xd40: return "Neoverse-V1";
+        case 0xd49: return "Neoverse-N2";
+        case 0xd4f: return "Neoverse-V2";
+        default:    return "";
+    }
+}
+
 ProcCpuInfo readProcCpuInfo() {
     ProcCpuInfo result;
     std::ifstream file("/proc/cpuinfo");
@@ -128,6 +159,7 @@ ProcCpuInfo readProcCpuInfo() {
     int currentPhysicalId = 0;
     int currentCoreId = -1;
     bool haveCoreId = false;
+    std::string implementer, part;
 
     auto flush = [&]() {
         if (haveCoreId) {
@@ -147,6 +179,10 @@ ProcCpuInfo readProcCpuInfo() {
             result.vendor = value;
         } else if (key == "model name" && result.modelName.empty()) {
             result.modelName = value;
+        } else if (key == "CPU implementer" && implementer.empty()) {
+            implementer = value;
+        } else if (key == "CPU part" && part.empty()) {
+            part = value;
         } else if (key == "physical id") {
             currentPhysicalId = std::atoi(value.c_str());
         } else if (key == "core id") {
@@ -160,6 +196,15 @@ ProcCpuInfo readProcCpuInfo() {
     }
     flush();
 
+    if (!implementer.empty()) {
+        const unsigned long maker = std::strtoul(implementer.c_str(), nullptr, 0);
+        if (result.vendor.empty()) result.vendor = armVendor(maker);
+        if (result.modelName.empty()) {
+            const std::string core = maker == 0x41 ? armCoreName(std::strtoul(part.c_str(), nullptr, 0)) : "";
+            result.modelName = (result.vendor.empty() || maker == 0x41 ? "" : result.vendor + " ") + "ARM "
+                             + (core.empty() ? "CPU (part " + part + ")" : core);
+        }
+    }
     return result;
 }
 

@@ -59,6 +59,8 @@ bool runLlamaCppReference(const std::string& gguf_path,
     cparams.n_batch = 128;
     cparams.n_threads = 1;
     cparams.n_threads_batch = 1;
+    cparams.type_k = GGML_TYPE_F32;   // the default, FP16, rounds the reference by about 1e-3
+    cparams.type_v = GGML_TYPE_F32;
 
     llama_context* ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
@@ -170,7 +172,6 @@ void verifyArchitectureAgainstReference(const std::string& label,
                   << " top1_hx=" << cmp.top1_hydroxl
                   << " top1_llama=" << cmp.top1_llama << "\n";
         AGR_CHECK(cmp.cosine_sim > 0.9999);
-        // llama.cpp stores KV cache in FP16 by default, introducing ~1e-3 rounding on gemma2
         AGR_CHECK(cmp.max_abs_diff < 2e-3);
         AGR_CHECK(cmp.top1_hydroxl == cmp.top1_llama);
     }
