@@ -90,9 +90,14 @@ download() {
         http://127.0.0.1:*) proto="=http" ;; # the tests
         *) fail "Refusing to download from $1" ;;
     esac
-    code=$(curl -q --proto "$proto" --proto-redir "$proto" --location --silent --show-error --connect-timeout 15 \
-        --retry 2 --write-out '%{http_code}' --output "$2" "$1") ||
-        fail "The download failed. Check your internet connection and run the command again."
+    # Connections break, and --retry does not try again after every such error.
+    tries=1
+    until code=$(curl -q --proto "$proto" --proto-redir "$proto" --location --silent --show-error --connect-timeout 15 \
+        --retry 2 --write-out '%{http_code}' --output "$2" "$1"); do
+        if [ "$tries" -ge 3 ]; then fail "The download failed. Check your internet connection and run the command again. Address: $1"; fi
+        sleep "$tries"
+        tries=$((tries + 1))
+    done
     case "$code" in
         200) return 0 ;;
         404) return 1 ;;

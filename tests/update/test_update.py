@@ -30,16 +30,21 @@ OS, ARCH = release_tool.host_platform()
 
 
 class Server:
-    """Release host. `files` maps URL paths to bytes; `status` and `truncate` inject faults."""
+    """Release host. `files` maps URL paths to bytes; `status`, `truncate` and `hang_up` inject faults; the last is how
+    many requests for a path get no answer before one does."""
 
     def __init__(self):
-        self.files, self.status, self.truncate, self.log = {}, {}, set(), []
+        self.files, self.status, self.truncate, self.hang_up, self.log = {}, {}, set(), {}, []
         self.closed = False
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 outer.log.append(self.path)
+                if outer.hang_up.get(self.path, 0) > 0:
+                    outer.hang_up[self.path] -= 1
+                    self.close_connection = True
+                    return
                 body = outer.files.get(self.path)
                 code = outer.status.get(self.path, 200 if body is not None else 404)
                 body = body if code == 200 else b"error"

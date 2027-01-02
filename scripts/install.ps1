@@ -23,18 +23,31 @@ PowerShell window.
 #>
 
 function Get-HydroXLFile {
-    # Downloads to a file. Returns $false if there is no such file.
+    # Downloads to a file. Returns $false if there is no such file. Connections break, so it tries three times, and then
+    # once more with the curl of Windows, which gets through some proxies and virus scanners that stop PowerShell.
     param([string]$Url, [string]$Path)
     if ($Url -notmatch '^https://' -and $Url -notmatch '^http://127\.0\.0\.1:') { throw "Refusing to download from $Url" }
-    try {
-        Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing -ErrorAction Stop
-        return $true
-    } catch {
-        $code = 0
-        if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
-        if ($code -eq 404) { return $false }
-        throw "The download failed. Check your internet connection and run the command again. ($($_.Exception.Message))"
+    $why = ''
+    foreach ($wait in 1, 2, 0) {
+        try {
+            Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing -ErrorAction Stop
+            return $true
+        } catch {
+            $code = 0
+            if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+            if ($code -eq 404) { return $false }
+            $why = $_.Exception.Message
+        }
+        Start-Sleep -Seconds $wait
     }
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    if (Test-Path -LiteralPath $curl) {
+        $protocol = if ($Url -match '^https:') { '=https' } else { '=http' }  # http is for the tests
+        $code = & $curl -q --proto $protocol --proto-redir $protocol --location --silent --connect-timeout 15 --write-out '%{http_code}' --output $Path $Url
+        if ($LASTEXITCODE -eq 0 -and "$code" -eq '200') { return $true }
+        if ($LASTEXITCODE -eq 0 -and "$code" -eq '404') { return $false }
+    }
+    throw "The download failed. Check your internet connection and run the command again. Address: $Url ($why)"
 }
 
 function Get-HydroXLHash {
