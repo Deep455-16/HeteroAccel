@@ -63,6 +63,18 @@ jobs:
         run: cmake --build build --config Release --parallel 4 --target update_fixture_old update_fixture_new update_fixture_fails
       - name: Test
         run: ctest --test-dir build -C Release -R "^test_install_script$" --output-on-failure --no-tests=error
+      # Without a release they have to say so; with one, they install it. Any other message, such as a failed download, is an error.
+      - name: These installers with the real GitHub (macOS and Linux)
+        if: runner.os != 'Windows'
+        run: |
+          if sh < scripts/install.sh > said.txt 2>&1; then "$HOME/.local/bin/hydroxl" version; else grep "published yet" said.txt || { cat said.txt; exit 1; }; fi
+      - name: These installers with the real GitHub (Windows PowerShell)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          try { Get-Content -Raw scripts/install.ps1 | Invoke-Expression; hydroxl version; if ($LASTEXITCODE -ne 0) { exit 1 } }
+          catch { "$($_.Exception.Message)"; if ("$($_.Exception.Message)" -notmatch 'published yet') { exit 1 } }
+          exit 0
 
   published:
     name: Published release (${{ matrix.os }})

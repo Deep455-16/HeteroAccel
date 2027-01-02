@@ -68,6 +68,16 @@ class Base(unittest.TestCase):
         left = [p for p in Path(self.env["TMPDIR"] if not WINDOWS else self.env["TEMP"]).iterdir()]
         self.assertEqual([], left, "temporary files left behind")
 
+    def broken_connections(self, install, breaks=2):
+        package, sums = self.both_releases(), "/releases/latest/download/SHA256SUMS"
+        self.server.hang_up = {sums: breaks, package: 1}
+        install()
+        self.assert_version("1.1.0")
+        install(uninstall=True)
+        self.server.hang_up = {sums: 100}
+        self.assertIn(sums, install(ok=False), "the message names the address")
+        self.assert_nothing_installed()
+
     def user_data(self):
         """What a user has collected; installers must leave it alone."""
         files = {self.data / n: "mine " + n for n in (".hydroxl/config.toml", "models/a.gguf", "benchmarks/b.json")}
@@ -147,6 +157,9 @@ class Shell(Base):
 
     def test_refusals(self):
         self.refusals(self.install)
+
+    def test_broken_connections(self):
+        self.broken_connections(self.install)
 
     def test_link_survives_an_update(self):
         self.both_releases()
@@ -286,6 +299,11 @@ class PowerShell(Base):
 
     def test_refusals(self):
         self.refusals(self.install)
+
+    def test_broken_connections(self):
+        for self.shell in filter(shutil.which, ("powershell", "pwsh")):
+            with self.subTest(shell=self.shell):
+                self.broken_connections(self.install, breaks=3)  # the last attempt is the one with curl
 
     def test_install_while_it_runs(self):
         self.both_releases()
