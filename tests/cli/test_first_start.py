@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -41,7 +42,6 @@ class Session(Terminal):
             finally:
                 os._exit(127)
         import fcntl
-        import struct
         import termios
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
 
@@ -134,6 +134,16 @@ class WithoutTerminal(Base):
         out, err = self.run_cli("bench", path, "--json")
         report = json.loads(out)
         self.assertEqual(("hydroxl_cpu", "cuda"), (report["results"][0]["backend"], report["configured_backend_missing"]))
+        # --standard reads up to 1,024 tokens, more than the small model says it can: 128, as a 32-bit number in its header
+        key = b"qwen3moe.context_length" + struct.pack("<I", 4)
+        header = Path(path).read_bytes()
+        self.assertEqual(1, header.count(key + struct.pack("<I", 128)))
+        Path(path).write_bytes(header.replace(key + struct.pack("<I", 128), key + struct.pack("<I", 2048)))
+        out, err = self.run_cli("bench", path, "--standard", "--runs", "1")
+        self.assertIn("Using the CPU instead", err)
+        self.assertIn("on hydroxl_cpu", out)
+        saved = [json.loads(f.read_text()) for f in self.data.rglob("hydroxl_standard_*.json")]
+        self.assertEqual([("hydroxl_cpu", "cuda")], [(r["backend"], r["configured_backend_missing"]) for r in saved])
         # A backend that was asked for is never replaced.
         for command in ("bench", "chat"):
             out, err = self.run_cli(command, path, "--backend", "cuda", ok=False)
