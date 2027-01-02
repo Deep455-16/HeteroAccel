@@ -52,6 +52,19 @@ std::string trim(std::string s) {
     return s.substr(a);
 }
 
+/// Renames a file. Windows refuses this while another program, such as a virus scanner, has the file open. Scanners do that
+/// with every new program for a moment, so wait up to ten seconds for them.
+void moveFile(const fs::path& from, const fs::path& to, std::error_code& ec) {
+    fs::rename(from, to, ec);
+#if defined(_WIN32)
+    for (int i = 0; i < 100 && (ec.value() == ERROR_SHARING_VIOLATION || ec.value() == ERROR_LOCK_VIOLATION ||
+                                ec.value() == ERROR_ACCESS_DENIED); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        fs::rename(from, to, ec);
+    }
+#endif
+}
+
 /// Remote text shown on a terminal must not carry escape sequences.
 std::string printable(const std::string& s) {
     std::string out;
@@ -136,7 +149,7 @@ public:
         }
 #endif
         // An earlier run may have been killed. If it had already set the old executable aside, keep that copy.
-        if (fs::exists(path / "old", ec)) fs::rename(path / "old", previous, ec);
+        if (fs::exists(path / "old", ec)) moveFile(path / "old", previous, ec);
         clean();
     }
     ~WorkDir() {
@@ -203,12 +216,12 @@ void swapIn(const fs::path& target, const fs::path& incoming, const fs::path& pr
     std::error_code ec;
 #if defined(_WIN32)
     // A running .exe cannot be replaced but can be renamed.
-    fs::rename(target, old, ec);
+    moveFile(target, old, ec);
     if (ec) throw UpdateError("Cannot set the current executable aside: " + ec.message());
-    fs::rename(incoming, target, ec);
+    moveFile(incoming, target, ec);
     if (ec) {
         const std::string why = ec.message();
-        fs::rename(old, target, ec);
+        moveFile(old, target, ec);
         throw UpdateError("Cannot install the new executable: " + why);
     }
 #else
@@ -219,7 +232,7 @@ void swapIn(const fs::path& target, const fs::path& incoming, const fs::path& pr
         fs::copy_file(target, old, ec);
     }
     if (ec) throw UpdateError("Cannot back up the current executable: " + ec.message());
-    fs::rename(incoming, target, ec);
+    moveFile(incoming, target, ec);
     if (ec) {
         const std::string why = ec.message();
         fs::remove(old, ec);
@@ -231,14 +244,14 @@ void swapIn(const fs::path& target, const fs::path& incoming, const fs::path& pr
 #if defined(_WIN32)
         fs::remove(target, ec);
 #endif
-        fs::rename(old, target, ec);
+        moveFile(old, target, ec);
         if (ec) {
             throw UpdateError("The new executable does not start and restoring failed (" + ec.message() +
                               "). The working copy is at " + old.u8string());
         }
         throw UpdateError("The new executable does not start. The previous version was restored.");
     }
-    fs::rename(old, previous, ec);
+    moveFile(old, previous, ec);
     if (ec) std::cerr << term::yellow() << "Warning: could not keep a copy for rollback: " << ec.message() << term::reset() << "\n";
 }
 
@@ -253,12 +266,12 @@ int rollback(const UpdateContext& ctx) {
     if (!identify(previous, id)) throw UpdateError("The previous version does not start. Nothing was changed.");
     std::cout << "Rolling back " << ctx.version << " (" << ctx.commit << ") -> " << id.version << " (" << id.commit << ")\n";
     const fs::path incoming = work.path / "incoming";
-    fs::rename(previous, incoming, ec);
+    moveFile(previous, incoming, ec);
     if (ec) throw UpdateError("Cannot move the previous version: " + ec.message());
     try {
         swapIn(exe, incoming, previous, work.path, id.version);
     } catch (...) {
-        if (fs::exists(incoming, ec)) fs::rename(incoming, previous, ec);
+        if (fs::exists(incoming, ec)) moveFile(incoming, previous, ec);
         throw;
     }
     std::cout << term::green() << "Rolled back to " << id.version << " (" << id.commit << ")." << term::reset()
