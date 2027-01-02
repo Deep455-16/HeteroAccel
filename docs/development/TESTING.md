@@ -41,7 +41,7 @@ cmake --build build-asan --parallel && ctest --test-dir build-asan --output-on-f
 
 | Workflow | What |
 |---|---|
-| `ci.yml` | All tests on Ubuntu 22.04, 24.04 and Windows for the CPU; with Vulkan on Ubuntu and Windows (without a real GPU); compiling with CUDA. The jobs for macOS run only if the repository variable `ENABLE_MACOS_RUNNER` is `true` |
+| `ci.yml` | All tests for the CPU on Ubuntu 24.04, Ubuntu 22.04 with an ARM processor, and Windows; with Vulkan on Ubuntu and Windows (without a real GPU); compiling with CUDA. The jobs for macOS run only if the repository variable `ENABLE_MACOS_RUNNER` is `true` |
 | `cmake-single-platform.yml` | A second build on Ubuntu |
 | `installers.yml` | The installers on macOS, Linux and Windows against a release on the same computer |
 | `release.yml` | Builds and tests the packages, macOS included |

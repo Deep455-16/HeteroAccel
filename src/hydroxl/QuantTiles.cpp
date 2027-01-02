@@ -312,6 +312,13 @@ AGR_I8MM_FN void multiplySuper(const Panel& p, const TileInputs& in, uint32_t pa
     for (uint32_t k = 0; k < Pairs; ++k) out[k][0] = acc[k][0], out[k][1] = acc[k][1];
 }
 
+/// Not a lambda in multiplyBlocks: after one, GCC 11 forgets that the function around it may use i8mm.
+template <bool Min>
+inline float32x4_t addBlock(float32x4_t to, int32x4_t part, float32x4_t dw, float32x4_t dx, float32x4_t mw, float32x4_t sx) noexcept {
+    to = vfmaq_f32(to, vmulq_f32(dw, dx), vcvtq_f32_s32(part));
+    return Min ? vfmaq_f32(to, mw, sx) : to;
+}
+
 template <bool Min, uint32_t Pairs>
 AGR_I8MM_FN void multiplyBlocks(const Panel& p, const TileInputs& in, uint32_t pair, float32x4_t (*out)[2]) noexcept {
     const size_t stride = static_cast<size_t>(in.cols) * 2, blocks = in.blocks;
@@ -321,10 +328,6 @@ AGR_I8MM_FN void multiplyBlocks(const Panel& p, const TileInputs& in, uint32_t p
     // Even and odd blocks add up separately, so that no block waits for the one before it.
     float32x4_t acc[2][Pairs][2];
     for (uint32_t k = 0; k < Pairs; ++k) acc[0][k][0] = acc[0][k][1] = acc[1][k][0] = acc[1][k][1] = vdupq_n_f32(0.0f);
-    const auto add = [](float32x4_t to, int32x4_t part, float32x4_t dw, float32x4_t dx, float32x4_t mw, float32x4_t sx) {
-        to = vfmaq_f32(to, vmulq_f32(dw, dx), vcvtq_f32_s32(part));
-        return Min ? vfmaq_f32(to, mw, sx) : to;
-    };
     for (size_t b = 0; b < blocks; ++b, d += 8, m += 8, yd += 4, sum += 4) {
         int32x4_t part[Pairs][2];
         for (uint32_t k = 0; k < Pairs; ++k) part[k][0] = part[k][1] = vdupq_n_s32(0);
@@ -340,14 +343,14 @@ AGR_I8MM_FN void multiplyBlocks(const Panel& p, const TileInputs& in, uint32_t p
         if (b % 2 == 0) {
             for (uint32_t k = 0; k < Pairs; ++k) {
                 const float32x4_t dx = vld1q_f32(yd + k * blocks * 4), sx = vld1q_f32(sum + k * blocks * 4);
-                acc[0][k][0] = add(acc[0][k][0], part[k][0], d0, dx, m0, sx);
-                acc[0][k][1] = add(acc[0][k][1], part[k][1], d1, dx, m1, sx);
+                acc[0][k][0] = addBlock<Min>(acc[0][k][0], part[k][0], d0, dx, m0, sx);
+                acc[0][k][1] = addBlock<Min>(acc[0][k][1], part[k][1], d1, dx, m1, sx);
             }
         } else {
             for (uint32_t k = 0; k < Pairs; ++k) {
                 const float32x4_t dx = vld1q_f32(yd + k * blocks * 4), sx = vld1q_f32(sum + k * blocks * 4);
-                acc[1][k][0] = add(acc[1][k][0], part[k][0], d0, dx, m0, sx);
-                acc[1][k][1] = add(acc[1][k][1], part[k][1], d1, dx, m1, sx);
+                acc[1][k][0] = addBlock<Min>(acc[1][k][0], part[k][0], d0, dx, m0, sx);
+                acc[1][k][1] = addBlock<Min>(acc[1][k][1], part[k][1], d1, dx, m1, sx);
             }
         }
     }
