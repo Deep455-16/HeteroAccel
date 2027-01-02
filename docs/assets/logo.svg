@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 200" width="760" height="200" role="img" aria-labelledby="t d">
+<title id="t">HeteroAccel</title>
+<desc id="d">A square, a circle and a diamond stand for different processors. Their lines join into one arrow.</desc>
+<rect width="760" height="200" rx="18" fill="#14233a"/>
+<g transform="translate(24 20) scale(2.5)">
+<g fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+<path d="M17 14h6c8 0 7 18 15 18" stroke="#4a9bf5"/>
+<path d="M17 50h6c8 0 7-18 15-18" stroke="#f47230"/>
+<path d="M17 32h21" stroke="#14c4a2"/>
+<path d="M38 32h20M51 24l8 8-8 8" stroke="#ffffff"/>
+</g>
+<rect x="8" y="8" width="12" height="12" rx="2.5" fill="#4a9bf5"/>
+<circle cx="14" cy="32" r="6.5" fill="#14c4a2"/>
+<path d="M14 42l8 8-8 8-8-8z" fill="#f47230"/>
+</g>
+<g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" fill="#ffffff">
+<text x="208" y="106" font-size="66" font-weight="700" textLength="404" lengthAdjust="spacingAndGlyphs">HeteroAccel</text>
+<text x="211" y="146" font-size="24" fill="#b9c7da" textLength="470" lengthAdjust="spacingAndGlyphs">Your language models, on the hardware you have</text>
+</g>
+</svg>
