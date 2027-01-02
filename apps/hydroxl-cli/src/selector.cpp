@@ -1,6 +1,8 @@
 // apps/hydroxl-cli/src/selector.cpp
 #include "selector.h"
 
+#include "home.h"
+
 #include "terminal.h"
 
 #include "hardware/MemoryTelemetry.h"
@@ -425,6 +427,7 @@ Choice chooseModel(const HydroXLConfig& cfg, const ParsedCommand& cmd, const std
                 for (const auto& d : list) dirs += (dirs.empty() ? "" : ", ") + cfg.resolvePath(d);
             }
             fail("no GGUF models are installed in " + dirs + ".");
+            std::cerr << howToGetAModel(cfg);
             return Choice::FAILED;
         }
         if (!can_ask) {

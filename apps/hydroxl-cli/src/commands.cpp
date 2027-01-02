@@ -1,11 +1,15 @@
 // apps/hydroxl-cli/src/commands.cpp
 #include "commands.h"
+
+#include "config.h"
+#include "home.h"
 #include "terminal.h"
 
 #include "generation/Completion.h"
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <iostream>
 #include <sstream>
 
@@ -78,7 +82,7 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
         // Flags passed directly default to chat
         cmd.command = "chat";
     } else {
-        cmd.error = "Unknown command '" + args[0] + "'. Run './hydroxl help' for usage. To use a model: ./hydroxl chat \"" + args[0] + "\"";
+        cmd.error = "Unknown command '" + args[0] + "'. Run '" HYDROXL_COMMAND " help' for usage. To use a model: " HYDROXL_COMMAND " chat \"" + args[0] + "\"";
         return cmd;
     }
 
@@ -89,7 +93,7 @@ ParsedCommand parseCliArgs(const std::vector<std::string>& args) {
             else if (args[i] == "--json") cmd.json = true;
             else cmd.expression += (cmd.expression.empty() ? "" : " ") + args[i];
         }
-        if (cmd.expression.empty() && !cmd.help) cmd.error = "calc needs an expression, for example: ./hydroxl calc \"387218647 * 23324\"";
+        if (cmd.expression.empty() && !cmd.help) cmd.error = "calc needs an expression, for example: " HYDROXL_COMMAND " calc \"387218647 * 23324\"";
         return cmd;
     }
 
@@ -241,12 +245,12 @@ SlashCommand parseSlashCommand(const std::string& line) {
 void printCliHelp(const std::string& topic) {
     std::string t = toLower(topic);
     if (t == "bench") {
-        std::cout << "Usage: ./hydroxl bench [model] [options]\n\n"
+        std::cout << "Usage: " HYDROXL_COMMAND " bench [model] [options]\n\n"
                   << "Measures how fast a model runs. Without a model, lists the installed ones to choose from and\n"
                   << "then shows the settings. A model can be given by name or path:\n"
-                  << "  ./hydroxl bench Qwen3-30B-A3B\n"
-                  << "  ./hydroxl bench coder-next --runs 3\n"
-                  << "  ./hydroxl bench \"/path/to/model.gguf\"\n\n"
+                  << "  " HYDROXL_COMMAND " bench Qwen3-30B-A3B\n"
+                  << "  " HYDROXL_COMMAND " bench coder-next --runs 3\n"
+                  << "  " HYDROXL_COMMAND " bench \"/path/to/model.gguf\"\n\n"
                   << "Options:\n"
                   << "  --all                                        Every installed model in turn, then a comparison\n"
                   << "  --backend <auto|metal|cpu|llama.cpp|vulkan|cuda>  Run one verified backend\n"
@@ -271,12 +275,12 @@ void printCliHelp(const std::string& topic) {
         return;
     }
     if (t == "chat") {
-        std::cout << "Usage: ./hydroxl chat [model] [options]\n\n"
+        std::cout << "Usage: " HYDROXL_COMMAND " chat [model] [options]\n\n"
                   << "Starts a chat. Without a model, lists the installed ones to choose from. A model can be given\n"
                   << "by name or path:\n"
-                  << "  ./hydroxl chat Qwen3-30B-A3B\n"
-                  << "  ./hydroxl chat coder-next\n"
-                  << "  ./hydroxl chat \"/path/to/model.gguf\"\n\n"
+                  << "  " HYDROXL_COMMAND " chat Qwen3-30B-A3B\n"
+                  << "  " HYDROXL_COMMAND " chat coder-next\n"
+                  << "  " HYDROXL_COMMAND " chat \"/path/to/model.gguf\"\n\n"
                   << "Options:\n"
                   << "  --backend <auto|metal|cpu|llama.cpp|vulkan|cuda>  Backend (default: from the configuration)\n"
                   << "  --model <name|path.gguf>   The model, as an option\n"
@@ -288,21 +292,24 @@ void printCliHelp(const std::string& topic) {
         return;
     }
     if (t == "calc") {
-        std::cout << "Usage: ./hydroxl calc \"<expression>\" [--json]\n\n"
+        std::cout << "Usage: " HYDROXL_COMMAND " calc \"<expression>\" [--json]\n\n"
                   << "Exact arithmetic of any size, fractions, powers, roots, logarithms, trigonometry\n"
                   << "(radians, or degrees with °), factorials, statistics, equations up to degree 2\n"
                   << "in one unknown, and unit conversion. No model is used.\n\n"
                   << "Examples:\n"
-                  << "  ./hydroxl calc \"387218647 * 23324\"\n"
-                  << "  ./hydroxl calc \"sqrt(144) + 5!\"\n"
-                  << "  ./hydroxl calc \"x^2 - 5x + 6 = 0\"\n"
-                  << "  ./hydroxl calc \"60 mph to km/h\"\n";
+                  << "  " HYDROXL_COMMAND " calc \"387218647 * 23324\"\n"
+                  << "  " HYDROXL_COMMAND " calc \"sqrt(144) + 5!\"\n"
+                  << "  " HYDROXL_COMMAND " calc \"x^2 - 5x + 6 = 0\"\n"
+                  << "  " HYDROXL_COMMAND " calc \"60 mph to km/h\"\n";
         return;
     }
     if (t == "models") {
-        std::cout << "Usage: ./hydroxl models <command> [--json]\n\n"
+        std::cout << "Usage: " HYDROXL_COMMAND " models <command> [--json]\n\n"
                   << "Local files:\n"
-                  << "  scan                        List GGUF models in the configured folders\n"
+                  << "  scan                        List the GGUF models that chat and bench can use. In a terminal, first look\n"
+                  << "                              for models of LM Studio, in the Hugging Face cache and in Downloads,\n"
+                  << "                              and ask before using them\n"
+                  << "  scan <folder>               Look in this folder instead\n"
                   << "  info | inspect <path>       GGUF metadata\n"
                   << "  compatibility <path>        What each backend can do with this file, and why not\n"
                   << "  compare <m1> <m2>           Two models side by side\n"
@@ -314,11 +321,11 @@ void printCliHelp(const std::string& topic) {
         return;
     }
     if (t == "devices") {
-        std::cout << "Usage: ./hydroxl devices [--detail] [--memory] [--backends] [--detect] [--bandwidth] [--json]\n";
+        std::cout << "Usage: " HYDROXL_COMMAND " devices [--detail] [--memory] [--backends] [--detect] [--bandwidth] [--json]\n";
         return;
     }
     if (t == "update") {
-        std::cout << "Usage: ./hydroxl update [options]\n\n"
+        std::cout << "Usage: " HYDROXL_COMMAND " update [options]\n\n"
                   << "Update HydroXL. Packaged installations download the official release; source\n"
                   << "checkouts fast-forward, rebuild and test. The previous version is kept.\n\n"
                   << "Options:\n"
@@ -331,11 +338,16 @@ void printCliHelp(const std::string& topic) {
         return;
     }
 
+#if defined(HYDROXL_PACKAGED)
+    const bool packaged = true;
+#else
+    const bool packaged = false;
+#endif
     std::cout << term::bold() << "hydroxl" << term::reset()
               << " - Native HydroXL CLI for HeteroAccel\n\n"
               << term::bold() << "Usage:" << term::reset() << "\n"
-              << "  ./hydroxl [command] [options]\n"
-              << "  ./hydroxl                          Choose a model and chat (default)\n\n"
+              << "  " HYDROXL_COMMAND " [command] [options]\n"
+              << "  " HYDROXL_COMMAND "                          Choose a model and chat (default)\n\n"
               << term::bold() << "Core Commands:" << term::reset() << "\n"
               << "  chat [model] [--backend B] [--speculate]     Chat with a model; asks which if none is named\n"
               << "  bench [model] [--backend B] [--json]         Measure a model; asks which if none is named\n"
@@ -363,7 +375,7 @@ void printCliHelp(const std::string& topic) {
               << "  logs [--json]                                Show recent benchmark/runtime logs\n"
               << "  storage [scan|verify] [--json]               Verify model directories & GGUF integrity\n\n"
               << "Backends: metal (HydroXL Metal), cpu (HydroXL CPU), llama.cpp (ggml on Metal, whole model in GPU memory), vulkan, cuda\n"
-              << "Configuration: .hydroxl/config.toml\n";
+              << "Settings: " << (std::filesystem::path(findRoot(packaged)) / ".hydroxl" / "config.toml").string() << "\n";
 }
 
 void printChatHelp() {

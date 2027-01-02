@@ -1,105 +1,118 @@
-# HeteroAccel Benchmark Artifacts & Results Index
+# Benchmark results
 
-This directory preserves machine-readable JSON benchmark evidence for every validated milestone. Results collected with different harnesses, prompts, context lengths, or token counts are **labeled separately** and must not be compared as if identical.
+Current speeds of every tested model, in **tokens per second**. A token is a piece of a word, on average about three quarters of an English word.
+`pp32` to `pp1024` is reading a prompt of 32 to 1,024 tokens, `tg128` is writing an answer of 128 tokens.
 
----
+- **Device:** Apple M5 Pro (5 + 10 CPU cores, 16 GPU cores), 24 GB memory, macOS 26.5. **Every other device: not measured yet**, except
+  [one old result on an Intel laptop](previous_bench.md#intel-core-i5-1235u-iris-xe-16-gb-windows).
+- **HydroXL:** `hydroxl bench MODEL --standard --backend metal` or `cpu`. **llama.cpp:** `llama-bench`, version 47c786924, on the same computer.
+- **A GPU is compared with a GPU only, a CPU with a CPU only.** For llama.cpp the best setting counts: with or without flash attention on the GPU,
+  the fastest number of threads on the CPU (for the 80B model only 15 threads were tried).
+- Differences below 5% are a tie. The newest record counts, not the best.
 
-## Latest: M18–M24 (1 January 2027) and CPU prompts (2 January 2027)
+More: [what the figures mean and what limits them](MODEL_PERFORMANCE.md) · [older results](previous_bench.md) ·
+[measure your own computer](../guides/BENCHMARKING.md) · [send a result](../../.github/CONTRIBUTING.md#send-a-benchmark-from-new-hardware)
 
-Current figures, targets and the comparison with llama.cpp are in [MODEL_PERFORMANCE.md](../MODEL_PERFORMANCE.md). Overall speed is all
-tokens divided by all the time.
+## Every tested model
 
-| Model | Backend | Test | Overall | Per run | Artifact |
-|---|---|---|---:|---:|---|
-| Coder-Next 80B | Metal | new prompts, 128 tok, 9 runs | `53.60` / `51.07` | 41.8–62.0 | [`123233`](hydroxl_bench_20270101_123233.json) [`141259`](hydroxl_bench_20270101_141259.json) |
-| Coder-Next 80B | Metal | new prompts, 512 tok | `52.57` | 43.9–60.9 | [`123334`](hydroxl_bench_20270101_123334.json) |
-| Coder-Next 80B | CPU | new prompts, 128 tok | `32.95` / `32.24` | 28.8–35.7 | [`124112`](hydroxl_bench_20270101_124112.json) [`141329`](hydroxl_bench_20270101_141329.json) |
-| 30B-A3B | Metal | repeated prompt, 256 tok | `99.99` / `100.42` | 99.9–100.5 | [`124138`](hydroxl_bench_20270101_124138.json) [`141215`](hydroxl_bench_20270101_141215.json) |
-| 30B-A3B | Metal | repeated prompt, 1024 tok | `94.97` | 94.9–95.0 | [`124159`](hydroxl_bench_20270101_124159.json) |
-| 30B-A3B | Metal | repeated prompt, 128 tok, after M24, 2 runs | `117.67` | 117.7 | [`145059`](hydroxl_bench_20270101_145059.json) |
-| 30B-A3B | CPU | new prompts, 256 tok | `63.06` / `71.17` | 60.3–75.8 | [`125056`](hydroxl_bench_20270101_125056.json) [`141236`](hydroxl_bench_20270101_141236.json) |
+<!-- model-tables:begin (written by scripts/make_readme_charts.py, do not edit) -->
+### Qwen3-Coder-Next 80B Q4_1
 
----
+| Test | [HydroXL, GPU](hydroxl_standard_20270102_121153.json) | [llama.cpp, GPU](llama_cpp_reference.json) | GPU speed-up | [HydroXL, CPU](hydroxl_standard_20270102_115552.json) | [llama.cpp, CPU](llama_cpp_reference.json) | CPU speed-up |
+|---|---:|---:|---:|---:|---:|---:|
+| `pp32` | 84.2 | not measured | – | 70.2 | 14.1 | 4.98× |
+| `pp128` | 197 | not measured | – | 93.5 | 23.6 | 3.97× |
+| `pp512` | 398 | not measured | – | 148 | 24.4 | 6.06× |
+| `pp1024` | 595 | not measured | – | 149 | 24.1 | 6.17× |
+| `tg128` | 52.0 | not measured | – | 32.1 | 15.7 | 2.04× |
 
-## 1. Latest Authoritative M2.5 Verification (Apple M5 Pro, `bf6c48a` — Idle `NORMAL` Pressure)
+46.8 GiB. HydroXL: GPU 2 January 2027, CPU 2 January 2027, 3 runs. llama.cpp: GPU not measured, because the model is too big for the GPU's memory; CPU 1 January 2027, 3 runs.
 
-- **Hardware:** MacBook Pro M5 Pro (`arm64`, 15 cores, 24 GiB unified memory, Metal `Apple9`, `recommendedMaxWorkingSetSize=17.76 GiB`)
-- **Model:** `models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf` (`15.33 GiB`, `qwen3moe`, 48 layers, 128 experts / 8 active, `1.8478 GB/tok` active weights)
-- **Settings:** `backend=hydroxl_metal`, `gpu_used=true`, `n_ctx=2048`, greedy (`temp=0`), 1 warm-up + 5 measured runs
+### Qwen3 30B-A3B IQ4_XS
 
-| Config | Command | Decode Median | Mean ± Std | Min / Max | Prefill Median | TTFT Median | Peak RSS | Pressure | Swap Δ | Artifact |
-|---|---|---:|---:|---:|---:|---:|---:|---|---:|---|
-| **256-token** | `./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 256` | **`100.97 tok/s`** | `100.94 ± 0.07` | `100.86 / 100.99` | `112.38 tok/s` | `88.99 ms` | `15.20 GiB` | `NORMAL` | `0 MiB` | [`hydroxl_bench_20261231_120932.json`](hydroxl_bench_20261231_120932.json) |
-| **1024-token** | `./hydroxl bench --backend metal --runs 5 --warmup 1 --max-tokens 1024` | **`95.37 tok/s`** | `95.22 ± 0.28` | `94.78 / 95.44` | `112.07 tok/s` | `89.23 ms` | `15.07 GiB` | `NORMAL` | `0 MiB` | [`hydroxl_bench_20261231_121026.json`](hydroxl_bench_20261231_121026.json) |
+| Test | [HydroXL, GPU](hydroxl_standard_20270102_115702.json) | [llama.cpp, GPU](llama_cpp_reference.json) | GPU speed-up | [HydroXL, CPU](hydroxl_standard_20270102_115526.json) | [llama.cpp, CPU](llama_cpp_reference.json) | CPU speed-up |
+|---|---:|---:|---:|---:|---:|---:|
+| `pp32` | 525 | 360 | 1.46× | 248 | 99.8 | 2.49× |
+| `pp128` | 1,278 | 950 | 1.34× | 374 | 131 | 2.86× |
+| `pp512` | 2,211 | 1,552 | 1.43× | 403 | 162 | 2.48× |
+| `pp1024` | 2,506 | 1,470 | 1.71× | 382 | 142 | 2.68× |
+| `tg128` | 117 | 93.4 | 1.25× | 77.2 | 70.8 | 1.09× |
 
-### Prior Authoritative Post-Memory-Fix Verification (`470c692` — `20261231_003638`)
+15.3 GiB. HydroXL: GPU 2 January 2027, CPU 2 January 2027, 3 runs. llama.cpp: GPU 1 January 2027, 3 runs; CPU 2 January 2027, 2 runs.
 
-| Phase / Run | Decode (tok/s) | Prefill (tok/s) | TTFT (ms) | Pressure | Swap Δ |
-|---|---:|---:|---:|---|---:|
-| Warmup | 95.76 | 105.30 | 94.97 | NORMAL | 0.00 MiB |
-| **Run 1** | **95.64** | 112.14 | 89.18 | NORMAL | 0.00 MiB |
-| **Run 2** | **95.89** | 112.41 | 88.96 | NORMAL | 0.00 MiB |
-| **Run 3** | **95.87** | 112.87 | 88.60 | NORMAL | 0.00 MiB |
-| **Run 4** | **95.89** | 112.04 | 89.25 | NORMAL | 0.00 MiB |
-| **Run 5** | **95.86** | 112.09 | 89.21 | NORMAL | 0.00 MiB |
+### Llama 3.2 3B Instruct Q4_K_M
 
-- **Summary:** decode median **`95.87 tok/s`** (`mean = 95.83 ± 0.11`, `min = 95.64`, `max = 95.89`, `10.43 ms/tok`), prefill median `112.14 tok/s`, TTFT median `89.18 ms`, peak RSS `15.33 GiB`, macOS pressure `NORMAL`, swap delta `0.00 MiB`.
+| Test | [HydroXL, GPU](hydroxl_standard_20270101_160513.json) | [llama.cpp, GPU](llama_cpp_reference.json) | GPU speed-up | [HydroXL, CPU](hydroxl_standard_20270102_115803.json) | [llama.cpp, CPU](llama_cpp_reference.json) | CPU speed-up |
+|---|---:|---:|---:|---:|---:|---:|
+| `pp32` | 1,557 | 782 | 1.99× | 451 | 352 | 1.28× |
+| `pp128` | 2,559 | 2,456 | 1.04× | 519 | 346 | 1.50× |
+| `pp512` | 3,232 | 2,778 | 1.16× | 529 | 365 | 1.45× |
+| `pp1024` | 3,490 | 2,669 | 1.31× | 502 | 356 | 1.41× |
+| `tg128` | 122 | 116 | 1.06× | 98.7 | 89.3 | 1.11× |
 
-### Re-check at `b1c4b12` (1 January 2027)
+1.9 GiB. HydroXL: GPU 1 January 2027, CPU 2 January 2027, 3 runs. llama.cpp: GPU 1 January 2027, 3 runs; CPU 2 January 2027, 2 runs.
 
-| Config | Decode Median | Mean ± Std | Prefill Median | TTFT Median | Pressure | Swap Δ | Artifact |
-|---|---:|---:|---:|---:|---|---:|---|
-| 256-token, 1 + 5 runs | `100.57 tok/s` | `100.57 ± 0.02` | `113.00 tok/s` | `88.49 ms` | `NORMAL` | `0 MiB` | [`20270101_005814`](hydroxl_bench_20270101_005814.json) |
-| 1024-token, one run, no warm-up | `95.16 tok/s` | — | `109.21 tok/s` | `91.57 ms` | `NORMAL` | `0 MiB` | [`20270101_005834`](hydroxl_bench_20270101_005834.json) |
+### Qwen3 1.7B Q4_K_M
 
-### Qwen3-Coder-Next 80B `Q4_1` on the CPU (`hydroxl_cpu`)
+| Test | [HydroXL, GPU](hydroxl_standard_20270101_160506.json) | [llama.cpp, GPU](llama_cpp_reference.json) | GPU speed-up | [HydroXL, CPU](hydroxl_standard_20270102_120025.json) | [llama.cpp, CPU](llama_cpp_reference.json) | CPU speed-up |
+|---|---:|---:|---:|---:|---:|---:|
+| `pp32` | 2,446 | 1,305 | 1.87× | 792 | 640 | 1.24× |
+| `pp128` | 4,957 | 4,131 | 1.20× | 916 | 632 | 1.45× |
+| `pp512` | 6,118 | 5,382 | 1.14× | 982 | 645 | 1.52× |
+| `pp1024` | 6,620 | 5,045 | 1.31× | 960 | 620 | 1.55× |
+| `tg128` | 202 | 188 | 1.07× | 161 | 146 | 1.10× |
 
-| Test | Tokens | Runs | Before (`f40fd8e`) | After (`b1c4b12`) | Artifacts |
-|---|---:|---|---:|---:|---|
-| **Four new prompts** (harmonic mean) | 64 | 1 per prompt, no warm-up; two passes after | `3.40 tok/s` | **`19.32` / `19.57 tok/s`** | Before: [`20270101_005847`](hydroxl_bench_20270101_005847.json) [`20270101_005915`](hydroxl_bench_20270101_005915.json) [`20270101_005936`](hydroxl_bench_20270101_005936.json) [`20270101_010000`](hydroxl_bench_20270101_010000.json)<br>After: [`20270101_010023`](hydroxl_bench_20270101_010023.json) [`20270101_010027`](hydroxl_bench_20270101_010027.json) [`20270101_010031`](hydroxl_bench_20270101_010031.json) [`20270101_010036`](hydroxl_bench_20270101_010036.json) and [`20270101_010041`](hydroxl_bench_20270101_010041.json) [`20270101_010045`](hydroxl_bench_20270101_010045.json) [`20270101_010049`](hydroxl_bench_20270101_010049.json) [`20270101_010054`](hydroxl_bench_20270101_010054.json) |
-| Repeated prompt (median) | 32 | 1 warm-up + 3 before, + 5 after | `5.32 tok/s` | `42.01 tok/s` | [`20270101_010058`](hydroxl_bench_20270101_010058.json) → [`20270101_010134`](hydroxl_bench_20270101_010134.json) |
-| Repeated prompt, longer answer (median) | 256 | 1 warm-up + 3 | not measured | `25.33 tok/s` | [`20270101_011935`](hydroxl_bench_20270101_011935.json) |
+1.2 GiB. HydroXL: GPU 1 January 2027, CPU 2 January 2027, 3 runs. llama.cpp: GPU 1 January 2027, 3 runs; CPU 2 January 2027, 2 runs.
 
-Expect the *new prompts* figure in use. With a repeated prompt the experts it needs are mostly in memory already. All runs: `NORMAL` pressure, `0 MiB` swap, no GPU. Peak RSS was 11.6–15.2 GiB, and 17.5 GiB for the 256-token test.
+### Llama 3.2 1B Instruct Q4_K_M
 
----
+| Test | [HydroXL, GPU](hydroxl_standard_20270101_160510.json) | [llama.cpp, GPU](llama_cpp_reference.json) | GPU speed-up | [HydroXL, CPU](hydroxl_standard_20270102_115728.json) | [llama.cpp, CPU](llama_cpp_reference.json) | CPU speed-up |
+|---|---:|---:|---:|---:|---:|---:|
+| `pp32` | 3,527 | 1,936 | 1.82× | 1,353 | 1,034 | 1.31× |
+| `pp128` | 7,134 | 6,133 | 1.16× | 1,647 | 1,099 | 1.50× |
+| `pp512` | 8,972 | 8,147 | 1.10× | 1,612 | 1,108 | 1.45× |
+| `pp1024` | 9,583 | 7,746 | 1.24× | 1,375 | 1,040 | 1.32× |
+| `tg128` | 285 | 269 | 1.06× | 224 | 220 | 1.02× |
 
-## 2. M0 → M2.5 Milestone Progression (`hydroxl_metal`, M5 Pro)
+770 MiB. HydroXL: GPU 1 January 2027, CPU 2 January 2027, 3 runs. llama.cpp: GPU 1 January 2027, 3 runs; CPU 2 January 2027, 2 runs.
 
-| Milestone | Harness | Decode Median | Mean ± Std | Min / Max | % vs M0 | Latency (ms/tok) | Artifact |
-|---|---|---:|---:|---:|---:|---:|---|
-| **M0 Baseline** | `benchmark_unified.py` | 76.76 tok/s | 76.73 ± 0.10 | 76.57 / 76.83 | — | 13.03 | [`m0_baseline_m5pro.json`](m0_baseline_m5pro.json) |
-| **M1 Execution** | `benchmark_unified.py` | 77.96 tok/s | 78.00 ± 0.14 | 77.83 / 78.14 | +1.56% | 12.83 | [`m1_m5pro.json`](m1_m5pro.json) |
-| **M2 Kernels** | `benchmark_unified.py` | 80.91 tok/s | 80.78 ± 0.40 | 80.07 / 81.07 | +5.41% | 12.36 | [`m2_m5pro.json`](m2_m5pro.json) |
-| **M2.5 previous baseline** (`06af2ac`) | `benchmark_unified.py` | 95.03 tok/s | 94.71 ± 0.78 | 93.49 / 95.39 | +23.80% | 10.52 | [`m25_m5pro.json`](m25_m5pro.json) |
-| **M2.5 post-memory-fix** (`470c692`) | `./hydroxl bench` | 95.87 tok/s | 95.83 ± 0.11 | 95.64 / 95.89 | +24.90% | 10.43 | [`hydroxl_bench_20261231_003638.json`](hydroxl_bench_20261231_003638.json) |
-| **M2.5 FlashDecoding + GPU filter (256-tok)** (`bf6c48a`) | `./hydroxl bench` | **100.97 tok/s** | **100.94 ± 0.07** | **100.86 / 100.99** | **+31.54%** | **9.90** | [`hydroxl_bench_20261231_120932.json`](hydroxl_bench_20261231_120932.json) |
-| **M2.5 FlashDecoding + GPU filter (1024-tok)** (`bf6c48a`) | `./hydroxl bench` | **95.37 tok/s** | **95.22 ± 0.28** | **94.78 / 95.44** | — | **10.49** | [`hydroxl_bench_20261231_121026.json`](hydroxl_bench_20261231_121026.json) |
+### Qwen3 0.6B Q8_0
 
-### Reference Engines (Normalized M0 Session, `benchmark_unified.py`, 256 tok greedy, 1+5 runs)
+| Test | [HydroXL, GPU](hydroxl_standard_20270101_160503.json) | [llama.cpp, GPU](llama_cpp_reference.json) | GPU speed-up | [HydroXL, CPU](hydroxl_standard_20270102_120003.json) | [llama.cpp, CPU](llama_cpp_reference.json) | CPU speed-up |
+|---|---:|---:|---:|---:|---:|---:|
+| `pp32` | 4,590 | 2,869 | 1.60× | 1,815 | 2,326 | 0.78× |
+| `pp128` | 11,852 | 9,212 | 1.29× | 2,384 | 2,161 | 1.10× |
+| `pp512` | 16,502 | 12,701 | 1.30× | 2,512 | 2,124 | 1.18× |
+| `pp1024` | 15,913 | 11,009 | 1.45× | 2,485 | 1,769 | 1.40× |
+| `tg128` | 344 | 284 | 1.21× | 255 | 272 | 0.94× |
 
-| Engine / Backend | Decode Median | Mean ± Std | Prefill Median | Peak RSS | Swap Δ | Notes |
-|---|---:|---:|---:|---:|---:|---|
-| `hydroxl_cpu` (15-core CPU) | 64.80 tok/s | 64.69 ± 1.92 | 44.92 tok/s | 10.43 GiB | 0.0 MB | Native CPU |
-| `metal` (orch. `llama.cpp`) | **90.65 tok/s** | 90.44 ± 0.55 | 134.18 tok/s | 15.61 GiB | 0.0 MB | Bundled `llama.cpp` `47c786924` |
-| `llama_standalone` (`llama-cli -st`) | **91.70 tok/s** | 91.64 ± 0.30 | 191.10 tok/s | 15.63 GiB | 0.0 MB | Standalone `llama.cpp` Metal |
+767 MiB. HydroXL: GPU 1 January 2027, CPU 2 January 2027, 3 runs. llama.cpp: GPU 1 January 2027, 3 runs; CPU 2 January 2027, 2 runs.
 
-> **Methodology note:** `scripts/benchmark_unified.py` spawns a fresh OS process per run (cold mmap bind), whereas `./hydroxl bench` keeps one model instance loaded across warm-up + 5 measured runs. Do not conflate cross-harness deltas without noting this difference.
+### Qwen3 0.6B Q4_K_M
 
-### Measured M5 Pro Metal Memory Bandwidth (`./hydroxl devices --bandwidth`)
-- **Read:** median `219.75 GB/s` (min `162.82`, max `295.77`)
-- **Copy:** median `274.47 GB/s` (min `271.47`, max `276.33`)
-- **Triad:** median **`275.85 GB/s`** (`89.8%` of `307.2 GB/s` theoretical peak)
-- Active weight traffic for `Qwen3-30B-A3B-IQ4_XS.gguf`: **`1.8478 GB/tok`** → at `95.87 tok/s`, HydroXL achieves **`177.2 GB/s` effective weight BW (`64.2%` of measured Triad)**.
+| Test | [HydroXL, GPU](hydroxl_standard_20270101_160502.json) | [llama.cpp, GPU](llama_cpp_reference.json) | GPU speed-up | [HydroXL, CPU](hydroxl_standard_20270102_115939.json) | [llama.cpp, CPU](llama_cpp_reference.json) | CPU speed-up |
+|---|---:|---:|---:|---:|---:|---:|
+| `pp32` | 4,461 | 2,913 | 1.53× | 1,805 | 1,797 | 1.00× |
+| `pp128` | 10,730 | 9,444 | 1.14× | 2,345 | 1,738 | 1.35× |
+| `pp512` | 16,183 | 12,712 | 1.27× | 2,554 | 1,628 | 1.57× |
+| `pp1024` | 15,638 | 11,007 | 1.42× | 2,510 | 1,435 | 1.75× |
+| `tg128` | 445 | 349 | 1.28× | 335 | 310 | 1.08× |
 
----
+462 MiB. HydroXL: GPU 1 January 2027, CPU 2 January 2027, 3 runs. llama.cpp: GPU 1 January 2027, 3 runs; CPU 2 January 2027, 2 runs.
+<!-- model-tables:end -->
 
-## 3. All Preserved Artifacts
+**With real text the 80B model is slower than here.** The test repeats the same random tokens, so more of the model is already in memory.
+Never load a model that is larger than the GPU's memory with llama.cpp on Metal: it made this Mac restart.
+
+## All records
+
+Every file is kept. Results with different programs, prompts or lengths must not be compared as if they were the same.
 
 | File | Description |
 |---|---|
 | [`baselines.json`](baselines.json) | Speeds that `hydroxl bench --check` repeats and protects |
 | [`targets.json`](targets.json) | Targets per model and the memory bandwidth of the machine |
+| [`models.json`](models.json) | Names and sizes of the models, for the tables and images |
 | [`llama_cpp_reference.json`](llama_cpp_reference.json) | `llama-bench` on this Mac: 30B and small models on Metal and on the CPU, 80B on the CPU |
 | [`hydroxl_bench_20270102_121612.json`](hydroxl_bench_20270102_121612.json) | Coder-Next 80B, `hydroxl_cpu`, new prompts, 128 tok, from `bench --check`: `31.8 tok/s` overall |
 | [`hydroxl_bench_20270102_121542.json`](hydroxl_bench_20270102_121542.json) | Coder-Next 80B, `hydroxl_metal`, new prompts, 128 tok, from `bench --check`: `50.5 tok/s` overall |
@@ -192,12 +205,12 @@ Expect the *new prompts* figure in use. With a repeated prompt the experts it ne
 | [`hydroxl_bench_20261231_113246.json`](hydroxl_bench_20261231_113246.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `95.90 tok/s` median, `NORMAL`, `0 MiB` swap |
 | [`hydroxl_bench_20261231_103054.json`](hydroxl_bench_20261231_103054.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `96.14 tok/s` median, `WARNING`, `256 MiB` swap |
 | [`hydroxl_bench_20261231_004135.json`](hydroxl_bench_20261231_004135.json) | 30B-A3B, `hydroxl_metal`, 256 tok, 1+5 runs: `95.39 tok/s` median, `WARNING`, `0 MiB` swap |
-| [`hydroxl_bench_20261231_120932.json`](hydroxl_bench_20261231_120932.json) | **Latest verified M2.5 256-tok 5-run baseline (`100.97 tok/s`, `NORMAL`, `0 MiB` swap Δ)** |
-| [`hydroxl_bench_20261231_121026.json`](hydroxl_bench_20261231_121026.json) | **Latest verified M2.5 1024-tok 5-run baseline (`95.37 tok/s`, `NORMAL`, `0 MiB` swap Δ)** |
+| [`hydroxl_bench_20261231_120932.json`](hydroxl_bench_20261231_120932.json) | M2.5, 256 tok, 1+5 runs (`100.97 tok/s`, `NORMAL`, `0 MiB` swap) |
+| [`hydroxl_bench_20261231_121026.json`](hydroxl_bench_20261231_121026.json) | M2.5, 1024 tok, 1+5 runs (`95.37 tok/s`, `NORMAL`, `0 MiB` swap) |
 | [`hydroxl_bench_20261231_115829.json`](hydroxl_bench_20261231_115829.json) | Post-change FlashDecoding 256-tok run under `WARNING` pressure (`99.77 tok/s`) |
 | [`hydroxl_bench_20261231_115851.json`](hydroxl_bench_20261231_115851.json) | Post-change FlashDecoding 1024-tok run under `WARNING` pressure (`94.52 tok/s`) |
 | [`hydroxl_bench_20261231_112914.json`](hydroxl_bench_20261231_112914.json) | Post-`0326537` contended host check (`89.37 tok/s`, `WARNING`) |
-| [`hydroxl_bench_20261231_003638.json`](hydroxl_bench_20261231_003638.json) | Prior authoritative M2.5 post-memory-fix verification (`95.87 tok/s`, `NORMAL`) |
+| [`hydroxl_bench_20261231_003638.json`](hydroxl_bench_20261231_003638.json) | M2.5 post-memory-fix verification (`95.87 tok/s`, `NORMAL`) |
 | [`hydroxl_bench_20261231_003220.json`](hydroxl_bench_20261231_003220.json) | Post-memory-fix verification run (`95.62 tok/s`, `WARNING`, 305.19 MiB warmup swap) |
 | [`hydroxl_bench_20261231_002052.json`](hydroxl_bench_20261231_002052.json) | Pre-fix M2.5 `./hydroxl bench` run (`95.67 tok/s`, `WARNING`, 0 swap) |
 | [`hydroxl_bench_20261231_001715.json`](hydroxl_bench_20261231_001715.json) | M2.5 acceptance Session 1 (`94.59 tok/s`, pre-fix heuristic `CRITICAL`) |
@@ -214,4 +227,4 @@ Expect the *new prompts* figure in use. With a repeated prompt the experts it ne
 | [`p29_before_i5-1235U_IrisXe.json`](p29_before_i5-1235U_IrisXe.json) | Historical Phase 29 Windows Intel i5-1235U / Iris Xe baseline |
 | [`p29_after_i5-1235U_IrisXe.json`](p29_after_i5-1235U_IrisXe.json) | Historical Phase 29 Windows Intel i5-1235U / Iris Xe after thread-pool fix |
 
-> **Pre-fix OOM evidence preserved:** [`.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log`](../../.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log) captures an interrupted pre-fix run (stopped after run 2) associated with `kIOGPUCommandBufferCallbackErrorOutOfMemory`. See [M2.5 Memory Pressure Audit](../phases/M2_5_MEMORY_PRESSURE_AUDIT.md).
+> **Pre-fix OOM evidence preserved:** [`.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log`](../../.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log) captures an interrupted pre-fix run (stopped after run 2) associated with `kIOGPUCommandBufferCallbackErrorOutOfMemory`. See [M2.5 Memory Pressure Audit](../history/M2_5_MEMORY_PRESSURE_AUDIT.md).

@@ -84,6 +84,14 @@ __pycache__/
 *.pyc
 *.pyo
 
-# Misc dev artifacts at root
-filter.sh
+# Speeds measured on this computer
+profiles/performance.json
+
+# Misc
 .DS_Store
+
+# Folders that the model search added on this computer
+.hydroxl/local.toml
+
+# Working copies of coding assistants
+.claude/worktrees/

@@ -338,6 +338,7 @@ struct ActiveRuntime {
 } // namespace
 
 int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetry& tel) {
+    const auto notice = startUpdateNotice(cfg);
     InstalledModel chosen;
     const Choice choice = chooseModel(cfg, cmd, "chat with", chosen);
     if (choice != Choice::SELECTED) return choice == Choice::CANCELLED ? kCancelled : 1;
@@ -374,6 +375,7 @@ int runChatSession(HydroXLConfig& cfg, const ParsedCommand& cmd, SessionTelemetr
 
     while (true) {
         g_sigint_requested.store(false, std::memory_order_release);
+        if (const std::string news = notice ? notice->line() : ""; !news.empty()) std::cout << term::cyan() << news << term::reset() << "\n\n";
         std::cout << term::bold() << "You: " << term::reset() << std::flush;
 
         std::string input;

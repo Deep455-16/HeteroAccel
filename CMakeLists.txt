@@ -719,7 +719,7 @@ target_include_directories(agr_plugin_abi INTERFACE
 # --- Good test plugin ------------------------------------------------------
 
 add_library(hydroxl_test_plugin SHARED
-    test_plugin.cpp
+    tests/plugin/test_plugin.cpp
 )
 
 set_target_properties(hydroxl_test_plugin PROPERTIES
@@ -788,7 +788,7 @@ target_link_libraries(agr_plugin PUBLIC ${CMAKE_DL_LIBS})
 # --- Negative-control plugin: mismatched ABI version ---------------------
 
 add_library(test_plugin_badabi SHARED
-    tests/test_plugin_badabi.cpp
+    tests/plugin/test_plugin_badabi.cpp
 )
 
 set_target_properties(test_plugin_badabi PROPERTIES

@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 744" width="600" height="744" role="img" aria-labelledby="t d">
+<title id="t">Writing speed on the GPU</title>
+<desc id="d">Writing speed on the GPU in tokens per second. Qwen3-Coder-Next 80B Q4_1: HydroXL 52.0, llama.cpp not measured; Qwen3 30B-A3B IQ4_XS: HydroXL 117, llama.cpp 93.4, 1.25×; Llama 3.2 3B Instruct Q4_K_M: HydroXL 122, llama.cpp 116, 1.06×; Qwen3 1.7B Q4_K_M: HydroXL 202, llama.cpp 188, 1.07×; Llama 3.2 1B Instruct Q4_K_M: HydroXL 285, llama.cpp 269, 1.06×; Qwen3 0.6B Q8_0: HydroXL 344, llama.cpp 284, 1.21×; Qwen3 0.6B Q4_K_M: HydroXL 445, llama.cpp 349, 1.28×.</desc>
+<!-- Written by scripts/make_readme_charts.py from docs/benchmarks/. Do not edit. -->
+<style>
+  .card { fill: #ffffff; stroke: #d8dee4 }
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #1f2328 }
+  .title { font-size: 22px; font-weight: 600 }
+  .group { font-size: 17px; font-weight: 600 }
+  .value { font-size: 16px; font-variant-numeric: tabular-nums }
+  .times { font-size: 17px; font-weight: 600; text-anchor: end; font-variant-numeric: tabular-nums }
+  .soft { font-size: 15px; fill: #59636e }
+  .end { text-anchor: end }
+  .axis { stroke: #b7bec6; stroke-width: 1 }
+  .ours { fill: #1f6fd1 }
+  .theirs { fill: #909090 }
+  @media (prefers-color-scheme: dark) {
+    .card { fill: #191919; stroke: #3d444d }
+    text { fill: #f0f0f0 }
+    .soft { fill: #a8b0b8 }
+    .axis { stroke: #565d66 }
+    .ours { fill: #4a9bf5 }
+    .theirs { fill: #767676 }
+  }
+</style>
+<rect class="card" x=".5" y=".5" width="599" height="743" rx="10"/>
+<text class="title" x="20" y="40">Writing speed on the GPU</text>
+<text class="soft" x="20" y="62">Tokens per second while answering (tg128). Longer is better.</text>
+<text class="group" x="20" y="98">Qwen3-Coder-Next 80B Q4_1 · 46.8 GiB</text>
+<text class="soft end" x="580" y="98">speed-up</text>
+<text class="soft" x="20" y="123.0">HydroXL</text>
+<path class="ours" d="M104 108h35.9a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-35.9z"/>
+<text class="value" x="150.9" y="123.0">52.0</text>
+<text class="soft" x="20" y="145.0">llama.cpp</text>
+<text class="soft" x="112" y="145.0">not measured: too big for the GPU&#x27;s memory</text>
+<path class="axis" d="M104 105V152"/>
+<text class="group" x="20" y="182">Qwen3 30B-A3B IQ4_XS · 15.3 GiB</text>
+<text class="soft" x="20" y="207.0">HydroXL</text>
+<path class="ours" d="M104 192h86.0a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-86.0z"/>
+<text class="value" x="201.0" y="207.0">117</text>
+<text class="soft" x="20" y="229.0">llama.cpp</text>
+<path class="theirs" d="M104 214h67.7a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-67.7z"/>
+<text class="value" x="182.7" y="229.0">93.4</text>
+<path class="axis" d="M104 189V236"/>
+<text class="times" x="580" y="218.5">1.25×</text>
+<text class="group" x="20" y="266">Llama 3.2 3B Instruct Q4_K_M · 1.9 GiB</text>
+<text class="soft" x="20" y="291.0">HydroXL</text>
+<path class="ours" d="M104 276h89.9a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-89.9z"/>
+<text class="value" x="204.9" y="291.0">122</text>
+<text class="soft" x="20" y="313.0">llama.cpp</text>
+<path class="theirs" d="M104 298h84.8a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-84.8z"/>
+<text class="value" x="199.8" y="313.0">116</text>
+<path class="axis" d="M104 273V320"/>
+<text class="times" x="580" y="302.5">1.06×</text>
+<text class="group" x="20" y="350">Qwen3 1.7B Q4_K_M · 1.2 GiB</text>
+<text class="soft" x="20" y="375.0">HydroXL</text>
+<path class="ours" d="M104 360h150.9a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-150.9z"/>
+<text class="value" x="265.9" y="375.0">202</text>
+<text class="soft" x="20" y="397.0">llama.cpp</text>
+<path class="theirs" d="M104 382h140.2a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-140.2z"/>
+<text class="value" x="255.2" y="397.0">188</text>
+<path class="axis" d="M104 357V404"/>
+<text class="times" x="580" y="386.5">1.07×</text>
+<text class="group" x="20" y="434">Llama 3.2 1B Instruct Q4_K_M · 770 MiB</text>
+<text class="soft" x="20" y="459.0">HydroXL</text>
+<path class="ours" d="M104 444h214.7a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-214.7z"/>
+<text class="value" x="329.7" y="459.0">285</text>
+<text class="soft" x="20" y="481.0">llama.cpp</text>
+<path class="theirs" d="M104 466h202.4a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-202.4z"/>
+<text class="value" x="317.4" y="481.0">269</text>
+<path class="axis" d="M104 441V488"/>
+<text class="times" x="580" y="470.5">1.06×</text>
+<text class="group" x="20" y="518">Qwen3 0.6B Q8_0 · 767 MiB</text>
+<text class="soft" x="20" y="543.0">HydroXL</text>
+<path class="ours" d="M104 528h259.8a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-259.8z"/>
+<text class="value" x="374.8" y="543.0">344</text>
+<text class="soft" x="20" y="565.0">llama.cpp</text>
+<path class="theirs" d="M104 550h214.0a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-214.0z"/>
+<text class="value" x="329.0" y="565.0">284</text>
+<path class="axis" d="M104 525V572"/>
+<text class="times" x="580" y="554.5">1.21×</text>
+<text class="group" x="20" y="602">Qwen3 0.6B Q4_K_M · 462 MiB</text>
+<text class="soft" x="20" y="627.0">HydroXL</text>
+<path class="ours" d="M104 612h338.0a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-338.0z"/>
+<text class="value" x="453.0" y="627.0">445</text>
+<text class="soft" x="20" y="649.0">llama.cpp</text>
+<path class="theirs" d="M104 634h263.8a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-263.8z"/>
+<text class="value" x="378.8" y="649.0">349</text>
+<path class="axis" d="M104 609V656"/>
+<text class="times" x="580" y="638.5">1.28×</text>
+<text class="soft" x="20" y="682">Apple M5 Pro, 24 GB memory, macOS 26.5. GPU against GPU (Metal).</text>
+<text class="soft" x="20" y="702">HydroXL: 1 and 2 January 2027, 3 runs per test.</text>
+<text class="soft" x="20" y="722">llama.cpp 47c786924: 1 January 2027, 3 runs per test.</text>
+</svg>

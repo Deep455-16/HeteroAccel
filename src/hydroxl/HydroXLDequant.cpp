@@ -5,8 +5,8 @@
 // Q6_K, and Q8_K follow the bundled GGML reference (ggml/src/ggml-quants.c)
 // exactly — same field offsets, same bit unpacking, same arithmetic order —
 // so that decoded values match the reference bit-for-bit. Numerical
-// equivalence is enforced by tests/test_p19_dequant_ref.cpp and
-// tests/test_p27_quant_decoders.cpp.
+// equivalence is enforced by tests/hydroxl/test_p19_dequant_ref.cpp and
+// tests/hydroxl/test_p27_quant_decoders.cpp.
 
 #include "hydroxl/HydroXLDequant.h"
 #include "hardware/CPUDetector.h"

@@ -1,0 +1,54 @@
+name: Benchmark from new hardware
+description: Speeds from your computer, slow ones too
+title: "Benchmark: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! How to measure is described in [CONTRIBUTING](https://github.com/Deep455-16/HeteroAccel/blob/main/.github/CONTRIBUTING.md#send-a-benchmark-from-new-hardware).
+  - type: input
+    id: computer
+    attributes:
+      label: Computer
+      placeholder: Laptop with Ryzen 7 7840U, Radeon 780M, 32 GB
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system
+      placeholder: Ubuntu 24.04
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Output of `hydroxl version`
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model file, and where you got it
+      placeholder: Qwen_Qwen3-0.6B-Q8_0.gguf from huggingface.co/...
+    validations:
+      required: true
+  - type: textarea
+    id: records
+    attributes:
+      label: Records
+      description: Drag the files hydroxl_standard_*.json here, or paste their content.
+    validations:
+      required: true
+  - type: textarea
+    id: llama
+    attributes:
+      label: Output of llama-bench with the same file (optional)
+      render: text
+  - type: checkboxes
+    id: conditions
+    attributes:
+      label: Conditions
+      options:
+        - label: No other large program was running
+        - label: A laptop was connected to power

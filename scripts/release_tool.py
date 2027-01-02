@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the files of a HydroXL release. Format and procedure: docs/RELEASING.md.
+"""Build the files of a HydroXL release. Format and procedure: docs/development/RELEASING.md.
 
   package   put a built CLI into hydroxl-<version>-<os>-<arch>.tar.gz
   manifest  write manifest.json and SHA256SUMS for a folder of packages, optionally signed

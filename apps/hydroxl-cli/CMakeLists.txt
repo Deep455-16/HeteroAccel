@@ -8,6 +8,7 @@ set(HYDROXL_UPDATE_BASE_URL "" CACHE STRING "Release location override, used onl
 set(HYDROXL_CLI_SOURCES
     src/main.cpp
     src/config.cpp
+    src/home.cpp
     src/terminal.cpp
     src/commands.cpp
     src/backend_choice.cpp
@@ -18,12 +19,18 @@ set(HYDROXL_CLI_SOURCES
     src/subprocess.cpp
     src/update.cpp
     src/updater.cpp
+    src/update_notice.cpp
     src/monitor.cpp
     src/chat.cpp
     src/model_library.cpp
     src/selector.cpp
     src/tui.cpp
 )
+
+# Windows then gives the program all names in UTF-8, so that a user or a folder may be called Jürgen or मॉडल.
+if(MSVC)
+    list(APPEND HYDROXL_CLI_SOURCES src/hydroxl.manifest)
+endif()
 
 execute_process(
     COMMAND git rev-parse --short HEAD
@@ -74,6 +81,14 @@ hydroxl_configure_cli(hydroxl-cli-staged)
 set_target_properties(hydroxl-cli-staged PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/update-staging>"
 )
+
+# The packaged program for the tests of first start, model search and update notice. Only it takes the address of the
+# releases from the environment.
+if(BUILD_TESTING)
+    add_executable(hydroxl-cli-package-test ${HYDROXL_CLI_SOURCES})
+    hydroxl_configure_cli(hydroxl-cli-package-test)
+    target_compile_definitions(hydroxl-cli-package-test PRIVATE HYDROXL_PACKAGED HYDROXL_UPDATE_URL_FOR_TESTS)
+endif()
 
 if(AGR_HAVE_SHADER_COMPILER)
     add_custom_command(TARGET hydroxl-cli POST_BUILD

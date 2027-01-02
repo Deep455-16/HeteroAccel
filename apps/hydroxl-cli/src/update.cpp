@@ -5,6 +5,8 @@
 #include "terminal.h"
 #include "updater.h"
 
+#include <chrono>
+#include <cstdlib>
 #include <iostream>
 
 #ifndef HYDROXL_UPDATE_BASE_URL
@@ -13,7 +15,9 @@
 
 namespace hydroxl_cli {
 
-int runUpdate(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
+namespace {
+
+UpdateContext thisProgram() {
     UpdateContext ctx;
     ctx.version    = HYDROXL_CLI_VERSION;
     ctx.commit     = HYDROXL_GIT_COMMIT;
@@ -26,10 +30,26 @@ int runUpdate(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
     };
 #if defined(HYDROXL_PACKAGED)
     ctx.packaged = true;
-    (void)cfg;
-#else
-    ctx.source_root = cfg.repo_root;
 #endif
+#if defined(HYDROXL_UPDATE_URL_FOR_TESTS)
+    if (const char* url = std::getenv("HYDROXL_UPDATE_URL_FOR_TESTS")) ctx.base_url = url;
+#endif
+    return ctx;
+}
+
+} // namespace
+
+std::unique_ptr<UpdateNotice> startUpdateNotice(const HydroXLConfig& cfg) {
+    const UpdateContext ctx = thisProgram();
+    if (!ctx.packaged || !cfg.update_check || UpdateNotice::turnedOff() || !term::isInteractive()) return nullptr;
+    auto notice = std::make_unique<UpdateNotice>(ctx, cfg.resolvePath(cfg.cache_dir + "/update_check"));
+    notice->start(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    return notice;
+}
+
+int runUpdate(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
+    UpdateContext ctx = thisProgram();
+    if (!ctx.packaged) ctx.source_root = cfg.repo_root;
 
     UpdateRequest req;
     req.check    = cmd.check;
@@ -52,7 +72,7 @@ void explainOutdatedBuild(const HydroXLConfig& cfg) {
 #else
     (void)cfg;
 #endif
-    std::cerr << "A newer HydroXL may support this model: ./hydroxl update --check\n";
+    std::cerr << "A newer HydroXL may support this model: " HYDROXL_COMMAND " update --check\n";
 }
 
 } // namespace hydroxl_cli

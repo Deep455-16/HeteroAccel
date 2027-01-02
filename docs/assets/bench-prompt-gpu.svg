@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 492" width="600" height="492" role="img" aria-labelledby="t d">
+<title id="t">Reading a prompt on the GPU, 30B model</title>
+<desc id="d">Reading speed of Qwen3 30B-A3B on the GPU in tokens per second. 32 tokens: HydroXL 525, llama.cpp 360, 1.46×; 128 tokens: HydroXL 1,278, llama.cpp 950, 1.34×; 512 tokens: HydroXL 2,211, llama.cpp 1,552, 1.43×; 1,024 tokens: HydroXL 2,506, llama.cpp 1,470, 1.71×.</desc>
+<!-- Written by scripts/make_readme_charts.py from docs/benchmarks/. Do not edit. -->
+<style>
+  .card { fill: #ffffff; stroke: #d8dee4 }
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #1f2328 }
+  .title { font-size: 22px; font-weight: 600 }
+  .group { font-size: 17px; font-weight: 600 }
+  .value { font-size: 16px; font-variant-numeric: tabular-nums }
+  .times { font-size: 17px; font-weight: 600; text-anchor: end; font-variant-numeric: tabular-nums }
+  .soft { font-size: 15px; fill: #59636e }
+  .end { text-anchor: end }
+  .axis { stroke: #b7bec6; stroke-width: 1 }
+  .ours { fill: #1f6fd1 }
+  .theirs { fill: #909090 }
+  @media (prefers-color-scheme: dark) {
+    .card { fill: #191919; stroke: #3d444d }
+    text { fill: #f0f0f0 }
+    .soft { fill: #a8b0b8 }
+    .axis { stroke: #565d66 }
+    .ours { fill: #4a9bf5 }
+    .theirs { fill: #767676 }
+  }
+</style>
+<rect class="card" x=".5" y=".5" width="599" height="491" rx="10"/>
+<text class="title" x="20" y="40">Reading a prompt on the GPU, 30B model</text>
+<text class="soft" x="20" y="62">Qwen3 30B-A3B IQ4_XS, tokens per second (pp32 to pp1024). Longer is better.</text>
+<text class="group" x="20" y="98">Reading 32 tokens</text>
+<text class="soft end" x="580" y="98">speed-up</text>
+<text class="soft" x="20" y="123.0">HydroXL</text>
+<path class="ours" d="M104 108h67.6a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-67.6z"/>
+<text class="value" x="182.6" y="123.0">525</text>
+<text class="soft" x="20" y="145.0">llama.cpp</text>
+<path class="theirs" d="M104 130h45.1a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-45.1z"/>
+<text class="value" x="160.1" y="145.0">360</text>
+<path class="axis" d="M104 105V152"/>
+<text class="times" x="580" y="134.5">1.46×</text>
+<text class="group" x="20" y="182">Reading 128 tokens</text>
+<text class="soft" x="20" y="207.0">HydroXL</text>
+<path class="ours" d="M104 192h170.3a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-170.3z"/>
+<text class="value" x="285.3" y="207.0">1,278</text>
+<text class="soft" x="20" y="229.0">llama.cpp</text>
+<path class="theirs" d="M104 214h125.7a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-125.7z"/>
+<text class="value" x="240.7" y="229.0">950</text>
+<path class="axis" d="M104 189V236"/>
+<text class="times" x="580" y="218.5">1.34×</text>
+<text class="group" x="20" y="266">Reading 512 tokens</text>
+<text class="soft" x="20" y="291.0">HydroXL</text>
+<path class="ours" d="M104 276h297.7a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-297.7z"/>
+<text class="value" x="412.7" y="291.0">2,211</text>
+<text class="soft" x="20" y="313.0">llama.cpp</text>
+<path class="theirs" d="M104 298h207.7a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-207.7z"/>
+<text class="value" x="322.7" y="313.0">1,552</text>
+<path class="axis" d="M104 273V320"/>
+<text class="times" x="580" y="302.5">1.43×</text>
+<text class="group" x="20" y="350">Reading 1,024 tokens</text>
+<text class="soft" x="20" y="375.0">HydroXL</text>
+<path class="ours" d="M104 360h338.0a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-338.0z"/>
+<text class="value" x="453.0" y="375.0">2,506</text>
+<text class="soft" x="20" y="397.0">llama.cpp</text>
+<path class="theirs" d="M104 382h196.6a4 4 0 0 1 4 4v11a4 4 0 0 1 -4 4h-196.6z"/>
+<text class="value" x="311.6" y="397.0">1,470</text>
+<path class="axis" d="M104 357V404"/>
+<text class="times" x="580" y="386.5">1.71×</text>
+<text class="soft" x="20" y="430">Apple M5 Pro, 24 GB memory, macOS 26.5. GPU against GPU (Metal).</text>
+<text class="soft" x="20" y="450">HydroXL: 2 January 2027, 3 runs per test.</text>
+<text class="soft" x="20" y="470">llama.cpp 47c786924: 1 January 2027, 3 runs per test.</text>
+</svg>
