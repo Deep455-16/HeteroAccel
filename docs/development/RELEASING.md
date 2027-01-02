@@ -95,7 +95,6 @@ To replace a key, first ship a release that trusts both the old and the new one.
 1. Set `VERSION` in the top-level `CMakeLists.txt`, commit, and wait for CI.
 2. Rehearse: `gh workflow run release.yml -f mode=dry-run` builds and tests every package, publishing nothing.
 3. `git tag -a vX.Y.Z -m "HydroXL X.Y.Z" && git push origin vX.Y.Z`. The tag must match `VERSION`.
-
 4. `gh workflow run installers.yml -f published=true` runs the one-line install with the published release on all three systems.
 5. After the **first** release: in `README.md` and `docs/guides/INSTALL.md`, put the one-line install first and remove "available with the next release".
 
