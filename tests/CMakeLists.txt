@@ -615,8 +615,20 @@ endif()
 # The documents: links lead somewhere, with the right upper and lower case; images and tables match the benchmark records
 if(Python3_Interpreter_FOUND)
     add_test(NAME test_docs_links COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/docs/test_links.py)
+    add_test(NAME test_version_numbers COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/docs/test_version.py)
     add_test(NAME test_docs_benchmarks COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/make_readme_charts.py --check)
 endif()
+
+target_compile_definitions(test_p24_install PRIVATE AGR_BUILD_DIR="${CMAKE_BINARY_DIR}")
+
+# These compare what was compiled with the version of this project
+foreach(t test_p23_sdk_init test_p24_install test_p25_version test_p25_release test_p38_metal_audit_perf_and_sdk)
+    target_compile_definitions(${t} PRIVATE
+        AGR_PROJECT_VERSION="${PROJECT_VERSION}"
+        AGR_PROJECT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+        AGR_PROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+        AGR_PROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH})
+endforeach()
 
 # A new installation from its first start: the program as in a package, in a user folder of its own
 if(Python3_Interpreter_FOUND AND TARGET hydroxl-cli-package-test)

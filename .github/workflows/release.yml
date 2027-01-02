@@ -138,6 +138,8 @@ jobs:
           merge-multiple: true
       - name: Release notes
         run: |
+          written="docs/development/release-notes/$VERSION.md"
+          if [ -f "$written" ]; then tee notes.md < "$written"; exit 0; fi
           prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)
           { echo "Changes since ${prev:-the beginning}:"; echo
             git log --no-merges --format='- %s' -n 40 ${prev:+"$prev"..}HEAD; } | tee notes.md

@@ -138,7 +138,7 @@ void ha_runtime_destroy(HaRuntime rt) {
 }
 
 const char* ha_version_string(void) {
-    return "0.36.0";
+    return HETEROACCEL_VERSION_STRING;
 }
 
 HaError ha_runtime_perf_reset(HaRuntime rt) {

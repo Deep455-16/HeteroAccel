@@ -30,9 +30,9 @@ extern "C" {
 
 // Versioning
 #define HETEROACCEL_VERSION_MAJOR 0
-#define HETEROACCEL_VERSION_MINOR 36
+#define HETEROACCEL_VERSION_MINOR 37
 #define HETEROACCEL_VERSION_PATCH 0
-#define HETEROACCEL_VERSION_STRING "0.36.0"
+#define HETEROACCEL_VERSION_STRING "0.37.0"
 
 // Opaque handles
 typedef struct HaRuntime_  *HaRuntime;
