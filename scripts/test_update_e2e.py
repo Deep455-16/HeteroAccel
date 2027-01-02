@@ -3,7 +3,8 @@
 
 Needs a build directory configured with -DHYDROXL_PACKAGED=ON. The CLI is built twice, as
 <version>-e2e.1 and as <version>; the first installs the second, rolls back and refuses a
-damaged package. The build directory's options are restored at the end, but the
+damaged package and manifests without the right signature. Both trust a key made here, not
+the one of the releases. The build directory's options are restored at the end, but the
 hydroxl-cli left in it is a test build: package the release before running this.
 """
 import argparse
@@ -43,12 +44,18 @@ def main():
         raise SystemExit("Configure the build with -DHYDROXL_PACKAGED=ON")
     suffix = next((x.split("=", 1)[1] for x in cache.splitlines() if x.startswith("HYDROXL_VERSION_SUFFIX:")), "")
 
-    def configure(version_suffix, base):
+    if not release_tool.can_sign():
+        raise SystemExit("This test signs a release. It needs OpenSSL 1.1.1 or newer with Ed25519.")
+    key, other = tmp / "test.key", tmp / "other.key"
+    public = release_tool.keygen(key)
+    release_tool.keygen(other)
+
+    def configure(version_suffix, base, trusted):
         subprocess.run(["cmake", "-B", str(build), f"-DHYDROXL_VERSION_SUFFIX={version_suffix}",
-                        f"-DHYDROXL_UPDATE_BASE_URL={base}"], check=True, stdout=subprocess.DEVNULL)
+                        f"-DHYDROXL_UPDATE_BASE_URL={base}", f"-DHYDROXL_UPDATE_TEST_KEY={trusted}"], check=True, stdout=subprocess.DEVNULL)
 
     def built(version_suffix):
-        configure(version_suffix, url)
+        configure(version_suffix, url, public)
         subprocess.run(["cmake", "--build", str(build), "--config", "Release", "--target", "hydroxl-cli", "--parallel", "4"],
                        check=True, stdout=subprocess.DEVNULL)
         found = [q for q in (build / "Release" / f"hydroxl-cli{EXE}", build / f"hydroxl-cli{EXE}") if q.exists()]
@@ -84,18 +91,17 @@ def main():
         latest, tagged = web / "releases/latest/download", web / f"releases/download/v{new_version}"
         asset = release_tool.package(new, new_version, os_name, arch, [], tagged)
         latest.mkdir(parents=True)
-        (latest / "manifest.json").write_bytes(
-            release_tool.manifest(new_version, "stable", "e2e", "End-to-end test", [asset], "2027-01-01"))
+        manifest = release_tool.manifest(new_version, "stable", "e2e", "End-to-end test", [asset], "2027-01-01")
+        (latest / "manifest.json").write_bytes(manifest)
 
         archive = tagged / asset["file"]
         good = archive.read_bytes()
         archive.write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
-        if release_tool.trusted_keys():
-            # Release keys are compiled in and this script has none of them.
-            run("update", "--yes", ok=False, expect="not signed")
-            assert version() == old_version
-            print("PASS (signature required; the update itself needs a signed release)")
-            return
+        run("update", "--yes", ok=False, expect="not signed")
+        (latest / "manifest.json.sig").write_bytes(release_tool.sign(manifest, other))
+        run("update", "--yes", ok=False, expect="signature is not valid")
+        assert version() == old_version
+        (latest / "manifest.json.sig").write_bytes(release_tool.sign(manifest, key))
         run("update", "--check", expect=f"Available : {new_version}")
         run("update", "--yes", ok=False, expect="does not match its published checksum")
         assert version() == old_version
@@ -110,7 +116,7 @@ def main():
         print("PASS")
     finally:
         server.shutdown()
-        configure(suffix, "")
+        configure(suffix, "", "")
         release_tool.remove_tree(tmp)
 
 

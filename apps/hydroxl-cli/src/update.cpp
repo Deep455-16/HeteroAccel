@@ -25,14 +25,22 @@ UpdateContext thisProgram() {
     ctx.base_url   = HYDROXL_UPDATE_BASE_URL;
     ctx.os         = buildOs();
     ctx.arch       = buildArch();
+#if defined(HYDROXL_UPDATE_TEST_KEY)
+    ctx.trusted_keys = {HYDROXL_UPDATE_TEST_KEY};
+#else
     ctx.trusted_keys = {
 #include "release_keys.inc"
     };
+#endif
 #if defined(HYDROXL_PACKAGED)
     ctx.packaged = true;
 #endif
 #if defined(HYDROXL_UPDATE_URL_FOR_TESTS)
     if (const char* url = std::getenv("HYDROXL_UPDATE_URL_FOR_TESTS")) ctx.base_url = url;
+    if (const char* key = std::getenv("HYDROXL_UPDATE_KEY_FOR_TESTS")) {
+        ctx.trusted_keys.clear();
+        if (std::string(key) != "none") ctx.trusted_keys.push_back(key);
+    }
 #endif
     return ctx;
 }
