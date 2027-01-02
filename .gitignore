@@ -92,3 +92,6 @@ profiles/performance.json
 
 # Folders that the model search added on this computer
 .hydroxl/local.toml
+
+# Working copies of coding assistants
+.claude/worktrees/
