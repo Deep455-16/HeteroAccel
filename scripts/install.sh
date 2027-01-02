@@ -222,7 +222,7 @@ install() {
     top="hydroxl-$version-$PLATFORM"
     mkdir "$WORK/new"
     tar -xzf "$WORK/$file" -C "$WORK/new" "$top"
-    [ -f "$WORK/new/$top/hydroxl" ] && [ ! -L "$WORK/new/$top/hydroxl" ] || fail "The package does not contain the program."
+    if [ ! -f "$WORK/new/$top/hydroxl" ] || [ -L "$WORK/new/$top/hydroxl" ]; then fail "The package does not contain the program."; fi
     chmod 755 "$WORK/new/$top/hydroxl"
     "$WORK/new/$top/hydroxl" version >/dev/null || from_source "The program does not start on this computer. Nothing was installed."
 
