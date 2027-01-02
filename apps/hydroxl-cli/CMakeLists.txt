@@ -4,6 +4,10 @@
 option(HYDROXL_PACKAGED "Build the CLI for a release package (updates from GitHub releases, not from Git)" OFF)
 set(HYDROXL_VERSION_SUFFIX "" CACHE STRING "Pre-release suffix such as -nightly.202701010000")
 set(HYDROXL_UPDATE_BASE_URL "" CACHE STRING "Release location override, used only by scripts/test_update_e2e.py")
+set(HYDROXL_UPDATE_TEST_KEY "" CACHE STRING "Public key instead of release_keys.inc, used only by scripts/test_update_e2e.py")
+if(HYDROXL_UPDATE_TEST_KEY AND NOT HYDROXL_UPDATE_BASE_URL MATCHES "^http://127\\.0\\.0\\.1:")
+    message(FATAL_ERROR "HYDROXL_UPDATE_TEST_KEY is for tests with a release on this computer. A program for users must not trust it.")
+endif()
 
 set(HYDROXL_CLI_SOURCES
     src/main.cpp
@@ -63,6 +67,7 @@ function(hydroxl_configure_cli target)
         HYDROXL_GIT_COMMIT="${HYDROXL_GIT_COMMIT}"
         $<$<BOOL:${HYDROXL_PACKAGED}>:HYDROXL_PACKAGED>
         $<$<BOOL:${HYDROXL_UPDATE_BASE_URL}>:HYDROXL_UPDATE_BASE_URL="${HYDROXL_UPDATE_BASE_URL}">
+        $<$<BOOL:${HYDROXL_UPDATE_TEST_KEY}>:HYDROXL_UPDATE_TEST_KEY="${HYDROXL_UPDATE_TEST_KEY}">
     )
 endfunction()
 
@@ -83,7 +88,7 @@ set_target_properties(hydroxl-cli-staged PROPERTIES
 )
 
 # The packaged program for the tests of first start, model search and update notice. Only it takes the address of the
-# releases from the environment.
+# releases and the key from the environment.
 if(BUILD_TESTING)
     add_executable(hydroxl-cli-package-test ${HYDROXL_CLI_SOURCES})
     hydroxl_configure_cli(hydroxl-cli-package-test)

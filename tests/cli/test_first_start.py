@@ -160,7 +160,14 @@ class InTerminal(Base):
     def release(self, version):
         info = {"os": release_tool.host_platform()[0], "arch": release_tool.host_platform()[1], "file": "x.tar.gz", "size": 1, "installed_size": 1,
                 "sha256": "0" * 64}
-        self.server.files["/releases/latest/download/manifest.json"] = release_tool.manifest(version, "stable", "abc", "", [info], "2027-01-01")
+        manifest = release_tool.manifest(version, "stable", "abc", "", [info], "2027-01-01")
+        self.server.files["/releases/latest/download/manifest.json"] = manifest
+        if release_tool.can_sign():
+            key = self.tmp / f"{version}.key"
+            self.env["HYDROXL_UPDATE_KEY_FOR_TESTS"] = release_tool.keygen(key)
+            self.server.files["/releases/latest/download/manifest.json.sig"] = release_tool.sign(manifest, key)
+        else:  # an OpenSSL without Ed25519
+            self.env["HYDROXL_UPDATE_KEY_FOR_TESTS"] = "none"
 
     def leave(self, t):
         t.wait("You: ")
@@ -236,6 +243,25 @@ class InTerminal(Base):
         if os.getuid() != 0:
             self.assertIn("no GGUF models in", text)
 
+    def test_no_notice_of_a_release_signed_by_others(self):
+        path = self.model("x")
+        self.settings('[runtime]\ndefault_backend = "cpu"\n')
+        self.release("99.0.0")
+        self.env.pop("HYDROXL_UPDATE_KEY_FOR_TESTS")  # leaves the real keys in the program
+        signature = "/releases/latest/download/manifest.json.sig"
+        self.server.files.setdefault(signature, b"0" * 128)
+        t = self.open("chat", str(path))
+        t.wait("You: ")
+        for _ in range(100):
+            if signature in self.server.log:
+                break
+            time.sleep(0.05)
+        self.assertIn(signature, self.server.log)
+        time.sleep(0.5)
+        t.send(b"/version\n")
+        self.leave(t)
+        self.assertNotIn("99.0.0", t.text())
+
     def test_notice(self):
         path = self.model("x")
         self.settings('[runtime]\ndefault_backend = "cpu"\n')
@@ -252,7 +278,7 @@ class InTerminal(Base):
                 time.sleep(0.05)
             self.assertIn(line, t.text())
             self.leave(t)
-            self.assertEqual(1, len(self.server.log), f"start {start}")
+            self.assertEqual(1, self.server.log.count("/releases/latest/download/manifest.json"), f"start {start}")
         for name, off in (("setting", lambda: self.config.write_text(self.config.read_text() + "[updates]\ncheck = false\n")),
                           ("variable", lambda: self.env.update(HYDROXL_NO_UPDATE_CHECK="1"))):
             with self.subTest(name=name):

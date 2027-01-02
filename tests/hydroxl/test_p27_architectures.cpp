@@ -59,6 +59,10 @@ bool runLlamaCppReference(const std::string& gguf_path,
     cparams.n_batch = 128;
     cparams.n_threads = 1;
     cparams.n_threads_batch = 1;
+    // By default the KV cache and flash attention of llama.cpp round to FP16, which moves the reference by up to 2e-3.
+    cparams.type_k = GGML_TYPE_F32;
+    cparams.type_v = GGML_TYPE_F32;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
 
     llama_context* ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
@@ -170,8 +174,9 @@ void verifyArchitectureAgainstReference(const std::string& label,
                   << " top1_hx=" << cmp.top1_hydroxl
                   << " top1_llama=" << cmp.top1_llama << "\n";
         AGR_CHECK(cmp.cosine_sim > 0.9999);
-        // llama.cpp stores KV cache in FP16 by default, introducing ~1e-3 rounding on gemma2
-        AGR_CHECK(cmp.max_abs_diff < 2e-3);
+        // llama.cpp reads GELU, which only Gemma uses here, from an FP16 table. Nothing else in the reference is rounded.
+        const bool gelu = spec.arch.rfind("gemma", 0) == 0;
+        AGR_CHECK(cmp.max_abs_diff < (gelu ? 2e-3 : 1e-4));
         AGR_CHECK(cmp.top1_hydroxl == cmp.top1_llama);
     }
 

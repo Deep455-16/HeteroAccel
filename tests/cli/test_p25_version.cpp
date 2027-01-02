@@ -25,9 +25,9 @@ int main() {
     std::cout << "--- Phase 25: Version Verification ---\n";
 
     // Compile-time macros
-    AGR_CHECK(HETEROACCEL_VERSION_MAJOR == 0);
-    AGR_CHECK(HETEROACCEL_VERSION_MINOR == 36);
-    AGR_CHECK(HETEROACCEL_VERSION_PATCH == 0);
+    AGR_CHECK(HETEROACCEL_VERSION_MAJOR == AGR_PROJECT_VERSION_MAJOR);
+    AGR_CHECK(HETEROACCEL_VERSION_MINOR == AGR_PROJECT_VERSION_MINOR);
+    AGR_CHECK(HETEROACCEL_VERSION_PATCH == AGR_PROJECT_VERSION_PATCH);
 
     // Runtime version string
     HaRuntime rt = ha_runtime_create();
@@ -35,7 +35,7 @@ int main() {
 
     const char* ver = ha_version_string();
     AGR_CHECK(ver != nullptr);
-    AGR_CHECK(std::strstr(ver, "0.36") != nullptr);
+    AGR_CHECK(std::strcmp(ver, AGR_PROJECT_VERSION) == 0);
     std::cout << "  ha_version_string(): " << ver << "\n";
 
     ha_runtime_destroy(rt);

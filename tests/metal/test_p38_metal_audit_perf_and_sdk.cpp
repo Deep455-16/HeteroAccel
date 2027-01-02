@@ -461,9 +461,9 @@ void testLlamaCppSyncedTimingAndTransparency(const std::string& moe_path) {
 
 void testPhase38DeveloperSdkAPIs(const std::string& moe_path) {
     std::cout << "  [6/6] Testing Phase 38 C99 and C++17 additive Developer SDK APIs...\n";
-    AGR_CHECK(HETEROACCEL_VERSION_MAJOR == 0);
-    AGR_CHECK(HETEROACCEL_VERSION_MINOR == 36);
-    AGR_CHECK(HETEROACCEL_VERSION_PATCH == 0);
+    AGR_CHECK(HETEROACCEL_VERSION_MAJOR == AGR_PROJECT_VERSION_MAJOR);
+    AGR_CHECK(HETEROACCEL_VERSION_MINOR == AGR_PROJECT_VERSION_MINOR);
+    AGR_CHECK(HETEROACCEL_VERSION_PATCH == AGR_PROJECT_VERSION_PATCH);
 
     // Negative / error handling
     HaSystemMemoryInfo smem{};

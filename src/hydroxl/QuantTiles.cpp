@@ -12,7 +12,8 @@
 #if defined(__clang__)
 #define AGR_I8MM_FN __attribute__((target("i8mm")))
 #else
-#define AGR_I8MM_FN __attribute__((target("+i8mm")))
+// With the architecture: GCC 11 cannot add i8mm to plain Armv8.0, which is its default on Linux.
+#define AGR_I8MM_FN __attribute__((target("arch=armv8.2-a+i8mm")))
 #endif
 #endif
 

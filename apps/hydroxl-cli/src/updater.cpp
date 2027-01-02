@@ -418,7 +418,7 @@ int updatePackage(const UpdateContext& ctx, const UpdateRequest& req, std::istre
     const std::string channel = req.channel.empty() ? "stable" : req.channel;
     std::string wanted = req.version;
     if (!wanted.empty() && wanted[0] == 'v') wanted.erase(0, 1);
-    if (!wanted.empty() && !isValidVersion(wanted)) throw UpdateError("'" + req.version + "' is not a version number (expected for example 0.36.0).");
+    if (!wanted.empty() && !isValidVersion(wanted)) throw UpdateError("'" + req.version + "' is not a version number (expected for example 0.37.0).");
 
     std::cout << term::bold() << "HydroXL Update" << term::reset() << "\n"
               << "  Installed : " << ctx.version << " (" << ctx.commit << "), packaged release\n"

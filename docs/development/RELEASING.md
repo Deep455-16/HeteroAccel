@@ -20,7 +20,7 @@ Choose `macos-arm64`, `macos-x86_64`, `linux-x86_64`, `linux-arm64` or `windows-
 [release](https://github.com/Deep455-16/HeteroAccel/releases) version:
 
 ```bash
-V=0.36.0 P=macos-arm64
+V=0.37.0 P=macos-arm64
 curl -fLO https://github.com/Deep455-16/HeteroAccel/releases/download/v$V/hydroxl-$V-$P.tar.gz
 curl -fLO https://github.com/Deep455-16/HeteroAccel/releases/download/v$V/SHA256SUMS
 shasum -a 256 --ignore-missing -c SHA256SUMS     # Linux: sha256sum --ignore-missing -c SHA256SUMS
@@ -31,7 +31,7 @@ cd hydroxl-$V-$P && ./hydroxl version
 Windows (PowerShell; compare the hash with `SHA256SUMS`):
 
 ```powershell
-$V = "0.36.0"
+$V = "0.37.0"
 curl.exe -fLO "https://github.com/Deep455-16/HeteroAccel/releases/download/v$V/hydroxl-$V-windows-x86_64.tar.gz"
 Get-FileHash "hydroxl-$V-windows-x86_64.tar.gz"
 tar.exe -xzf "hydroxl-$V-windows-x86_64.tar.gz"
@@ -76,11 +76,11 @@ If Windows loses power in the instant between the two renames, the working execu
 - `manifest.json` carries the SHA-256 of every package. Without a signature this protects against damaged
   downloads, not against someone who can modify the GitHub release.
 - With a key in `apps/hydroxl-cli/src/release_keys.inc`, clients refuse manifests without a valid Ed25519
-  signature. **No key is configured yet**, and `hydroxl update` says so. Builds made before a key is added never
-  check signatures, so add it before the first release.
+  signature. The first key was added for 0.37.0, before the first release. Its private half is only in the repository
+  secret `HYDROXL_SIGNING_KEY` and with the owner, offline. Older builds from source never check signatures.
 - Every published file has a GitHub build attestation: `gh attestation verify FILE --repo Deep455-16/HeteroAccel`.
 
-Set up signing (once, by the repository owner):
+How the key was set up (once, by the repository owner):
 
 ```bash
 python3 scripts/release_tool.py keygen ~/hydroxl-release.key       # prints the public key line
@@ -92,7 +92,9 @@ To replace a key, first ship a release that trusts both the old and the new one.
 
 ## Making a release
 
-1. Set `VERSION` in the top-level `CMakeLists.txt`, commit, and wait for CI.
+1. Set `VERSION` in the top-level `CMakeLists.txt`. `python3 tests/docs/test_version.py` lists the other places that name the version.
+   Change them too. Write short notes in `docs/development/release-notes/X.Y.Z.md`; without them, the release lists its commits.
+   Commit, and wait for CI.
 2. Rehearse: `gh workflow run release.yml -f mode=dry-run` builds and tests every package, publishing nothing.
 3. `git tag -a vX.Y.Z -m "HydroXL X.Y.Z" && git push origin vX.Y.Z`. The tag must match `VERSION`.
 4. `gh workflow run installers.yml -f published=true` runs the one-line install with the published release on all three systems.
