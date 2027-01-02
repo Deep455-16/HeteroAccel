@@ -88,6 +88,14 @@ jobs:
           cmake --build build --config Release --parallel 4 --target
           hydroxl-cli test_hydroxl_cli test_hydroxl_updater
           update_fixture_old update_fixture_new update_fixture_fails update_fixture_fails_when_installed
+      - name: An OpenSSL that can sign (macOS)
+        # The tests sign releases with Ed25519. The openssl of macOS cannot do that on every machine.
+        if: runner.os == 'macOS'
+        run: |
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+      - name: The tests can sign
+        run: cd scripts && openssl version && python -c "import release_tool, sys; sys.exit(not release_tool.can_sign())"
       - name: Update and installer tests
         run: ctest --test-dir build -C Release -R "^test_(hydroxl_(cli|updat)|install_script)" --output-on-failure --no-tests=error
       - name: Package
