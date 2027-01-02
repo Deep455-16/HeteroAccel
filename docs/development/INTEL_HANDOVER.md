@@ -93,7 +93,7 @@ ctest --test-dir build --output-on-failure -j 4
 These parts were written on the Mac and have never run on a real Windows PC:
 
 1. **The installer.** `ctest --test-dir build -C Release -R test_install_script --output-on-failure` runs it against a release on the same computer.
-   After the first release, run the one-line command of the README in a new PowerShell window, then `hydroxl version` in the same window and in a new one.
+   Then run the one-line command of the README in a new PowerShell window, then `hydroxl version` in the same window and in a new one.
 2. **The model list** with arrow keys and mouse, and a model in a folder with umlauts or other special letters.
 3. **The data folder** `%LOCALAPPDATA%\HydroXL`, and the search for models of LM Studio and Hugging Face.
 

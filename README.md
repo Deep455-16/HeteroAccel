@@ -36,7 +36,27 @@ Models are files that end in `.gguf`. You bring your own; HydroXL finds those th
 
 ## 🚀 Install
 
-**Today: build from source.** You need Git, [CMake](https://cmake.org/download/) 3.20 or newer, and a C++17 compiler (Xcode command line tools, GCC 11, or Visual Studio 2022).
+macOS and Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Deep455-16/HeteroAccel/main/scripts/install.sh | sh
+```
+
+Windows, in PowerShell (🟡 **not tested on a real PC yet**):
+
+```powershell
+irm https://raw.githubusercontent.com/Deep455-16/HeteroAccel/main/scripts/install.ps1 | iex
+```
+
+The Windows package uses the **CPU only**, and the fastest CPU code needs an ARM processor. Expect less speed there than in the images below.
+
+**What happens then:** the installer checks your computer, downloads the newest release, compares its checksum, and installs it for you alone, without
+administrator rights. Then type `hydroxl chat`. It asks whether it may look for models on your computer, and you choose one from the list. If you have
+none, it shows how to download a small one. [More about installing](docs/guides/INSTALL.md)
+
+### From source
+
+For Vulkan, CUDA or your own changes. You need Git, [CMake](https://cmake.org/download/) 3.20 or newer, and a C++17 compiler (Xcode command line tools, GCC 11, or Visual Studio 2022).
 
 macOS and Linux:
 
@@ -63,29 +83,6 @@ $env:HYDROXL_ROOT = (Get-Location).Path
 </details>
 
 Vulkan, CUDA and other options: [building from source](docs/development/BUILDING.md).
-
-### With one command
-
-> [!NOTE]
-> **Available with the next release.** There is no release to download yet, so these commands stop with a message today.
-
-macOS and Linux:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Deep455-16/HeteroAccel/main/scripts/install.sh | sh
-```
-
-Windows, in PowerShell (🟡 **not tested on a real PC yet**):
-
-```powershell
-irm https://raw.githubusercontent.com/Deep455-16/HeteroAccel/main/scripts/install.ps1 | iex
-```
-
-The Windows package uses the **CPU only**, and the fastest CPU code needs an ARM processor. Expect less speed there than in the images below.
-
-**What happens then:** the installer checks your computer, downloads the newest release, compares its checksum, and installs it for you alone, without
-administrator rights. Then type `hydroxl chat`. It asks whether it may look for models on your computer, and you choose one from the list. If you have
-none, it shows how to download a small one. [More about installing](docs/guides/INSTALL.md)
 
 <a id="use-it"></a>
 
@@ -284,8 +281,8 @@ small artificial models, not with the real files. [Exact table](docs/COMPATIBILI
 
 | | |
 |---|---|
-| ✅ Done | Own engine for CPU and Metal, models larger than memory, updates with a way back |
-| 🔧 In progress | First release with the one-line install |
+| ✅ Done | Own engine for CPU and Metal, models larger than memory, updates with a way back, packages with a one-line install |
+| 🔧 In progress | Testing the Windows package on a real PC |
 | 📋 Planned | Faster code for Intel and AMD processors, more formats on the GPU's matrix units, more formats with Vulkan |
 | 🔬 Research | Several GPUs together, AMD ROCm, models with pictures |
 
