@@ -1,4 +1,4 @@
-# Builds, tests and publishes HydroXL packages. Procedure: docs/RELEASING.md.
+# Builds, tests and publishes HydroXL packages. Procedure: docs/development/RELEASING.md.
 #   push of tag vX.Y.Z      -> stable release
 #   manual run, "nightly"   -> refreshes the "nightly" pre-release
 #   manual run, "dry-run"   -> builds and tests everything, publishes nothing

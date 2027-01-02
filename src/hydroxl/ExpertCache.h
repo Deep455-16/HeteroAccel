@@ -3,7 +3,7 @@
 // arena, and reads the others from the model file when they are selected.
 //
 // Policy: least recently used. On recorded Qwen3-Coder-Next routing it missed fewer experts
-// than every frequency-based variant tried (docs/EXPERT_CACHE.md).
+// than every frequency-based variant tried (docs/design/EXPERT_CACHE.md).
 //
 // The arena grows in chunks while the system reports no memory pressure, and shrinks when it
 // does. Reads bypass the page cache where the system allows it, so an expert is not held twice.

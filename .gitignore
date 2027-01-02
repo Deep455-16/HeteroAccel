@@ -84,6 +84,8 @@ __pycache__/
 *.pyc
 *.pyo
 
-# Misc dev artifacts at root
-filter.sh
+# Speeds measured on this computer
+profiles/performance.json
+
+# Misc
 .DS_Store

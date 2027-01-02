@@ -1,6 +1,6 @@
 // apps/hydroxl-cli/src/updater.h
 // Self-update engine. Free of CLI configuration and global state so tests can run it
-// against local fixtures. See docs/RELEASING.md for the release format and trust model.
+// against local fixtures. See docs/development/RELEASING.md for the release format and trust model.
 #pragma once
 
 #include <cstdint>

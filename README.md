@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/banner.svg" alt="HeteroAccel: a hardware-aware collaborative inference runtime for local LLMs" width="100%">
+<img src="docs/assets/banner.svg" alt="HeteroAccel: a hardware-aware collaborative inference runtime for local LLMs" width="100%">
 
 <br>
 
@@ -14,26 +14,26 @@
 ![Metal](https://img.shields.io/badge/Metal-Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white)
 ![CUDA](https://img.shields.io/badge/CUDA-optional-76B900?style=for-the-badge&logo=nvidia&logoColor=white)
 
-[Why](#-why-heteroaccel) · [Status](#-status-at-a-glance) · [Architecture](#-architecture) · [Collaboration](#-collaborative-multi-engine-runtime-phases-3132) · [Models & Quants](#-supported-architectures--quantization-types) · [Phases](#-phase-progress) · [Build](#-platform-build-instructions) · [Usage & Examples](#-usage--sdk-examples) · [Benchmarks](#-performance--reproducible-benchmarks) · [Testing](#-testing) · [Limitations](#-known-limitations) · [Layout](#-repository-layout) · [Developer guide](#-developer-guide) · [Troubleshooting](#-troubleshooting)
+[Why](#-why-heteroaccel) · [Status](#-status-at-a-glance) · [Architecture](#️-architecture) · [Collaboration](#-collaborative-multi-engine-runtime-phases-3132) · [Models & Quants](#-supported-architectures--quantization-types) · [Phases](#️-phase-progress) · [Build](#-platform-build-instructions) · [Usage & Examples](#-native-hydroxl-cli--sdk-examples) · [Benchmarks](#-performance--reproducible-benchmarks) · [Testing](#-testing) · [Limitations](#️-known-limitations--memory-pressure-warning) · [Layout](#️-repository-layout) · [Developer guide](#️-developer-guide) · [Troubleshooting](#-troubleshooting)
 
 </div>
 
 HeteroAccel is a unified, hardware-adaptive, collaborative multi-engine inference runtime. It inspects CPU, system RAM, unified memory residency (`mincore` / Mach `TASK_VM_INFO`), Apple Metal devices, physical vs. software Vulkan ICDs, and NVIDIA CUDA driver capabilities; analyzes GGUF model architecture, quantization, and memory feasibility; and orchestrates **HydroXL** (native dependency-free engine with zero-copy quantized `mmap` + Metal compute), **llama.cpp** (high-throughput quantized CPU/Metal/Vulkan/CUDA engine), and **Colibri** (deterministic structural, complexity, and cross-engine verification analyzer) either individually or as a cooperating DAG pipeline with intermediate-result exchange, memory-constrained model eviction, and evidence-weighted result fusion.
 
-<img src="docs/pipeline.svg" alt="Pipeline: detect, check, plan, execute, fall back safely" width="100%">
+<img src="docs/assets/pipeline.svg" alt="Pipeline: detect, check, plan, execute, fall back safely" width="100%">
 
 > [!IMPORTANT]
-> **M2.5 Release Status (HEAD `bf6c48a`):** On **Apple M5 Pro (`24 GiB` unified memory, Metal)** running **`Qwen3-30B-A3B-IQ4_XS.gguf`** (`15.33 GiB`, `n_ctx=2048`, greedy), native **HydroXL Metal (`hydroxl_metal`)** achieves **`100.97 tok/s` median** at 256 tokens (`mean 100.94 ± 0.07`, `NORMAL` pressure, `0 MiB` additional swap, **`+31.54%`** above M0 `76.76 tok/s`) and **`95.37 tok/s` median** at 1024 tokens (`mean 95.22 ± 0.28`, `NORMAL` pressure, `0 MiB` additional swap) — paired with universal multi-model conversational intelligence (`ModelChatAdapter`, `ReasoningStreamParser`, `ConversationManager`). All **`155/155`** CTest suites pass at `b1c4b12` on both `HETEROACCEL_ENABLE_METAL=ON` and `HETEROACCEL_ENABLE_METAL=OFF`. See [M2.5 90+ tok/s Throughput Report](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md), [M2.5 Conversational Intelligence Report](docs/phases/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md), [M2.5 Memory Pressure Audit](docs/phases/M2_5_MEMORY_PRESSURE_AUDIT.md), and raw JSON artifacts ([256-tok](docs/benchmarks/hydroxl_bench_20261231_120932.json), [1024-tok](docs/benchmarks/hydroxl_bench_20261231_121026.json)).
+> **M2.5 Release Status (HEAD `bf6c48a`):** On **Apple M5 Pro (`24 GiB` unified memory, Metal)** running **`Qwen3-30B-A3B-IQ4_XS.gguf`** (`15.33 GiB`, `n_ctx=2048`, greedy), native **HydroXL Metal (`hydroxl_metal`)** achieves **`100.97 tok/s` median** at 256 tokens (`mean 100.94 ± 0.07`, `NORMAL` pressure, `0 MiB` additional swap, **`+31.54%`** above M0 `76.76 tok/s`) and **`95.37 tok/s` median** at 1024 tokens (`mean 95.22 ± 0.28`, `NORMAL` pressure, `0 MiB` additional swap) — paired with universal multi-model conversational intelligence (`ModelChatAdapter`, `ReasoningStreamParser`, `ConversationManager`). All **`155/155`** CTest suites pass at `b1c4b12` on both `HETEROACCEL_ENABLE_METAL=ON` and `HETEROACCEL_ENABLE_METAL=OFF`. See [M2.5 90+ tok/s Throughput Report](docs/history/M2_5_90PLUS_THROUGHPUT_REPORT.md), [M2.5 Conversational Intelligence Report](docs/history/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md), [M2.5 Memory Pressure Audit](docs/history/M2_5_MEMORY_PRESSURE_AUDIT.md), and raw JSON artifacts ([256-tok](docs/benchmarks/hydroxl_bench_20261231_120932.json), [1024-tok](docs/benchmarks/hydroxl_bench_20261231_121026.json)).
 >
-> **M18–M24 and after (1 January 2027):** **`Qwen3-Coder-Next` 80B `Q4_1`** (`46.8 GiB`, twice the Mac's memory) runs natively on Metal at **`50–54 tok/s`** on new prompts, from `19.3–19.6` on the CPU before, and reads prompts of 1,024 tokens at **`600 tok/s`** in the benchmark and `357–480 tok/s` with real text, from `98`. **`Qwen3-30B-A3B`** decodes at **`117 tok/s`** and reads prompts of 512 tokens at **`2,231 tok/s`**, from `210`. See [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md).
+> **M18–M24 and after (1 January 2027):** **`Qwen3-Coder-Next` 80B `Q4_1`** (`46.8 GiB`, twice the Mac's memory) runs natively on Metal at **`50–54 tok/s`** on new prompts, from `19.3–19.6` on the CPU before, and reads prompts of 1,024 tokens at **`600 tok/s`** in the benchmark and `357–480 tok/s` with real text, from `98`. **`Qwen3-30B-A3B`** decodes at **`117 tok/s`** and reads prompts of 512 tokens at **`2,231 tok/s`**, from `210`. See [docs/benchmarks/MODEL_PERFORMANCE.md](docs/benchmarks/MODEL_PERFORMANCE.md).
 >
-> **Against llama.cpp on the same Mac (2 January 2027):** the 30B is `1.34–1.71×` as fast for prompts and `1.25×` for decoding on the GPU, and `2.4–2.9×` and `1.09×` on the CPU. The 80B is `4.0–6.2×` and `2.0×` as fast on the CPU; llama.cpp cannot run it on this GPU. These figures hold for Apple Silicon only. **Continuing on an Intel machine? Read [docs/INTEL_HANDOVER.md](docs/INTEL_HANDOVER.md).**
+> **Against llama.cpp on the same Mac (2 January 2027):** the 30B is `1.34–1.71×` as fast for prompts and `1.25×` for decoding on the GPU, and `2.4–2.9×` and `1.09×` on the CPU. The 80B is `4.0–6.2×` and `2.0×` as fast on the CPU; llama.cpp cannot run it on this GPU. These figures hold for Apple Silicon only. **Continuing on an Intel machine? Read [docs/development/INTEL_HANDOVER.md](docs/development/INTEL_HANDOVER.md).**
 >
 > **Hardware validation scope (`Physically validated` vs. `Compile/Runtime-tested` vs. `Planned`).** Physical hardware validation spans **(a)** **Apple M5 Pro (15C arm64, 24 GiB Unified Memory, Metal)** running `Qwen3-30B-A3B-IQ4_XS.gguf` (M0–M2.5 + Phases 36–39.1) and **(b)** Windows 11 **Intel Core i5-1235U (10C/12T) + Intel Iris Xe Graphics (Vulkan 1.3.250, 16 GB RAM)** running `Qwen2.5-0.5B-Instruct-Q4_K_M.gguf` (Phases 29–35). CUDA (`GGML_CUDA`, Linux CUDA 12.6 CI) is compile- and fallback-tested; physical NVIDIA GPU, native AMD ROCm, and multi-node execution remain **Planned / Pending Hardware**.
 
 ## 📑 Contents
 
-[Why HeteroAccel](#-why-heteroaccel) · [Status at a glance](#-status-at-a-glance) · [Architecture](#-architecture) · [Collaborative Multi-Engine Runtime](#-collaborative-multi-engine-runtime-phases-3132) · [Supported architectures & quantization types](#-supported-architectures--quantization-types) · [Phase progress](#-phase-progress) · [Platform build instructions](#-platform-build-instructions) · [Usage & SDK examples](#-usage--sdk-examples) · [Automatic backend selection & fallback](#-automatic-backend-selection--fallback) · [Performance & reproducible benchmarks](#-performance--reproducible-benchmarks) · [Testing](#-testing) · [Known limitations](#-known-limitations) · [Repository layout](#-repository-layout) · [Developer guide](#-developer-guide) · [Troubleshooting](#-troubleshooting) · [Contributing](#-contributing)
+[Why HeteroAccel](#-why-heteroaccel) · [Status at a glance](#-status-at-a-glance) · [Architecture](#️-architecture) · [Collaborative Multi-Engine Runtime](#-collaborative-multi-engine-runtime-phases-3132) · [Supported architectures & quantization types](#-supported-architectures--quantization-types) · [Phase progress](#️-phase-progress) · [Platform build instructions](#-platform-build-instructions) · [Usage & SDK examples](#-native-hydroxl-cli--sdk-examples) · [Automatic backend selection & fallback](#-automatic-backend-selection--fallback) · [Performance & reproducible benchmarks](#-performance--reproducible-benchmarks) · [Testing](#-testing) · [Known limitations](#️-known-limitations--memory-pressure-warning) · [Repository layout](#️-repository-layout) · [Developer guide](#️-developer-guide) · [Troubleshooting](#-troubleshooting) · [Contributing](#-contributing)
 
 ---
 
@@ -58,10 +58,10 @@ Calling a single inference engine directly assumes the model fits, the backend w
 |---|---|---|---|
 | **HydroXL** *(Native Engine)* | CPU (`hydroxl_cpu`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Multi-threaded row-parallel `matvec` across 8 architectures (`15` quantized decoders incl. `IQ4_XS` / `IQ4_NL`, `qwen3` / `qwen3moe`); zero-copy quantized `mmap` for large/MoE models; UTF-8 byte-level BPE streaming verified on Intel Core i5-1235U and Apple M5 Pro. |
 | **HydroXL** *(Native Engine)* | Vulkan (`hydroxl_vulkan`) | **`PHYSICALLY HARDWARE-VALIDATED`** | SPIR-V compute shaders (`matvec`, `rmsnorm`, `swiglu`) verified on Intel Iris Xe Graphics (Vulkan 1.3.250); 100% greedy token match with `hydroxl_cpu` (`test_p22_vulkan_engine`). Supports `F32`, `F16`, `Q5_1`, `Q8_0` (`test_p32_release_validation`). |
-| **HydroXL** *(Native Engine)* | Metal (`hydroxl_metal`) | **`PHYSICALLY HARDWARE-VALIDATED`** *(M2.5 / Apple M5 Pro)* | Zero-copy `MAP_SHARED` `mmap` + M0–M2.5 MSL kernels (concurrent encoder, 2-CB pipelining, parallel argmax, Split-K F32 router & Q8_0, `NSG=2` Q5_K/Q6_K/IQ4_XS, concurrent Q/K/V, MoE `IQ4_XS` 2-blk, **GQA-grouped Split-KV FlashDecoding**, **GPU sample pre-filtering**, zero CPU fallback) + universal conversational intelligence: **`100.97 tok/s` median (256-tok)** / **`95.37 tok/s` median (1024-tok)** (`NORMAL` pressure, `0 MiB` additional swap) on real **`Qwen3-30B-A3B-IQ4_XS.gguf`** (`15.33 GiB`). Exact `1325/1325` greedy parity M0→M2.5 ([M2_5_90PLUS_THROUGHPUT_REPORT.md](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md)). Since M18: prompts on the M5 [matrix units](docs/MATRIX_UNITS.md), and Qwen3-Next with an [expert cache](docs/EXPERT_CACHE.md) for models larger than memory. |
+| **HydroXL** *(Native Engine)* | Metal (`hydroxl_metal`) | **`PHYSICALLY HARDWARE-VALIDATED`** *(M2.5 / Apple M5 Pro)* | Zero-copy `MAP_SHARED` `mmap` + M0–M2.5 MSL kernels (concurrent encoder, 2-CB pipelining, parallel argmax, Split-K F32 router & Q8_0, `NSG=2` Q5_K/Q6_K/IQ4_XS, concurrent Q/K/V, MoE `IQ4_XS` 2-blk, **GQA-grouped Split-KV FlashDecoding**, **GPU sample pre-filtering**, zero CPU fallback) + universal conversational intelligence: **`100.97 tok/s` median (256-tok)** / **`95.37 tok/s` median (1024-tok)** (`NORMAL` pressure, `0 MiB` additional swap) on real **`Qwen3-30B-A3B-IQ4_XS.gguf`** (`15.33 GiB`). Exact `1325/1325` greedy parity M0→M2.5 ([M2_5_90PLUS_THROUGHPUT_REPORT.md](docs/history/M2_5_90PLUS_THROUGHPUT_REPORT.md)). Since M18: prompts on the M5 [matrix units](docs/design/MATRIX_UNITS.md), and Qwen3-Next with an [expert cache](docs/design/EXPERT_CACHE.md) for models larger than memory. |
 | **llama.cpp** *(Compatibility Engine)* | CPU (`llamacpp_cpu`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Verified via `LlamaCppEngineAdapter`, `llm --cpu`, `run`, `chat`, and collaborative execution on Intel Core i5-1235U (`21.00–27.01 tok/s`) and Apple M5 Pro (`3792.95 tok/s` synthetic). |
 | **llama.cpp** *(Compatibility Engine)* | Vulkan (`llamacpp_vulkan`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Built with `HETEROACCEL_ENABLE_VULKAN=ON` (`GGML_VULKAN=ON`). Verified on Intel Iris Xe (`31.34 tok/s` standalone decode; concurrent GPU offload in Wave 0 alongside `HydroXL` on CPU). |
-| **llama.cpp** *(Compatibility Engine)* | Metal (`metal` / `llama_metal`) | **`PHYSICALLY HARDWARE-VALIDATED`** *(Real 30B-A3B / Apple M5 Pro)* | Built with `HETEROACCEL_ENABLE_METAL=ON` (`GGML_METAL=ON`) + `llama_synchronize(ctx_)` accurate timing. Verified on **`Qwen3-30B-A3B-IQ4_XS.gguf`** (**`285.34 ± 14.23 tok/s`** prefill, **`84.45 ± 3.51 tok/s`** decode, `0.0 MiB` swap delta) and synthetic `Qwen2 Q8_0` ([PHASE_38_COMPLETION_REPORT.md](docs/PHASE_38_COMPLETION_REPORT.md)). |
+| **llama.cpp** *(Compatibility Engine)* | Metal (`metal` / `llama_metal`) | **`PHYSICALLY HARDWARE-VALIDATED`** *(Real 30B-A3B / Apple M5 Pro)* | Built with `HETEROACCEL_ENABLE_METAL=ON` (`GGML_METAL=ON`) + `llama_synchronize(ctx_)` accurate timing. Verified on **`Qwen3-30B-A3B-IQ4_XS.gguf`** (**`285.34 ± 14.23 tok/s`** prefill, **`84.45 ± 3.51 tok/s`** decode, `0.0 MiB` swap delta) and synthetic `Qwen2 Q8_0` ([PHASE_38_COMPLETION_REPORT.md](docs/history/PHASE_38_COMPLETION_REPORT.md)). |
 | **llama.cpp** *(Compatibility Engine)* | CUDA (`cuda`) | **`COMPILE-TESTED` + `SOFTWARE-TESTED`** *(Pending Physical NVIDIA GPU)* | `-DHETEROACCEL_ENABLE_CUDA=ON` enables `GGML_CUDA`, `CudaRuntime` driver API, `CUDAAllocator`, and `LlamaCppEngineAdapter` (`cuda`). Compiled with `nvcc` 12.6 in Linux CI (`build-linux-cuda`); driver-absence safety and CPU fallback verified in `test_p26_*` & `test_p32_release_validation`. |
 | **Colibri** *(Specialized Analyzer)* | CPU (`colibri_cpu`) | **`PHYSICALLY HARDWARE-VALIDATED`** | Deterministic AST/loop nesting depth (`O(1)`–`O(N^k)`), concurrency hazard analysis, balanced delimiter verification, GGUF metadata inspection, and intermediate-output verification (`<200 ms`). |
 | **Collaborative Runtime** | Multi-Engine DAG (`HydroXL` + `llama.cpp` + `Colibri`) | **`PHYSICALLY HARDWARE-VALIDATED`** | `QueryUnderstandingEngine`, `WorkloadPartitioner`, `CollaborativeExecutionOrchestrator`, `CollaborativeResourceManager`, and `ResultFusionEngine` verified end-to-end via CLI, C API, and C++ SDK. |
@@ -100,12 +100,12 @@ flowchart TB
 
 ### 🔀 Inference & Collaboration Paths
 
-<img src="docs/inference-paths.svg" alt="Inference paths in HeteroAccel" width="100%">
+<img src="docs/assets/inference-paths.svg" alt="Inference paths in HeteroAccel" width="100%">
 
 1. **HydroXL Native Path (`hydroxl_metal`, `hydroxl_cpu`, `hydroxl_vulkan`)**:
    - Dependency-free GGUF v2/v3 parser, reference-validated dequantizers and direct quantized dot-product kernels for **15 GGML tensor types** (including `IQ4_XS` and `IQ4_NL`), zero-copy `MAP_SHARED` GGUF `mmap` (`QuantTensorView`), GPT-2 byte-level BPE and SentencePiece tokenizer with UTF-8 streaming sequence buffering (`decodeTokenStreaming`), FP16/F32 GQA KV-cache, and configurable architecture forward pass across **8 model families** (including `qwen3` QK-Norm and `qwen3moe` top-k expert routing).
-   - **Metal (`hydroxl_metal`)**: Zero-copy unified-memory sliding `newBufferWithBytesNoCopy` windows (`384 MiB` overlap), `TILE_T=8` batched prefill (`hydroxl_qmatmul_*`), expert-grouped batched MoE prefill, parallel 3-dispatch MoE decode, deterministic GPU `hydroxl_argmax_f32`, and per-op `MTLCommandBuffer` hardware timestamps (`--trace-ops`). On M5 GPUs with macOS 26, prompts run on the [matrix units](docs/MATRIX_UNITS.md).
-   - **Models larger than memory**: a bounded [expert cache](docs/EXPERT_CACHE.md) keeps the experts in use and reads the others ahead of time, on the CPU for all mixture-of-experts models and on Metal for Qwen3-Next.
+   - **Metal (`hydroxl_metal`)**: Zero-copy unified-memory sliding `newBufferWithBytesNoCopy` windows (`384 MiB` overlap), `TILE_T=8` batched prefill (`hydroxl_qmatmul_*`), expert-grouped batched MoE prefill, parallel 3-dispatch MoE decode, deterministic GPU `hydroxl_argmax_f32`, and per-op `MTLCommandBuffer` hardware timestamps (`--trace-ops`). On M5 GPUs with macOS 26, prompts run on the [matrix units](docs/design/MATRIX_UNITS.md).
+   - **Models larger than memory**: a bounded [expert cache](docs/design/EXPERT_CACHE.md) keeps the experts in use and reads the others ahead of time, on the CPU for all mixture-of-experts models and on Metal for Qwen3-Next.
    - **CPU (`hydroxl_cpu`)**: Persistent worker thread pool (`HydroXLOps`) executing 4-way unrolled row-parallel `matvec` directly over quantized `mmap` tensors or F32 buffers.
    - **Vulkan (`hydroxl_vulkan`)**: Uploads dequantized f32 weights to device-local buffers and dispatches `hydroxl_matvec.comp`, `hydroxl_rmsnorm.comp`, and `hydroxl_elemwise.comp` on the GPU while running RoPE and causal GQA attention on the host.
 2. **llama.cpp Engine Path (`metal`, `llamacpp_vulkan`, `llamacpp_cpu`, `cuda`, `llm`, `run`, `chat`)**:
@@ -136,7 +136,7 @@ HeteroAccel does not blindly run all three engines on every prompt, nor does it 
 
 ## 🧬 Supported Architectures & Quantization Types
 
-Full specifications and test coverage are documented in [docs/SUPPORTED_MODELS_AND_QUANTS.md](docs/SUPPORTED_MODELS_AND_QUANTS.md).
+Full specifications and test coverage are documented in [docs/reference/SUPPORTED_MODELS_AND_QUANTS.md](docs/reference/SUPPORTED_MODELS_AND_QUANTS.md).
 
 ### Supported Model Architectures (HydroXL & Orchestrator)
 
@@ -156,7 +156,7 @@ Full specifications and test coverage are documented in [docs/SUPPORTED_MODELS_A
 | `internlm2`, `xverse`, `ernie4_5`, `seed_oss`, `smollm3` | InternLM2, XVERSE, ERNIE 4.5, Seed-OSS, SmolLM3 | Standard RMSNorm | GQA, Normal RoPE (`seed_oss`: NeoX; `smollm3`: none on every 4th layer) | SwiGLU | None |
 | `qwen3next` | Qwen3-Next / Qwen3-Coder-Next | Standard RMSNorm | Gated DeltaNet recurrence; gated QK-Norm attention every 4th layer | Top-K MoE + gated shared expert | None |
 
-`llama` files with experts (Mixtral) are also supported. `granite`, `granitemoe`, `qwen2moe` and `smollm3` run on `hydroxl_cpu` only, `gemma3` and `qwen3next` on `hydroxl_cpu` and `hydroxl_metal`. Llama 3.1+ files (`rope_freqs.weight`) run on `hydroxl_cpu` and `hydroxl_metal`; the Vulkan graph does not implement per-frequency RoPE factors. Architectures are defined in [`ArchRegistry.cpp`](src/hydroxl/ArchRegistry.cpp); see [docs/ARCHITECTURE_REGISTRY.md](docs/ARCHITECTURE_REGISTRY.md).
+`llama` files with experts (Mixtral) are also supported. `granite`, `granitemoe`, `qwen2moe` and `smollm3` run on `hydroxl_cpu` only, `gemma3` and `qwen3next` on `hydroxl_cpu` and `hydroxl_metal`. Llama 3.1+ files (`rope_freqs.weight`) run on `hydroxl_cpu` and `hydroxl_metal`; the Vulkan graph does not implement per-frequency RoPE factors. Architectures are defined in [`ArchRegistry.cpp`](src/hydroxl/ArchRegistry.cpp); see [docs/development/ARCHITECTURE_REGISTRY.md](docs/development/ARCHITECTURE_REGISTRY.md).
 
 ### Supported GGML Quantization Types (15 Reference-Validated Decoders / 16 Registry IDs)
 
@@ -186,8 +186,8 @@ Every decoder listed below is verified against upstream GGML reference implement
 
 | Phase | Capability | Status | Notes |
 |---|---|---|---|
-| 1–2 | Hardware detection; Vulkan compute backend (vector add) | ✅ Implemented | Verified on Intel Iris Xe; logs in [phase2_verification_logs/](phase2_verification_logs/). |
-| 3 | llama.cpp integration with Vulkan offload | ✅ Implemented | See [docs/phase3-setup.md](docs/phase3-setup.md). |
+| 1–2 | Hardware detection; Vulkan compute backend (vector add) | ✅ Implemented | Verified on Intel Iris Xe; logs in [phase2_verification_logs/](docs/history/phase2_verification_logs/). |
+| 3 | llama.cpp integration with Vulkan offload | ✅ Implemented | See [docs/history/phase3-setup.md](docs/history/phase3-setup.md). |
 | 4 | Unified memory manager; automatic backend selection | ✅ Implemented | Includes real CUDA Driver API allocator (`CUDAAllocator`) added in Phase 26. |
 | 5 | Adaptive heterogeneous scheduler, cost model | ✅ Implemented | Multi-backend scheduling and cost estimation. |
 | 6 | Model/layer manager, streaming, prefetch | ✅ Implemented | Layer residency and prefetching. |
@@ -203,26 +203,26 @@ Every decoder listed below is verified against upstream GGML reference implement
 | 27 | HydroXL universal model architectures & 13 GGML quant decoders | ✅ Implemented | LLaMA, Mistral, Qwen2, Phi-3, Gemma 1/2 + Q4_0–Q8_K decoders (`test_p27_*`). |
 | 28 | Cross-platform portability & software-Vulkan classification | ✅ Implemented | Windows/Linux/macOS portability, `DynamicLibrary`, `llvmpipe` detection, GitHub Actions CI (`test_p28_*`). |
 | 29 | End-to-end benchmarking harness & HydroXL thread-pool `matvec` | ✅ Implemented | `heteroaccel-bench`, 4.36x HydroXL CPU speedup (1.56 → 6.80 tok/s), regression gates (`test_p29_*`). |
-| 30 | Documentation audit, version `0.30.0` sync, release validation report | ✅ Implemented | Release validation report in [docs/RELEASE_VALIDATION_REPORT.md](docs/RELEASE_VALIDATION_REPORT.md). |
+| 30 | Documentation audit, version `0.30.0` sync, release validation report | ✅ Implemented | Release validation report in [docs/history/RELEASE_VALIDATION_REPORT.md](docs/history/RELEASE_VALIDATION_REPORT.md). |
 | 31 | Unified Collaborative Multi-Engine Runtime (`HydroXL` + `llama.cpp` + `Colibri`) | ✅ Implemented | `ColibriEngine`, `QueryUnderstandingEngine`, `WorkloadPartitioner`, `CollaborativeExecutionOrchestrator`, `ResultFusionEngine` (`test_p31_*`). |
-| 32 | Final cross-validation, UTF-8 streaming stabilization, OS RSS telemetry & release | ✅ Implemented | Streaming UTF-8 codepoint buffer, single-line nested loop parser, selective 1-engine fast paths, anti-majority-vote fusion, 136/136 tests (`test_p32_release_validation`), [docs/PHASE_32_FINAL_ENGINEERING_REPORT.md](docs/PHASE_32_FINAL_ENGINEERING_REPORT.md). |
-| 33 | Response quality, generation budgets, prompt isolation & optional Colibri verification | Implemented + Build-tested + Runtime-tested | Central `GenerationBudget` task profiles, versioned `PromptRegistry` (`<data>` delimiting & control-token sanitization), optional `ColibriVerifier` abstention/relevance gate, evidence-driven fusion, constrained Python + semantic eval (`test_p33_response_quality`), 137/137 tests, [docs/PHASE_33_EVALUATION_REPORT.md](docs/PHASE_33_EVALUATION_REPORT.md). |
-| 34 | Model compatibility registry, GGUF preflight validation & `model` CLI | Implemented + Build-tested + Runtime-tested | 4-level `CapabilityRegistry` (`recognized`, `loadable`, `generates-correctly`, `performance-validated`), header-only `ModelValidator` preflight before allocation, 24 `(arch × quant)` smoke generation pairs, drift-checked [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md), `adaptive-gpu model info|validate|matrix`, 138/138 tests (`test_p34_model_compat`), [docs/PHASE_34_REPORT.md](docs/PHASE_34_REPORT.md). |
-| 35 / 35A | HydroXL native engine optimization, memory budget enforcement & runtime correctness audit | Implemented + Build-tested + Runtime-tested | Non-final prefill LM-head elimination (**3.09x faster TTFT**), multi-threaded attention `matvec` (**2.68x faster decode**), post-upload CPU weight release (`-1.89 GB`), pre-allocation memory budget gate, off-topic `GQA 7:1` & unsubstantiated benchmark claim rejection, `VerificationLevel` (`ANALYZED`, `CROSS_ENGINE_VALIDATED`, `TEST_VERIFIED`, `BENCHMARK_VERIFIED`), 139/139 tests (`test_p35_runtime_audit`), [docs/PHASE_33_34_35_FINALIZATION_REPORT.md](docs/PHASE_33_34_35_FINALIZATION_REPORT.md), [docs/PHASE_35_RUNTIME_AUDIT_REPORT.md](docs/PHASE_35_RUNTIME_AUDIT_REPORT.md). |
-| **36** | **Universal GPU Ecosystem & Intelligent Backend Orchestration (`0.36.0`)** | ✅ Implemented + Hardware-Validated (Apple Metal) | `MetalDetector`, `MetalBackend` (`GPUBackend`), `MetalTensorOps`, `HydroXLMetalEngineAdapter`, `GGML_METAL` integration, runtime registration/health/unregistration, vendor-neutral selection scoring + `PerfProfile`, `MultiGpuPlanner` (`SingleGpu`/`MultiGpuLayerSplit`/`CpuGpuHybrid`), collaborative `HardwareBackend::METAL`, CLI `devices`/`backends`/`backend info\|test`/`benchmark metal`, 141/141 CTest targets (`test_p36_universal_gpu_ecosystem`, `test_p36_metal_backend`), [docs/PHASE_36_REPORT.md](docs/PHASE_36_REPORT.md). |
-| **37** | **Large-Model Execution, Qwen 30B-A3B Validation & 744B Scalability** | ✅ Implemented + Hardware-Validated (Apple M5 Pro 24 GiB) | `qwen3` / `qwen3moe` (`128` experts top-8, QK-Norm, `head_dim != n_embd/n_heads`), `IQ4_XS` / `IQ4_NL` decoders + MSL kernels, zero-copy `MAP_SHARED` GGUF `mmap` (`MmapRegion` / `QuantTensorView`), FP16 GPU KV cache, single-`MTLCommandBuffer` encode, XNU reclaimable RAM fix, **real `Qwen3-30B-A3B-IQ4_XS.gguf` (`15.33 GiB`)** execution (`49.01 tok/s` decode, `0.0 MiB` swap delta), distributed 744B scalability design, 142/142 CTest targets (`test_p37_qwen3_moe_and_scalability`), [docs/PHASE_37_COMPLETION_REPORT.md](docs/PHASE_37_COMPLETION_REPORT.md). |
-| **38** | **Native Metal Performance Optimization, Execution Transparency & Developer Ecosystem** | ✅ Implemented + Hardware-Validated (Apple M5 Pro 24 GiB) | `TILE_T=8` batched prefill & expert-grouped MoE (**`13.7x` prefill speedup: `9.06` → `124.17 ± 5.94 tok/s`**), parallel 3-dispatch MoE decode + GPU `argmax_f32` (**`+14.3%` decode: `47.99` → `54.83 ± 0.36 tok/s`**), sliding `384 MiB`-overlap `newBufferWithBytesNoCopy`, `MTLCommandBuffer` GPU hardware timestamps (`--trace-ops`, `--telemetry-json`), `MemoryTelemetry` (`mincore()` + pressure adaptation), `llama_synchronize(ctx_)` timing fix, additive C99/C++17 SDKs, 143/143 CTest targets (`test_p38_metal_audit_perf_and_sdk`), [docs/PHASE_38_COMPLETION_REPORT.md](docs/PHASE_38_COMPLETION_REPORT.md), [docs/METAL_EXECUTION_AUDIT.md](docs/METAL_EXECUTION_AUDIT.md), [docs/PHASE_38_DEVELOPER_GUIDE.md](docs/PHASE_38_DEVELOPER_GUIDE.md). |
-| **39 / 39.1** | **Performance Intelligence & Numerical Correctness Parity** | ✅ Implemented + Hardware-Validated | `KernelSelector`, `ParallelPool`, NEON+DotProd & AVX2+FMA quantized kernels, `simdgroup_matrix` `64×32` MMA, `HydroXLDebugTrace`, reference parity suite (`test_p39_perf_intelligence`, `test_p39_1_inference_correctness`), [docs/phases/PHASE39_IMPLEMENTATION_REPORT.md](docs/phases/PHASE39_IMPLEMENTATION_REPORT.md). |
-| **M0** | **Audit, Bandwidth Probe, Benchmark Fix & `./hydroxl` CLI Foundation** | ✅ Implemented + Hardware-Validated (`b379445`) | SpareCore (Apache 2.0) & `llama.cpp` (`47c786924`, MIT) audit, portable `MemoryBandwidthBench` (`275.85 GB/s` Triad on M5 Pro), fixed `--gpu-layers` routing bug in legacy `benchmark llm`, normalized baseline (`76.76 tok/s`), `./hydroxl` launcher + `.hydroxl/config.toml` ([M0_AUDIT_AND_BASELINE.md](docs/phases/M0_AUDIT_AND_BASELINE.md)). |
-| **M1** | **Concurrent Metal Encoder, Zero-Alloc Plan & Interactive Chat CLI** | ✅ Implemented + Hardware-Validated (`f82c680`) | Pre-resolved `ResolvedMatvecPlan`, `MTLResourceStorageModePrivate` scratch/KV, `MTLDispatchTypeConcurrent` + `MTLBarrierScopeBuffers` (`77.96 tok/s`, `+1.56%`), full interactive `./hydroxl chat` & slash commands ([M1_M2_RESULTS_REPORT.md](docs/phases/M1_M2_RESULTS_REPORT.md)). |
+| 32 | Final cross-validation, UTF-8 streaming stabilization, OS RSS telemetry & release | ✅ Implemented | Streaming UTF-8 codepoint buffer, single-line nested loop parser, selective 1-engine fast paths, anti-majority-vote fusion, 136/136 tests (`test_p32_release_validation`), [docs/history/PHASE_32_FINAL_ENGINEERING_REPORT.md](docs/history/PHASE_32_FINAL_ENGINEERING_REPORT.md). |
+| 33 | Response quality, generation budgets, prompt isolation & optional Colibri verification | Implemented + Build-tested + Runtime-tested | Central `GenerationBudget` task profiles, versioned `PromptRegistry` (`<data>` delimiting & control-token sanitization), optional `ColibriVerifier` abstention/relevance gate, evidence-driven fusion, constrained Python + semantic eval (`test_p33_response_quality`), 137/137 tests, [docs/history/PHASE_33_EVALUATION_REPORT.md](docs/history/PHASE_33_EVALUATION_REPORT.md). |
+| 34 | Model compatibility registry, GGUF preflight validation & `model` CLI | Implemented + Build-tested + Runtime-tested | 4-level `CapabilityRegistry` (`recognized`, `loadable`, `generates-correctly`, `performance-validated`), header-only `ModelValidator` preflight before allocation, 24 `(arch × quant)` smoke generation pairs, drift-checked [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md), `adaptive-gpu model info|validate|matrix`, 138/138 tests (`test_p34_model_compat`), [docs/history/PHASE_34_REPORT.md](docs/history/PHASE_34_REPORT.md). |
+| 35 / 35A | HydroXL native engine optimization, memory budget enforcement & runtime correctness audit | Implemented + Build-tested + Runtime-tested | Non-final prefill LM-head elimination (**3.09x faster TTFT**), multi-threaded attention `matvec` (**2.68x faster decode**), post-upload CPU weight release (`-1.89 GB`), pre-allocation memory budget gate, off-topic `GQA 7:1` & unsubstantiated benchmark claim rejection, `VerificationLevel` (`ANALYZED`, `CROSS_ENGINE_VALIDATED`, `TEST_VERIFIED`, `BENCHMARK_VERIFIED`), 139/139 tests (`test_p35_runtime_audit`), [docs/history/PHASE_33_34_35_FINALIZATION_REPORT.md](docs/history/PHASE_33_34_35_FINALIZATION_REPORT.md), [docs/history/PHASE_35_RUNTIME_AUDIT_REPORT.md](docs/history/PHASE_35_RUNTIME_AUDIT_REPORT.md). |
+| **36** | **Universal GPU Ecosystem & Intelligent Backend Orchestration (`0.36.0`)** | ✅ Implemented + Hardware-Validated (Apple Metal) | `MetalDetector`, `MetalBackend` (`GPUBackend`), `MetalTensorOps`, `HydroXLMetalEngineAdapter`, `GGML_METAL` integration, runtime registration/health/unregistration, vendor-neutral selection scoring + `PerfProfile`, `MultiGpuPlanner` (`SingleGpu`/`MultiGpuLayerSplit`/`CpuGpuHybrid`), collaborative `HardwareBackend::METAL`, CLI `devices`/`backends`/`backend info\|test`/`benchmark metal`, 141/141 CTest targets (`test_p36_universal_gpu_ecosystem`, `test_p36_metal_backend`), [docs/history/PHASE_36_REPORT.md](docs/history/PHASE_36_REPORT.md). |
+| **37** | **Large-Model Execution, Qwen 30B-A3B Validation & 744B Scalability** | ✅ Implemented + Hardware-Validated (Apple M5 Pro 24 GiB) | `qwen3` / `qwen3moe` (`128` experts top-8, QK-Norm, `head_dim != n_embd/n_heads`), `IQ4_XS` / `IQ4_NL` decoders + MSL kernels, zero-copy `MAP_SHARED` GGUF `mmap` (`MmapRegion` / `QuantTensorView`), FP16 GPU KV cache, single-`MTLCommandBuffer` encode, XNU reclaimable RAM fix, **real `Qwen3-30B-A3B-IQ4_XS.gguf` (`15.33 GiB`)** execution (`49.01 tok/s` decode, `0.0 MiB` swap delta), distributed 744B scalability design, 142/142 CTest targets (`test_p37_qwen3_moe_and_scalability`), [docs/history/PHASE_37_COMPLETION_REPORT.md](docs/history/PHASE_37_COMPLETION_REPORT.md). |
+| **38** | **Native Metal Performance Optimization, Execution Transparency & Developer Ecosystem** | ✅ Implemented + Hardware-Validated (Apple M5 Pro 24 GiB) | `TILE_T=8` batched prefill & expert-grouped MoE (**`13.7x` prefill speedup: `9.06` → `124.17 ± 5.94 tok/s`**), parallel 3-dispatch MoE decode + GPU `argmax_f32` (**`+14.3%` decode: `47.99` → `54.83 ± 0.36 tok/s`**), sliding `384 MiB`-overlap `newBufferWithBytesNoCopy`, `MTLCommandBuffer` GPU hardware timestamps (`--trace-ops`, `--telemetry-json`), `MemoryTelemetry` (`mincore()` + pressure adaptation), `llama_synchronize(ctx_)` timing fix, additive C99/C++17 SDKs, 143/143 CTest targets (`test_p38_metal_audit_perf_and_sdk`), [docs/history/PHASE_38_COMPLETION_REPORT.md](docs/history/PHASE_38_COMPLETION_REPORT.md), [docs/history/METAL_EXECUTION_AUDIT.md](docs/history/METAL_EXECUTION_AUDIT.md), [docs/history/PHASE_38_DEVELOPER_GUIDE.md](docs/history/PHASE_38_DEVELOPER_GUIDE.md). |
+| **39 / 39.1** | **Performance Intelligence & Numerical Correctness Parity** | ✅ Implemented + Hardware-Validated | `KernelSelector`, `ParallelPool`, NEON+DotProd & AVX2+FMA quantized kernels, `simdgroup_matrix` `64×32` MMA, `HydroXLDebugTrace`, reference parity suite (`test_p39_perf_intelligence`, `test_p39_1_inference_correctness`), [docs/history/PHASE39_IMPLEMENTATION_REPORT.md](docs/history/PHASE39_IMPLEMENTATION_REPORT.md). |
+| **M0** | **Audit, Bandwidth Probe, Benchmark Fix & `./hydroxl` CLI Foundation** | ✅ Implemented + Hardware-Validated (`b379445`) | SpareCore (Apache 2.0) & `llama.cpp` (`47c786924`, MIT) audit, portable `MemoryBandwidthBench` (`275.85 GB/s` Triad on M5 Pro), fixed `--gpu-layers` routing bug in legacy `benchmark llm`, normalized baseline (`76.76 tok/s`), `./hydroxl` launcher + `.hydroxl/config.toml` ([M0_AUDIT_AND_BASELINE.md](docs/history/M0_AUDIT_AND_BASELINE.md)). |
+| **M1** | **Concurrent Metal Encoder, Zero-Alloc Plan & Interactive Chat CLI** | ✅ Implemented + Hardware-Validated (`f82c680`) | Pre-resolved `ResolvedMatvecPlan`, `MTLResourceStorageModePrivate` scratch/KV, `MTLDispatchTypeConcurrent` + `MTLBarrierScopeBuffers` (`77.96 tok/s`, `+1.56%`), full interactive `./hydroxl chat` & slash commands ([M1_M2_RESULTS_REPORT.md](docs/history/M1_M2_RESULTS_REPORT.md)). |
 | **M2** | **Specialized Quantized Metal Kernels & Parity Suite** | ✅ Implemented + Hardware-Validated (`d35f4c6`) | Alignment-safe (`packed_uchar4`/`packed_char4`) multi-block kernels, IQ4_XS MoE 2-blk (`gate+up`, `down`), fused QKV experiments, `test_hydroxl_cli` & `test_m1_m2_metal_kernels` (`80.91 tok/s`, `+5.41%` vs M0, `147/147` tests ON & OFF). |
-| **M2.5** | **90+ tok/s Metal Engine, FlashDecoding GQA & Conversational Intelligence** | ✅ Implemented + Hardware-Validated (`06af2ac`, `470c692`, `0326537`, `bf6c48a`) | Env-toggle ordering fix, `commandBufferWithUnretainedReferences` + 2-CB early-commit pipelining (`SPLIT_LAYER=6`), 2-stage parallel `argmax_f32`, Split-K `F32` router (`64 TGs`), Split-K `Q8_0` (`256 TGs`), `NSG=2` `Q5_K`/`Q6_K`/`IQ4_XS`, concurrent specialized Q/K/V (`M2_FQKV=0`), OS-first `MemoryTelemetry`, `releaseUploadedF32Weights()` (`-42.12 MiB` footprint), **GQA-grouped Split-KV FlashDecoding**, **GPU repeat-penalty & exact logit candidate filtering (`GpuSampleFilter`)**, **exact `decode_steps` throughput tracking**, and **universal multi-model conversational intelligence (`ModelChatAdapter`, `ReasoningStreamParser`, `ConversationManager`, opt-in KV-prefix reuse)**. Verified 5-run medians: **`100.97 tok/s` (256-tok)** and **`95.37 tok/s` (1024-tok)** (`NORMAL` pressure, `0 MiB` swap) ([M2_5_90PLUS_THROUGHPUT_REPORT.md](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md), [M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md](docs/phases/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md), [M2_5_MEMORY_PRESSURE_AUDIT.md](docs/phases/M2_5_MEMORY_PRESSURE_AUDIT.md)). |
-| **M18–M19** | **Expert cache with reading ahead** | ✅ Implemented + Hardware-Validated (`638dbd5`, `7f3d440`) | Mixture-of-experts models larger than memory, with a bounded cache and identical results ([docs/EXPERT_CACHE.md](docs/EXPERT_CACHE.md)). |
+| **M2.5** | **90+ tok/s Metal Engine, FlashDecoding GQA & Conversational Intelligence** | ✅ Implemented + Hardware-Validated (`06af2ac`, `470c692`, `0326537`, `bf6c48a`) | Env-toggle ordering fix, `commandBufferWithUnretainedReferences` + 2-CB early-commit pipelining (`SPLIT_LAYER=6`), 2-stage parallel `argmax_f32`, Split-K `F32` router (`64 TGs`), Split-K `Q8_0` (`256 TGs`), `NSG=2` `Q5_K`/`Q6_K`/`IQ4_XS`, concurrent specialized Q/K/V (`M2_FQKV=0`), OS-first `MemoryTelemetry`, `releaseUploadedF32Weights()` (`-42.12 MiB` footprint), **GQA-grouped Split-KV FlashDecoding**, **GPU repeat-penalty & exact logit candidate filtering (`GpuSampleFilter`)**, **exact `decode_steps` throughput tracking**, and **universal multi-model conversational intelligence (`ModelChatAdapter`, `ReasoningStreamParser`, `ConversationManager`, opt-in KV-prefix reuse)**. Verified 5-run medians: **`100.97 tok/s` (256-tok)** and **`95.37 tok/s` (1024-tok)** (`NORMAL` pressure, `0 MiB` swap) ([M2_5_90PLUS_THROUGHPUT_REPORT.md](docs/history/M2_5_90PLUS_THROUGHPUT_REPORT.md), [M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md](docs/history/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md), [M2_5_MEMORY_PRESSURE_AUDIT.md](docs/history/M2_5_MEMORY_PRESSURE_AUDIT.md)). |
+| **M18–M19** | **Expert cache with reading ahead** | ✅ Implemented + Hardware-Validated (`638dbd5`, `7f3d440`) | Mixture-of-experts models larger than memory, with a bounded cache and identical results ([docs/design/EXPERT_CACHE.md](docs/design/EXPERT_CACHE.md)). |
 | **M20–M21** | **Qwen3-Next on Metal, faster kernels** | ✅ Implemented + Hardware-Validated (`aeed2a5`, `31fe261`) | Recurrence, gated attention, routers and experts on the GPU, sharing memory with the cache. |
-| **M22** | **Measured choice of backend, recovery after GPU errors** | ✅ Implemented + Hardware-Validated (`4ad9cd1`) | `--backend auto` ([docs/SCHEDULING.md](docs/SCHEDULING.md)). |
-| **M23** | **Checking guessed tokens (`--speculate`)** | ✅ Implemented + Hardware-Validated (`85947cc`) | Helps with edited text on the CPU; no gain for the 80B model ([docs/SPECULATION.md](docs/SPECULATION.md)). |
-| **M24** | **Hardening, targets, matrix units** | ✅ Implemented + Hardware-Validated (`f1832f3`) | `bench --standard`, `--report`, `--check`; prompts about ten times as fast on M5 GPUs ([docs/MATRIX_UNITS.md](docs/MATRIX_UNITS.md)). |
-| **After M24** | **Faster decoding and prompts on Metal** | ✅ Implemented + Hardware-Validated (`f4c1fbd` to `028e7bc`) | One attention pass per layer, next token queued early, weights unpacked once for long prompts, Llama 3.1+ on Metal, Qwen3-Next prompts on the matrix units. Qwen3-30B-A3B decodes at `117 tok/s` ([docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md)). |
+| **M22** | **Measured choice of backend, recovery after GPU errors** | ✅ Implemented + Hardware-Validated (`4ad9cd1`) | `--backend auto` ([docs/design/SCHEDULING.md](docs/design/SCHEDULING.md)). |
+| **M23** | **Checking guessed tokens (`--speculate`)** | ✅ Implemented + Hardware-Validated (`85947cc`) | Helps with edited text on the CPU; no gain for the 80B model ([docs/design/SPECULATION.md](docs/design/SPECULATION.md)). |
+| **M24** | **Hardening, targets, matrix units** | ✅ Implemented + Hardware-Validated (`f1832f3`) | `bench --standard`, `--report`, `--check`; prompts about ten times as fast on M5 GPUs ([docs/design/MATRIX_UNITS.md](docs/design/MATRIX_UNITS.md)). |
+| **After M24** | **Faster decoding and prompts on Metal** | ✅ Implemented + Hardware-Validated (`f4c1fbd` to `028e7bc`) | One attention pass per layer, next token queued early, weights unpacked once for long prompts, Llama 3.1+ on Metal, Qwen3-Next prompts on the matrix units. Qwen3-30B-A3B decodes at `117 tok/s` ([docs/benchmarks/MODEL_PERFORMANCE.md](docs/benchmarks/MODEL_PERFORMANCE.md)). |
 
 ---
 
@@ -303,7 +303,7 @@ Installs `include/heteroaccel/heteroaccel.h`, `include/heteroaccel/HeteroAccel.h
 
 ## 💻 Native `./hydroxl` CLI & SDK Examples
 
-Full command and slash-command reference: [docs/CLI.md](docs/CLI.md).
+Full command and slash-command reference: [docs/reference/CLI.md](docs/reference/CLI.md).
 
 ```bash
 ./hydroxl                                                    # Choose an installed model and chat (default)
@@ -325,7 +325,7 @@ Full command and slash-command reference: [docs/CLI.md](docs/CLI.md).
 ./hydroxl calc "387218647 * 23324"                           # Exact calculator, also used by the chat
 ./hydroxl memory                                             # Process RSS, footprint, wired, OS pressure
 ./hydroxl diagnostics                                        # Full runtime diagnostics
-./hydroxl update --check                                     # Show available updates (see docs/RELEASING.md)
+./hydroxl update --check                                     # Show available updates (see docs/development/RELEASING.md)
 ./hydroxl update                                             # Update; undo with: ./hydroxl update --rollback
 ```
 
@@ -409,7 +409,7 @@ $exe = ".\build\Release\adaptive-gpu.exe"
 
 ### Public C SDK Example (`ha_infer`, `ha_collaborate` & Phase 38 Extended Telemetry APIs)
 
-Full C99 and C++17 reference documentation for the additive Phase 38 APIs is in [docs/PHASE_38_DEVELOPER_GUIDE.md](docs/PHASE_38_DEVELOPER_GUIDE.md), with runnable binaries compiled as `c_example` and `cpp_example`.
+Full C99 and C++17 reference documentation for the additive Phase 38 APIs is in [docs/history/PHASE_38_DEVELOPER_GUIDE.md](docs/history/PHASE_38_DEVELOPER_GUIDE.md), with runnable binaries compiled as `c_example` and `cpp_example`.
 
 ```c
 #include <heteroaccel/heteroaccel.h>
@@ -496,7 +496,7 @@ int main() {
 
 ## 🧭 Automatic Backend Selection & Fallback
 
-This is the selection of the SDK and `adaptive-gpu`. `./hydroxl --backend auto` chooses among HydroXL's own backends from measured speeds and never falls back to another engine: [docs/SCHEDULING.md](docs/SCHEDULING.md).
+This is the selection of the SDK and `adaptive-gpu`. `./hydroxl --backend auto` chooses among HydroXL's own backends from measured speeds and never falls back to another engine: [docs/design/SCHEDULING.md](docs/design/SCHEDULING.md).
 
 ```mermaid
 flowchart TD
@@ -532,7 +532,7 @@ flowchart TD
 
 ## 📊 Performance & Reproducible Benchmarks
 
-Detailed methodology and all preserved JSON reports are indexed in [docs/benchmarks/README.md](docs/benchmarks/README.md) and [docs/BENCHMARKING.md](docs/BENCHMARKING.md).
+Detailed methodology and all preserved JSON reports are indexed in [docs/benchmarks/README.md](docs/benchmarks/README.md) and [docs/guides/BENCHMARKING.md](docs/guides/BENCHMARKING.md).
 
 ### 1. HydroXL M2.5 — Verified 90+ tok/s Milestone
 
@@ -599,7 +599,7 @@ Observed interactive decode throughput:
 - **Model-family-aware conversation formatting** across 6 families (`chatml`/Qwen, `llama3`, `mistral`, `gemma`, `deepseek`, `phi3`) plus `raw` fallback and control-token sanitization.
 - **Reasoning token parsing and suppression** (`ReasoningStreamParser` supporting `<think>`, `[THINK]`, `<thought>`, and `<|thought|>` safely across streaming chunk boundaries).
 - **Clean answer-only conversation history** (`ConversationManager` strips residual reasoning tags before storing assistant replies).
-- **Answers without a length limit, and an honest reason when one is cut off** (repeated passages are left out, loops are recovered from or named; see [docs/RESPONSE_COMPLETION.md](docs/RESPONSE_COMPLETION.md)).
+- **Answers without a length limit, and an honest reason when one is cut off** (repeated passages are left out, loops are recovered from or named; see [docs/design/RESPONSE_COMPLETION.md](docs/design/RESPONSE_COMPLETION.md)).
 - **Multi-turn context management and rolling summaries** (opt-in `reuse_kv_prefix` incremental prefill plus token-budgeted deterministic rolling digests when older turns are trimmed).
 - **Interactive chat commands** (`/think`, `/mode`, `/system`, `/reset`, `/clear`, `/history`, `/save`, `/load`, `/bench`, `/info`, `/status`, `/models`, `/model`, `/backend`).
 - **Separation of interactive vs. benchmark config** (`.hydroxl/config.toml` keeps `[runtime]` configured for chat — `chat_mode="auto"`, `temperature=0.6`, `top_p=0.9`, `top_k=20`, `repeat_penalty=1.05`, `max_tokens="unlimited"` — while `[benchmark]` remains strictly greedy/raw).
@@ -627,7 +627,7 @@ Observed interactive decode throughput:
 
 ### 2. M18–M24: models larger than memory, and faster prompts
 
-Apple M5 Pro, 24 GiB, `n_ctx=2048`, greedy. All runs at `NORMAL` pressure without swap. Details and limits: [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md).
+Apple M5 Pro, 24 GiB, `n_ctx=2048`, greedy. All runs at `NORMAL` pressure without swap. Details and limits: [docs/benchmarks/MODEL_PERFORMANCE.md](docs/benchmarks/MODEL_PERFORMANCE.md).
 
 | Model | Test | Before | Now |
 |---|---|---:|---:|
@@ -663,7 +663,7 @@ figure for it: the model does not fit into GPU memory, and **loading it with lla
 
 The benchmark repeats the same random tokens, so much of what the 80B model needs is already in memory. With real text a prompt of 1,024 tokens ran at 357 tok/s right after starting and at 416 to 480 later.
 
-Small models against llama.cpp (five files from 0.6B to 3B): on the GPU prompts `1.04–1.99×`, decoding `1.06–1.28×`; on the CPU prompts `1.00–1.75×`, decoding `1.02–1.11×`, except Qwen3 0.6B `Q8_0`, where llama.cpp is ahead for 32-token prompts (`0.78×`) and decoding (`0.94×`). [All figures](docs/MODEL_PERFORMANCE.md#small-models).
+Small models against llama.cpp (five files from 0.6B to 3B): on the GPU prompts `1.04–1.99×`, decoding `1.06–1.28×`; on the CPU prompts `1.00–1.75×`, decoding `1.02–1.11×`, except Qwen3 0.6B `Q8_0`, where llama.cpp is ahead for 32-token prompts (`0.78×`) and decoding (`0.94×`). [All figures](docs/benchmarks/MODEL_PERFORMANCE.md#small-models).
 
 <details>
 <summary>Qwen3-Coder-Next 80B on the CPU before M18</summary>
@@ -718,9 +718,9 @@ Measured on **Apple M5 Pro (`arm64`, 24.00 GiB Unified Memory, macOS 26.5.1)** w
 
 ### Historical Phase 20 & Phase 22 Charts
 
-<img src="docs/perf-cpu-vs-vulkan.svg" alt="Bar chart: HydroXL CPU versus HydroXL Vulkan" width="100%">
+<img src="docs/history/perf-cpu-vs-vulkan.svg" alt="Bar chart: HydroXL CPU versus HydroXL Vulkan" width="100%">
 
-<img src="docs/phase20-before-after.svg" alt="Before and after charts for cold load, generation throughput, time to first token and peak RSS" width="100%">
+<img src="docs/history/phase20-before-after.svg" alt="Before and after charts for cold load, generation throughput, time to first token and peak RSS" width="100%">
 
 ---
 
@@ -746,19 +746,19 @@ ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|
 - **Phase 29 (`test_p29_*`)**: End-to-end performance regression gates, multi-threaded `matvec` numerical equivalence, and real-model greedy token equivalence between HydroXL and `llama.cpp`.
 - **Phase 31 (`test_p31_*`)**: `ColibriEngine` structural & complexity analysis, `WorkloadPartitioner` DAG construction, `CollaborativeResourceManager` contention avoidance, `ResultFusionEngine` synthesis, and `CollaborativeExecutionOrchestrator` end-to-end tests.
 - **Phase 32 (`test_p32_release_validation`)**: 20-case UTF-8 & split-multibyte BPE streaming validation, 12-scenario engine-selection & hardware-scheduling matrix, HydroXL Vulkan quantization capability gates, 11 `ResultFusionEngine` edge cases (including 2-vs-1 anti-majority-voting structural precedence), OS RSS telemetry & 5x repeated execution stability, and live 151,936-vocab Qwen2.5 multilingual streaming.
-- **Phase 33 (`test_p33_response_quality`)**: `GenerationBudget` task profiles & clamping, versioned `PromptRegistry` (`<data>` delimiting & control-token sanitization), 4-thread request isolation, `HydroXLTokenizer` special/EOG handling, optional `ColibriVerifier` abstention/relevance gate, evidence-driven fusion (no fabricated corroboration + preserved disagreements), negative controls (`max_tokens`, `cancel`, `time_budget`), plus optional live 3-backend semantic + constrained Python evaluation (`docs/PHASE_33_EVALUATION_REPORT.md`).
-- **Phase 34 (`test_p34_model_compat`)**: `CapabilityRegistry` <-> `HydroXLTypes` / `OrchestratorInit` consistency & evidence existence check, golden + 13 negative header-only `ModelValidator` preflight tests, 24 `(architecture × quantization)` smoke generation pairs (`F32`, `F16`, `Q4_0`, `Q8_0`), tokenizer/chat-template checks, `docs/COMPATIBILITY_MATRIX.md` drift guard, and JSON schema verification (`docs/PHASE_34_REPORT.md`).
-- **Phase 35 (`test_p35_runtime_audit`)**: 82 checks validating HydroXL prefill LM-head elimination, multi-threaded attention `matvec`, post-upload CPU weight release, prefill cancellation, pre-allocation memory budget gating, off-topic/claim-suppression guards, and `VerificationLevel` provenance (`docs/PHASE_35_RUNTIME_AUDIT_REPORT.md`).
-- **Phase 36 (`test_p36_universal_gpu_ecosystem`, `test_p36_metal_backend`)**: Runtime backend registration/health/unregistration, `supports_ops`, simulated multi-vendor device enumeration (CUDA + Metal + AMD/Intel Vulkan), vendor-neutral unified-memory vs PCIe selection & `PerfProfile` history, driver-missing/init-failure CPU fallback, `MultiGpuPlanner` (`SingleGpu`, `MultiGpuLayerSplit`, `CpuGpuHybrid`, `planHeterogeneousTasks`), collaborative `HardwareBackend::METAL` routing, live Apple Metal compute kernels (`vector_add`, `matvec`, `rmsnorm`, `elemwise`, `softmax`), `HydroXLMetalEngineAdapter` greedy token parity vs CPU, and `GGML_METAL` offloading ([docs/PHASE_36_REPORT.md](docs/PHASE_36_REPORT.md)).
-- **Phase 37 (`test_p37_qwen3_moe_and_scalability`)**: Exact `IQ4_NL` / `IQ4_XS` dequantization & `dot_quant_row` vs `libggml` (`< 1e-6` diff), `qwen3` / `qwen3moe` GGUF validation + RAM preflight rejection, top-k MoE routing isolation, 3-engine synthetic `Qwen3-MoE IQ4_XS` logit/token parity (`hydroxl_cpu` vs `hydroxl_metal` vs `llama.cpp`), `head_dim=128` FP16/F32 KV cache, and orchestrator Metal fallback ([docs/PHASE_37_COMPLETION_REPORT.md](docs/PHASE_37_COMPLETION_REPORT.md)).
-- **Phase 38 (`test_p38_metal_audit_perf_and_sdk`)**: Cross-platform `MemoryTelemetry` & `mincore()` mmap page residency, simulated `NORMAL`/`WARNING`/`CRITICAL` memory-pressure degradation, honest `<128 MiB` hybrid CPU-fallback audit vs zero-fallback quantized-mmap Metal execution, `forwardBatchGpu` (`TILE_T=8` batched prefill & GPU `argmax`) vs `forwardTokenGpu` logit parity, `llama_synchronize(ctx_)` timing telemetry, and additive C99 / C++17 developer SDK coverage ([docs/PHASE_38_COMPLETION_REPORT.md](docs/PHASE_38_COMPLETION_REPORT.md)).
+- **Phase 33 (`test_p33_response_quality`)**: `GenerationBudget` task profiles & clamping, versioned `PromptRegistry` (`<data>` delimiting & control-token sanitization), 4-thread request isolation, `HydroXLTokenizer` special/EOG handling, optional `ColibriVerifier` abstention/relevance gate, evidence-driven fusion (no fabricated corroboration + preserved disagreements), negative controls (`max_tokens`, `cancel`, `time_budget`), plus optional live 3-backend semantic + constrained Python evaluation (`docs/history/PHASE_33_EVALUATION_REPORT.md`).
+- **Phase 34 (`test_p34_model_compat`)**: `CapabilityRegistry` <-> `HydroXLTypes` / `OrchestratorInit` consistency & evidence existence check, golden + 13 negative header-only `ModelValidator` preflight tests, 24 `(architecture × quantization)` smoke generation pairs (`F32`, `F16`, `Q4_0`, `Q8_0`), tokenizer/chat-template checks, `docs/COMPATIBILITY_MATRIX.md` drift guard, and JSON schema verification (`docs/history/PHASE_34_REPORT.md`).
+- **Phase 35 (`test_p35_runtime_audit`)**: 82 checks validating HydroXL prefill LM-head elimination, multi-threaded attention `matvec`, post-upload CPU weight release, prefill cancellation, pre-allocation memory budget gating, off-topic/claim-suppression guards, and `VerificationLevel` provenance (`docs/history/PHASE_35_RUNTIME_AUDIT_REPORT.md`).
+- **Phase 36 (`test_p36_universal_gpu_ecosystem`, `test_p36_metal_backend`)**: Runtime backend registration/health/unregistration, `supports_ops`, simulated multi-vendor device enumeration (CUDA + Metal + AMD/Intel Vulkan), vendor-neutral unified-memory vs PCIe selection & `PerfProfile` history, driver-missing/init-failure CPU fallback, `MultiGpuPlanner` (`SingleGpu`, `MultiGpuLayerSplit`, `CpuGpuHybrid`, `planHeterogeneousTasks`), collaborative `HardwareBackend::METAL` routing, live Apple Metal compute kernels (`vector_add`, `matvec`, `rmsnorm`, `elemwise`, `softmax`), `HydroXLMetalEngineAdapter` greedy token parity vs CPU, and `GGML_METAL` offloading ([docs/history/PHASE_36_REPORT.md](docs/history/PHASE_36_REPORT.md)).
+- **Phase 37 (`test_p37_qwen3_moe_and_scalability`)**: Exact `IQ4_NL` / `IQ4_XS` dequantization & `dot_quant_row` vs `libggml` (`< 1e-6` diff), `qwen3` / `qwen3moe` GGUF validation + RAM preflight rejection, top-k MoE routing isolation, 3-engine synthetic `Qwen3-MoE IQ4_XS` logit/token parity (`hydroxl_cpu` vs `hydroxl_metal` vs `llama.cpp`), `head_dim=128` FP16/F32 KV cache, and orchestrator Metal fallback ([docs/history/PHASE_37_COMPLETION_REPORT.md](docs/history/PHASE_37_COMPLETION_REPORT.md)).
+- **Phase 38 (`test_p38_metal_audit_perf_and_sdk`)**: Cross-platform `MemoryTelemetry` & `mincore()` mmap page residency, simulated `NORMAL`/`WARNING`/`CRITICAL` memory-pressure degradation, honest `<128 MiB` hybrid CPU-fallback audit vs zero-fallback quantized-mmap Metal execution, `forwardBatchGpu` (`TILE_T=8` batched prefill & GPU `argmax`) vs `forwardTokenGpu` logit parity, `llama_synchronize(ctx_)` timing telemetry, and additive C99 / C++17 developer SDK coverage ([docs/history/PHASE_38_COMPLETION_REPORT.md](docs/history/PHASE_38_COMPLETION_REPORT.md)).
 
 ---
 
 ## ⚠️ Known Limitations & Memory-Pressure Warning
 
 > [!WARNING]
-> **24 GiB Unified Memory Headroom & Pre-Fix Metal OOM Incident:** Running `Qwen3-30B-A3B-IQ4_XS.gguf` (`15.33 GiB` wired by Metal) alongside desktop/browser apps on a 24 GiB Mac leaves limited free memory (`~1.7–2.0 GiB`). A pre-fix M2.5 benchmark session (`06af2ac`, [`.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log`](.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log)) encountered `Metal command buffer error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)` (~10% free, 1,199,117 wired pages, 152,290 compressed pages). While `470c692` fixed the `MemoryTelemetry` false-`CRITICAL` heuristic and released `48.80 MiB` of duplicate CPU F32 weights — and the latest 5-run verification (`20261231_003638`) completed cleanly at `95.87 tok/s` with `NORMAL` pressure and `0.00 MiB` swap delta — **zero swap growth does not guarantee unlimited headroom**, and `kIOGPUCommandBufferCallbackErrorOutOfMemory` under heavy concurrent desktop memory contention remains an open monitoring item. See [M2.5 Memory Pressure Audit](docs/phases/M2_5_MEMORY_PRESSURE_AUDIT.md).
+> **24 GiB Unified Memory Headroom & Pre-Fix Metal OOM Incident:** Running `Qwen3-30B-A3B-IQ4_XS.gguf` (`15.33 GiB` wired by Metal) alongside desktop/browser apps on a 24 GiB Mac leaves limited free memory (`~1.7–2.0 GiB`). A pre-fix M2.5 benchmark session (`06af2ac`, [`.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log`](.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log)) encountered `Metal command buffer error: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)` (~10% free, 1,199,117 wired pages, 152,290 compressed pages). While `470c692` fixed the `MemoryTelemetry` false-`CRITICAL` heuristic and released `48.80 MiB` of duplicate CPU F32 weights — and the latest 5-run verification (`20261231_003638`) completed cleanly at `95.87 tok/s` with `NORMAL` pressure and `0.00 MiB` swap delta — **zero swap growth does not guarantee unlimited headroom**, and `kIOGPUCommandBufferCallbackErrorOutOfMemory` under heavy concurrent desktop memory contention remains an open monitoring item. See [M2.5 Memory Pressure Audit](docs/history/M2_5_MEMORY_PRESSURE_AUDIT.md).
 
 1. **CUDA Physical Hardware Execution Pending**:
    - The CUDA backend (`CudaRuntime`, `CUDAAllocator`, `LlamaCppEngineAdapter`, `GGML_CUDA` CMake integration, and CPU fallback) is `COMPILE-TESTED` (Ubuntu CUDA 12.6 CI) and `SOFTWARE-TESTED` on driver-absence/fallback paths. Because physical validation hosts lack an NVIDIA GPU, physical NVIDIA GPU inference execution remains pending an NVIDIA hardware runner.
@@ -770,7 +770,7 @@ ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|
    - `HydroXLVulkanEngineAdapter` keeps weights resident in Vulkan `DEVICE_LOCAL` buffers and executes `matvec`, `rmsnorm`, and `swiglu` on the GPU, while activations cross the staging boundary per operation and RoPE/causal attention run on the CPU.
 5. **Models larger than memory**:
    - Speed depends on the disk and on how often experts change. Qwen3-Coder-Next 80B on a 24 GiB Mac ranges from 42 to 62 tok/s between prompts. On Metal only Qwen3-Next can keep experts on disk; other mixture-of-experts models larger than memory need `hydroxl_cpu`.
-   - The M18–M24 work and the faster CPU prompts were measured on one Mac. Linux and Windows builds are checked by CI; their speed has not been measured. The new CPU kernels need ARM's I8MM instructions, so Intel and AMD processors keep the older ones ([docs/INTEL_HANDOVER.md](docs/INTEL_HANDOVER.md)).
+   - The M18–M24 work and the faster CPU prompts were measured on one Mac. Linux and Windows builds are checked by CI; their speed has not been measured. The new CPU kernels need ARM's I8MM instructions, so Intel and AMD processors keep the older ones ([docs/development/INTEL_HANDOVER.md](docs/development/INTEL_HANDOVER.md)).
 6. **Single-GPU Selection**:
    - `HardwareDetector::best_gpu()` selects the single physical GPU with the largest dedicated VRAM. Multi-GPU tensor parallelism across multiple discrete GPUs is not implemented.
 
@@ -821,7 +821,7 @@ ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|
 ├── tests/                    160 automated CTest executables (Phases 1–39.1, M0–M24)
 ├── docs/                     Architecture, CLI.md, benchmarks/README.md, phases/M0–M2.5 reports, COMPATIBILITY_MATRIX.md
 ├── LICENSE                   MIT License
-└── Security.md               Security policy and vulnerability reporting
+└── SECURITY.md               Security policy and vulnerability reporting
 ```
 
 ---
@@ -853,7 +853,7 @@ ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|
 1. Build in Release mode and run `ctest --test-dir build -C Release --output-on-failure` to ensure 100% of tests pass with zero skips.
 2. Validate numerical changes against upstream reference implementations (`ggml` for quantization decoders, `llama.cpp` for end-to-end model outputs).
 3. Never claim hardware validation or benchmark numbers that were not measured on real hardware.
-4. Report security issues privately as described in [Security.md](Security.md).
+4. Report security issues privately as described in [SECURITY.md](SECURITY.md).
 
 ## 📄 Licensing & Third-Party Attribution
 
@@ -864,32 +864,32 @@ ctest --test-dir build -R "test_p36|test_p37|test_p38|test_p39|test_hydroxl_cli|
 ## 🔗 Links
 
 - Repository: <https://github.com/Deep455-16/HeteroAccel>
-- **HydroXL CLI Reference:** [docs/CLI.md](docs/CLI.md)
-- **Architecture Overview:** [docs/architecture.md](docs/architecture.md)
+- **HydroXL CLI Reference:** [docs/reference/CLI.md](docs/reference/CLI.md)
+- **Architecture Overview:** [ARCHITECTURE.md](ARCHITECTURE.md)
 - **Benchmark Index & M0–M2.5 Artifacts:** [docs/benchmarks/README.md](docs/benchmarks/README.md)
-- **Performance by Model (before/after, limits):** [docs/MODEL_PERFORMANCE.md](docs/MODEL_PERFORMANCE.md)
-- **M2.5 90+ tok/s Throughput Report (`100.97` / `95.37 tok/s` verified):** [docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md](docs/phases/M2_5_90PLUS_THROUGHPUT_REPORT.md)
-- **M2.5 Conversational Intelligence Report:** [docs/phases/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md](docs/phases/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md)
-- **M2.5 Results Report (`95.87 tok/s` post-memfix baseline):** [docs/phases/M2_5_90TOKS_RESULTS_REPORT.md](docs/phases/M2_5_90TOKS_RESULTS_REPORT.md)
-- **M2.5 Memory Pressure Audit:** [docs/phases/M2_5_MEMORY_PRESSURE_AUDIT.md](docs/phases/M2_5_MEMORY_PRESSURE_AUDIT.md)
-- **M1–M2 Results Report:** [docs/phases/M1_M2_RESULTS_REPORT.md](docs/phases/M1_M2_RESULTS_REPORT.md)
-- **M0 Audit & Normalized Baseline:** [docs/phases/M0_AUDIT_AND_BASELINE.md](docs/phases/M0_AUDIT_AND_BASELINE.md)
-- **Phase 39 Reports:** [docs/phases/PHASE39_IMPLEMENTATION_REPORT.md](docs/phases/PHASE39_IMPLEMENTATION_REPORT.md) | [docs/phases/PHASE39_1_INFERENCE_CORRECTNESS_REPORT.md](docs/phases/PHASE39_1_INFERENCE_CORRECTNESS_REPORT.md)
-- Phase 38 Native Metal Optimization, Execution Transparency & Developer Ecosystem Report: [docs/PHASE_38_COMPLETION_REPORT.md](docs/PHASE_38_COMPLETION_REPORT.md)
-- Phase 38 Metal Execution Transparency Audit: [docs/METAL_EXECUTION_AUDIT.md](docs/METAL_EXECUTION_AUDIT.md)
-- Phase 38 Developer Guide (C99 & C++17 SDKs + CLI Telemetry): [docs/PHASE_38_DEVELOPER_GUIDE.md](docs/PHASE_38_DEVELOPER_GUIDE.md)
-- Phase 37 Large-Model Execution, Qwen3-30B-A3B Validation & 744B Scalability Report: [docs/PHASE_37_COMPLETION_REPORT.md](docs/PHASE_37_COMPLETION_REPORT.md)
-- Phase 36 Universal GPU Ecosystem & Backend Orchestration Report: [docs/PHASE_36_REPORT.md](docs/PHASE_36_REPORT.md)
-- Phases 33–35 Independent Verification & Finalization Report: [docs/PHASE_33_34_35_FINALIZATION_REPORT.md](docs/PHASE_33_34_35_FINALIZATION_REPORT.md)
-- Phase 35 & 35A Runtime Correctness & Performance Audit Report: [docs/PHASE_35_RUNTIME_AUDIT_REPORT.md](docs/PHASE_35_RUNTIME_AUDIT_REPORT.md)
-- Phase 34 Model Compatibility & Capability Registry Report: [docs/PHASE_34_REPORT.md](docs/PHASE_34_REPORT.md)
+- **Performance by Model (before/after, limits):** [docs/benchmarks/MODEL_PERFORMANCE.md](docs/benchmarks/MODEL_PERFORMANCE.md)
+- **M2.5 90+ tok/s Throughput Report (`100.97` / `95.37 tok/s` verified):** [docs/history/M2_5_90PLUS_THROUGHPUT_REPORT.md](docs/history/M2_5_90PLUS_THROUGHPUT_REPORT.md)
+- **M2.5 Conversational Intelligence Report:** [docs/history/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md](docs/history/M2_5_CONVERSATIONAL_INTELLIGENCE_REPORT.md)
+- **M2.5 Results Report (`95.87 tok/s` post-memfix baseline):** [docs/history/M2_5_90TOKS_RESULTS_REPORT.md](docs/history/M2_5_90TOKS_RESULTS_REPORT.md)
+- **M2.5 Memory Pressure Audit:** [docs/history/M2_5_MEMORY_PRESSURE_AUDIT.md](docs/history/M2_5_MEMORY_PRESSURE_AUDIT.md)
+- **M1–M2 Results Report:** [docs/history/M1_M2_RESULTS_REPORT.md](docs/history/M1_M2_RESULTS_REPORT.md)
+- **M0 Audit & Normalized Baseline:** [docs/history/M0_AUDIT_AND_BASELINE.md](docs/history/M0_AUDIT_AND_BASELINE.md)
+- **Phase 39 Reports:** [docs/history/PHASE39_IMPLEMENTATION_REPORT.md](docs/history/PHASE39_IMPLEMENTATION_REPORT.md) | [docs/history/PHASE39_1_INFERENCE_CORRECTNESS_REPORT.md](docs/history/PHASE39_1_INFERENCE_CORRECTNESS_REPORT.md)
+- Phase 38 Native Metal Optimization, Execution Transparency & Developer Ecosystem Report: [docs/history/PHASE_38_COMPLETION_REPORT.md](docs/history/PHASE_38_COMPLETION_REPORT.md)
+- Phase 38 Metal Execution Transparency Audit: [docs/history/METAL_EXECUTION_AUDIT.md](docs/history/METAL_EXECUTION_AUDIT.md)
+- Phase 38 Developer Guide (C99 & C++17 SDKs + CLI Telemetry): [docs/history/PHASE_38_DEVELOPER_GUIDE.md](docs/history/PHASE_38_DEVELOPER_GUIDE.md)
+- Phase 37 Large-Model Execution, Qwen3-30B-A3B Validation & 744B Scalability Report: [docs/history/PHASE_37_COMPLETION_REPORT.md](docs/history/PHASE_37_COMPLETION_REPORT.md)
+- Phase 36 Universal GPU Ecosystem & Backend Orchestration Report: [docs/history/PHASE_36_REPORT.md](docs/history/PHASE_36_REPORT.md)
+- Phases 33–35 Independent Verification & Finalization Report: [docs/history/PHASE_33_34_35_FINALIZATION_REPORT.md](docs/history/PHASE_33_34_35_FINALIZATION_REPORT.md)
+- Phase 35 & 35A Runtime Correctness & Performance Audit Report: [docs/history/PHASE_35_RUNTIME_AUDIT_REPORT.md](docs/history/PHASE_35_RUNTIME_AUDIT_REPORT.md)
+- Phase 34 Model Compatibility & Capability Registry Report: [docs/history/PHASE_34_REPORT.md](docs/history/PHASE_34_REPORT.md)
 - Auto-Generated Compatibility Matrix: [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md)
-- Phase 33 Response Quality & Evaluation Report: [docs/PHASE_33_EVALUATION_REPORT.md](docs/PHASE_33_EVALUATION_REPORT.md)
-- Phase 32 Final Engineering & Release Report: [docs/PHASE_32_FINAL_ENGINEERING_REPORT.md](docs/PHASE_32_FINAL_ENGINEERING_REPORT.md)
-- Supported Models & Quantizations: [docs/SUPPORTED_MODELS_AND_QUANTS.md](docs/SUPPORTED_MODELS_AND_QUANTS.md)
-- Benchmarking Guide: [docs/BENCHMARKING.md](docs/BENCHMARKING.md)
-- Release Validation Report (v0.30.0): [docs/RELEASE_VALIDATION_REPORT.md](docs/RELEASE_VALIDATION_REPORT.md)
-- Security Policy: [Security.md](Security.md)
+- Phase 33 Response Quality & Evaluation Report: [docs/history/PHASE_33_EVALUATION_REPORT.md](docs/history/PHASE_33_EVALUATION_REPORT.md)
+- Phase 32 Final Engineering & Release Report: [docs/history/PHASE_32_FINAL_ENGINEERING_REPORT.md](docs/history/PHASE_32_FINAL_ENGINEERING_REPORT.md)
+- Supported Models & Quantizations: [docs/reference/SUPPORTED_MODELS_AND_QUANTS.md](docs/reference/SUPPORTED_MODELS_AND_QUANTS.md)
+- Benchmarking Guide: [docs/guides/BENCHMARKING.md](docs/guides/BENCHMARKING.md)
+- Release Validation Report (v0.30.0): [docs/history/RELEASE_VALIDATION_REPORT.md](docs/history/RELEASE_VALIDATION_REPORT.md)
+- Security Policy: [SECURITY.md](SECURITY.md)
 
 <div align="center">
 

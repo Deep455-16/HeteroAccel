@@ -6,7 +6,7 @@ This directory preserves machine-readable JSON benchmark evidence for every vali
 
 ## Latest: M18–M24 (1 January 2027) and CPU prompts (2 January 2027)
 
-Current figures, targets and the comparison with llama.cpp are in [MODEL_PERFORMANCE.md](../MODEL_PERFORMANCE.md). Overall speed is all
+Current figures, targets and the comparison with llama.cpp are in [MODEL_PERFORMANCE.md](MODEL_PERFORMANCE.md). Overall speed is all
 tokens divided by all the time.
 
 | Model | Backend | Test | Overall | Per run | Artifact |
@@ -214,4 +214,4 @@ Expect the *new prompts* figure in use. With a repeated prompt the experts it ne
 | [`p29_before_i5-1235U_IrisXe.json`](p29_before_i5-1235U_IrisXe.json) | Historical Phase 29 Windows Intel i5-1235U / Iris Xe baseline |
 | [`p29_after_i5-1235U_IrisXe.json`](p29_after_i5-1235U_IrisXe.json) | Historical Phase 29 Windows Intel i5-1235U / Iris Xe after thread-pool fix |
 
-> **Pre-fix OOM evidence preserved:** [`.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log`](../../.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log) captures an interrupted pre-fix run (stopped after run 2) associated with `kIOGPUCommandBufferCallbackErrorOutOfMemory`. See [M2.5 Memory Pressure Audit](../phases/M2_5_MEMORY_PRESSURE_AUDIT.md).
+> **Pre-fix OOM evidence preserved:** [`.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log`](../../.hydroxl/logs/bench_hydroxl_metal_20261231_002451.log) captures an interrupted pre-fix run (stopped after run 2) associated with `kIOGPUCommandBufferCallbackErrorOutOfMemory`. See [M2.5 Memory Pressure Audit](../history/M2_5_MEMORY_PRESSURE_AUDIT.md).

@@ -604,3 +604,8 @@ if(Python3_Interpreter_FOUND)
             --cli=$<TARGET_FILE:hydroxl-cli> --fixtures=$<TARGET_FILE:test_arch_parity>)
     set_tests_properties(test_hydroxl_select PROPERTIES TIMEOUT 300)
 endif()
+
+# The documents: links lead somewhere, with the right upper and lower case
+if(Python3_Interpreter_FOUND)
+    add_test(NAME test_docs_links COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/docs/test_links.py)
+endif()
