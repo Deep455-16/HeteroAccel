@@ -201,7 +201,7 @@ int runModelSearch(const ParsedCommand& cmd) {
     std::string query;
     for (const auto& p : cmd.positional) query += (query.empty() ? "" : " ") + p;
     if (query.empty()) {
-        std::cerr << "Usage: ./hydroxl models search <words> [--json]\n";
+        std::cerr << "Usage: " HYDROXL_COMMAND " models search <words> [--json]\n";
         return 1;
     }
     try {
@@ -231,7 +231,7 @@ int runModelSearch(const ParsedCommand& cmd) {
             std::cout << std::setw(62) << r["repository"].get<std::string>() + "  " << std::setw(18) << (arch.empty() ? "unknown" : arch)
                       << std::setw(6) << (r["cpu"].get<bool>() ? "yes" : "no") << (r["metal"].get<bool>() ? "yes" : "no") << "\n";
         }
-        std::cout << "\nDetails: ./hydroxl models inspect <repository>\n";
+        std::cout << "\nDetails: " HYDROXL_COMMAND " models inspect <repository>\n";
         return 0;
     } catch (const HubError& e) {
         std::cerr << term::red() << e.what() << term::reset() << "\n";
@@ -305,12 +305,12 @@ int runRepositoryReport(const std::string& repo, bool as_json) {
         if (st_files) std::cout << "  Safetensors  : " << st_files << " file(s), " << term::formatBytes(safetensors) << "; HydroXL has no loader for this format\n";
         if (pt_files) std::cout << "  PyTorch      : " << pt_files << " file(s), " << term::formatBytes(pytorch) << "; HydroXL has no loader for this format\n";
         if (quants.empty()) {
-            std::cout << "  To run it, use a GGUF version (./hydroxl models search \"" << repo.substr(repo.find('/') + 1) << "\") or convert the files with\n"
+            std::cout << "  To run it, use a GGUF version (" HYDROXL_COMMAND " models search \"" << repo.substr(repo.find('/') + 1) << "\") or convert the files with\n"
                       << "  llama.cpp's convert_hf_to_gguf.py.\n";
         }
         std::cout << "\nArchitecture support in this build\n";
         print(status);
-        std::cout << "\nThis is based on metadata. After downloading, check the real file with:\n  ./hydroxl models compatibility <file.gguf>\n";
+        std::cout << "\nThis is based on metadata. After downloading, check the real file with:\n  " HYDROXL_COMMAND " models compatibility <file.gguf>\n";
         return 0;
     } catch (const HubError& e) {
         std::cerr << term::red() << e.what() << term::reset() << "\n";

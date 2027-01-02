@@ -1,6 +1,7 @@
 // A minimal self-updating program: the real update engine with its context taken from
 // the environment instead of the build. Used by test_update.py.
 #include "subprocess.h"
+#include "update_notice.h"
 #include "updater.h"
 
 #include <cstdlib>
@@ -40,6 +41,16 @@ int main(int argc, char** argv) {
     ctx.os          = env("FIXTURE_OS", buildOs());
     ctx.arch        = env("FIXTURE_ARCH", buildArch());
     if (!env("FIXTURE_KEY").empty()) ctx.trusted_keys = {env("FIXTURE_KEY")};
+
+    if (cmd == "notice" && argc > 2) {  // the line in `hydroxl chat`, at the time in argv[2]
+        if (UpdateNotice::turnedOff()) return 0;
+        UpdateNotice notice(ctx, env("FIXTURE_STATE"));
+        notice.start(std::stoll(argv[2]));
+        if (argc > 3) return 0;  // ends while it is still looking
+        notice.wait();
+        std::cout << notice.line() << notice.line();  // it is said once
+        return 0;
+    }
 
     UpdateRequest req;
     for (int i = 2; i < argc; ++i) {

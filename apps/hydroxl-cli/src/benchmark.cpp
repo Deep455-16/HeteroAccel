@@ -205,6 +205,11 @@ std::string expertsJson(const agr::hydroxl::ExpertCacheStats& s) {
     return o.str();
 }
 
+/// For reports: the backend in the settings that the CPU replaced. "" normally.
+std::string missingBackendJson(const HydroXLConfig& cfg) {
+    return cfg.missing_backend.empty() ? "" : "  \"configured_backend_missing\": \"" + term::jsonEscape(cfg.missing_backend) + "\",\n";
+}
+
 /// Settings given on the command line, the rest from the configuration.
 BenchSettings settingsFor(const HydroXLConfig& cfg, const ParsedCommand& cmd, const DiscoveredModel& model) {
     BenchSettings s;
@@ -290,6 +295,7 @@ int runBench(const HydroXLConfig& cfg, const ParsedCommand& cmd, const Installed
              << "{\n"
              << "  \"timestamp\": \"" << tag << "\",\n"
              << "  \"model\": \"" << term::jsonEscape(model_path) << "\",\n"
+             << missingBackendJson(cfg)
              << "  \"prompt\": \"" << term::jsonEscape(new_prompts ? "(a different built-in prompt per run)" : prompt) << "\",\n"
              << "  \"prompt_mode\": \"" << (new_prompts ? "new" : "repeated") << "\",\n"
              << "  \"n_ctx\": " << n_ctx << ",\n"
@@ -304,7 +310,7 @@ int runBench(const HydroXLConfig& cfg, const ParsedCommand& cmd, const Installed
         for (const auto& t : targets) backends += (backends.empty() ? "" : ", ") + backendLabel(t);
         std::cout << "  Selected model   : " << model.name << " (" << describeFile(model.file) << ")\n"
                   << "  File             : " << model_path << "\n"
-                  << "  Backend          : " << backends << "\n"
+                  << "  Backend          : " << backends << (cfg.missing_backend.empty() ? "" : " (" + cfg.missing_backend + " in the settings does not exist here)") << "\n"
                   << "  Context          : " << n_ctx << "\n"
                   << "  Warmup           : " << warmup << "\n"
                   << "  Runs             : " << runs << "\n"
@@ -665,7 +671,7 @@ int runStandardBench(const HydroXLConfig& cfg, const ParsedCommand& cmd, const I
     std::ostringstream json;
     json << std::fixed << std::setprecision(3) << "{\n  \"timestamp\": \"" << tag << "\",\n  \"kind\": \"standard\",\n  \"model_name\": \""
          << term::jsonEscape(name) << "\",\n  \"machine\": \"" << term::jsonEscape(machine) << "\",\n  \"backend\": \"" << backend
-         << "\",\n  \"runs\": " << runs << ",\n  \"tests\": [";
+         << "\",\n" << missingBackendJson(cfg) << "  \"runs\": " << runs << ",\n  \"tests\": [";
     std::ostringstream table;
     table << std::fixed << std::setprecision(1);
     std::mt19937 rng(1);
@@ -879,7 +885,9 @@ int runAllModels(const HydroXLConfig& cfg, const ParsedCommand& cmd) {
         list.push_back(std::move(j));
     }
     // A file name need not be valid UTF-8.
-    const std::string text = json{{"timestamp", tag}, {"kind", "comparison"}, {"machine", machine}, {"models", list}}.dump(2, ' ', false, json::error_handler_t::replace) + "\n";
+    json report = {{"timestamp", tag}, {"kind", "comparison"}, {"machine", machine}, {"backend", backend}, {"models", list}};
+    if (!cfg.missing_backend.empty()) report["configured_backend_missing"] = cfg.missing_backend;
+    const std::string text = report.dump(2, ' ', false, json::error_handler_t::replace) + "\n";
     const fs::path file = out_dir / ("hydroxl_comparison_" + tag + ".json");
     std::ofstream(file) << text;
     const bool written = writeJsonFile(cmd, text);

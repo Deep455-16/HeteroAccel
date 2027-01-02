@@ -463,6 +463,7 @@ agr_add_test(test_hydroxl_cli cli/test_hydroxl_cli.cpp)
 target_sources(test_hydroxl_cli PRIVATE
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/commands.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/config.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/home.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/hub.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/monitor.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/model_library.cpp
@@ -502,6 +503,7 @@ set(HYDROXL_UPDATER_SOURCES
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/subprocess.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/terminal.cpp
     ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/updater.cpp
+    ${CMAKE_SOURCE_DIR}/apps/hydroxl-cli/src/update_notice.cpp
 )
 agr_add_test(test_hydroxl_updater cli/test_hydroxl_updater.cpp)
 target_sources(test_hydroxl_updater PRIVATE ${HYDROXL_UPDATER_SOURCES})
@@ -608,4 +610,12 @@ endif()
 # The documents: links lead somewhere, with the right upper and lower case
 if(Python3_Interpreter_FOUND)
     add_test(NAME test_docs_links COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/docs/test_links.py)
+endif()
+
+# A new installation from its first start: the program as in a package, in a user folder of its own
+if(Python3_Interpreter_FOUND AND TARGET hydroxl-cli-package-test)
+    add_test(NAME test_hydroxl_first_start
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/cli/test_first_start.py
+            --cli=$<TARGET_FILE:hydroxl-cli-package-test> --fixtures=$<TARGET_FILE:test_arch_parity>)
+    set_tests_properties(test_hydroxl_first_start PROPERTIES TIMEOUT 300)
 endif()

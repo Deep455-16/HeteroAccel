@@ -3,6 +3,7 @@
 // against local fixtures. See docs/development/RELEASING.md for the release format and trust model.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <iosfwd>
 #include <string>
@@ -32,6 +33,10 @@ struct UpdateRequest {
 /// Returns a process exit code. Writes only the executable, its ".previous" copy and a
 /// ".hydroxl-update" work directory next to it, plus Git and build state for source checkouts.
 int runUpdater(const UpdateContext& ctx, const UpdateRequest& req, std::istream& in);
+
+/// The newest stable release, or "" if there is none, it cannot be authenticated or anything else goes wrong. Prints
+/// nothing and gives up after a few seconds, or as soon as `cancel` is set.
+std::string latestStableVersion(const UpdateContext& ctx, const std::atomic<bool>& cancel);
 
 /// Operating system and CPU this binary was compiled for ("macos"/"arm64", ...).
 const char* buildOs();

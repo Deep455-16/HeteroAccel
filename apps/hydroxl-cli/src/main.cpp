@@ -1,9 +1,12 @@
 // apps/hydroxl-cli/src/main.cpp
 // Native HydroXL CLI entry point.
 #include "benchmark.h"
+#include "backend_choice.h"
 #include "chat.h"
 #include "commands.h"
 #include "config.h"
+#include "home.h"
+#include "model_library.h"
 #include "monitor.h"
 #include "terminal.h"
 #include "update.h"
@@ -20,6 +23,31 @@
 #include <iostream>
 #include <string>
 #include <vector>
+
+namespace {
+
+/// Before `chat`, `bench` and `models scan`: a first start offers to look for models that are already on this computer,
+/// and so does every start as long as there is none. Only somebody at a terminal is asked.
+void offerSearch(hydroxl_cli::HydroXLConfig& cfg, const hydroxl_cli::ParsedCommand& cmd) {
+    using namespace hydroxl_cli;
+    if (cmd.json || !term::isInteractive()) return;
+    if (cmd.command == "models") {
+        if (!cmd.subcommand.empty() && cmd.subcommand != "scan") return;
+        if (!cmd.positional.empty()) searchForModels(cfg, {{"This folder", absolutePath(cmd.positional[0])}}, "", std::cin, std::cout);
+        else searchForModels(cfg, knownModelPlaces(), downloadsFolder(), std::cin, std::cout);
+        std::cout << "\n";
+        (void)cfg.searchOffered();
+        return;
+    }
+    if ((cmd.command != "chat" && cmd.command != "bench") || !cmd.model.empty() || !cmd.positional.empty() || cmd.report || cmd.check) return;
+    const bool none = modelFiles(cfg).empty();
+    if (!none && !cfg.ask_to_search) return;
+    std::cerr << (none ? "HydroXL has no model yet. " : "") << "Looking for models that are already on this computer.\n";
+    searchForModels(cfg, knownModelPlaces(), downloadsFolder(), std::cin, std::cerr);
+    (void)cfg.searchOffered();
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
 #if defined(_WIN32)
@@ -74,10 +102,22 @@ int main(int argc, char** argv) {
     }
 
     HydroXLConfig cfg;
-    cfg.load(detectRepoRoot());
+#if defined(HYDROXL_PACKAGED)
+    setPackageDefaults(cfg);
+    if (!cfg.load(findRoot(true)) && cmd.command != "update") {
+        std::string error;
+        if (!createSettings(cfg, error)) std::cerr << term::yellow() << error << ". Continuing with the standard settings.\n" << term::reset();
+    }
+#else
+    cfg.load(findRoot(false));
+#endif
     if (cmd.verbose) cfg.verbose = true;
 
     SessionTelemetry tel;
+
+    offerSearch(cfg, cmd);
+    if (cmd.backend.empty() && (cmd.command == "chat" || (cmd.command == "bench" && !cmd.report && !cmd.check && !cmd.all_backends)))
+        replaceMissingBackend(cfg, std::cerr);
 
     if (cmd.command == "chat")        return runChatSession(cfg, cmd, tel);
     if (cmd.command == "bench")       return runBenchCommand(cfg, cmd, tel);

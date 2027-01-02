@@ -3,6 +3,7 @@
 // paths and remote strings cannot be interpreted as commands.
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -24,8 +25,8 @@ enum class Output {
 };
 
 /// Run argv[0] (searched on PATH if it has no separator) and wait.
-/// timeout_seconds <= 0 waits forever.
-ProcessResult runProcess(const std::vector<std::string>& argv, Output mode, int timeout_seconds = 0);
+/// timeout_seconds <= 0 waits forever. Setting `cancel` from another thread ends the program like a timeout.
+ProcessResult runProcess(const std::vector<std::string>& argv, Output mode, int timeout_seconds = 0, const std::atomic<bool>* cancel = nullptr);
 
 /// "curl" or "tar" as a program for runProcess; on Windows the copy shipped with the system.
 std::string systemTool(const char* name);

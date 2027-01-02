@@ -273,7 +273,8 @@ int rollback(const UpdateContext& ctx) {
 enum class Fetch { OK, NOT_FOUND };
 
 /// Fetch a URL with the system curl. Throws with a specific reason on failure.
-Fetch download(const std::string& url, const fs::path& to, uint64_t max_bytes, bool progress) {
+/// With `cancel` it is a lookup in the background: silent, short, and tried once.
+Fetch download(const std::string& url, const fs::path& to, uint64_t max_bytes, bool progress, const std::atomic<bool>* cancel = nullptr) {
     const std::string scheme = url.substr(0, url.find("://"));
     // Releases come over HTTPS only. Loopback HTTP exists for the test suite and never leaves the machine.
     if (scheme != "https" && url.rfind("http://127.0.0.1:", 0) != 0) throw UpdateError("Refusing non-HTTPS update source " + url);
@@ -281,20 +282,21 @@ Fetch download(const std::string& url, const fs::path& to, uint64_t max_bytes, b
     std::vector<std::string> args = {
         systemTool("curl"), "-q",  // ignore ~/.curlrc, which could disable certificate checks
         "--proto", "=" + scheme, "--proto-redir", "=" + scheme, "--location", "--max-redirs", "10",
-        "--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "30",
-        "--retry", "2", "--retry-max-time", "20", "--max-filesize", std::to_string(max_bytes),
+        "--connect-timeout", cancel ? "5" : "15", "--speed-limit", "1024", "--speed-time", "30",
+        "--retry", cancel ? "0" : "2", "--retry-max-time", "20", "--max-filesize", std::to_string(max_bytes),
         "--write-out", "%{http_code}", "--output", to.u8string()};
     if (progress && term::isTty()) args.push_back("--progress-bar");
-    else { args.push_back("--silent"); args.push_back("--show-error"); }
+    else args.push_back("--silent");
+    if (!progress && !cancel) args.push_back("--show-error");
     args.push_back(url);
 
     ProcessResult r;
     for (int attempt = 0; attempt < 2; ++attempt) {
         std::error_code ec;
         fs::remove(to, ec);
-        r = runProcess(args, Output::CAPTURE);
+        r = runProcess(args, Output::CAPTURE, cancel ? 20 : 0, cancel);
         if (!r.started) throw UpdateError("The 'curl' program is required to download updates and was not found.");
-        if (r.exit_code != 18 && r.exit_code != 56) break;  // connection dropped part-way: try once more
+        if (cancel || (r.exit_code != 18 && r.exit_code != 56)) break;  // connection dropped part-way: try once more
     }
     switch (r.exit_code) {
         case 0: break;
@@ -366,13 +368,13 @@ Release parseManifest(const std::string& text, const UpdateContext& ctx) {
 }
 
 /// Download and authenticate a manifest. False when the release does not exist.
-bool fetchRelease(const UpdateContext& ctx, const std::string& url, Release& out) {
+bool fetchRelease(const UpdateContext& ctx, const std::string& url, Release& out, const std::atomic<bool>* cancel = nullptr) {
     TempDir tmp;
     const fs::path manifest = tmp.path / "manifest.json", sig = tmp.path / "manifest.json.sig";
-    if (download(url + "/manifest.json", manifest, kMaxManifestBytes, false) == Fetch::NOT_FOUND) return false;
+    if (download(url + "/manifest.json", manifest, kMaxManifestBytes, false, cancel) == Fetch::NOT_FOUND) return false;
     const std::string text = readFile(manifest);
     if (!ctx.trusted_keys.empty()) {
-        if (download(url + "/manifest.json.sig", sig, 4096, false) == Fetch::NOT_FOUND) {
+        if (download(url + "/manifest.json.sig", sig, 4096, false, cancel) == Fetch::NOT_FOUND) {
             throw UpdateError("This release is not signed. Refusing to install it.");
         }
         const std::string s = trim(readFile(sig));
@@ -458,7 +460,7 @@ int updatePackage(const UpdateContext& ctx, const UpdateRequest& req, std::istre
     if (!r.notes.empty()) std::cout << "\nRelease notes:\n" << r.notes << "\n";
     std::cout << "\n";
     if (req.check) {
-        std::cout << "Run './hydroxl update" << (wanted.empty() ? "" : " --version " + wanted)
+        std::cout << "Run 'hydroxl update" << (wanted.empty() ? "" : " --version " + wanted)
                   << (channel == "nightly" ? " --channel nightly" : "") << "' to install it.\n";
         return 0;
     }
@@ -486,7 +488,7 @@ int updatePackage(const UpdateContext& ctx, const UpdateRequest& req, std::istre
 
     swapIn(exe, fresh, previous, work.path, r.version);
     std::cout << term::green() << "Updated " << ctx.version << " -> " << r.version << "." << term::reset() << "\n"
-              << "Previous version kept at " << previous.u8string() << " (restore with './hydroxl update --rollback').\n";
+              << "Previous version kept at " << previous.u8string() << " (restore with 'hydroxl update --rollback').\n";
     return 0;
 }
 
@@ -678,6 +680,16 @@ int updateSource(const UpdateContext& ctx, const UpdateRequest& req, std::istrea
 }
 
 } // namespace
+
+std::string latestStableVersion(const UpdateContext& ctx, const std::atomic<bool>& cancel) {
+    try {
+        Release r;
+        if (!fetchRelease(ctx, ctx.base_url + "/latest/download", r, &cancel)) return "";
+        return r.channel == "stable" && r.has_asset ? r.version : "";
+    } catch (const std::exception&) {
+        return "";
+    }
+}
 
 const char* buildOs() {
 #if defined(_WIN32)

@@ -112,6 +112,50 @@ std::string formatArray(const std::vector<std::string>& v) {
     return o.str();
 }
 
+/// Sets one value in a settings file and leaves all other lines alone.
+bool setInFile(const fs::path& file, const std::string& section, const std::string& key, const std::string& value, std::string* err_out) {
+    std::vector<std::string> lines;
+    {
+        std::ifstream in(file, std::ios::binary);
+        for (std::string l; std::getline(in, l);) lines.push_back(l);
+    }
+    const std::string end = !lines.empty() && !lines[0].empty() && lines[0].back() == '\r' ? "\r" : "";
+    const std::string line = key + " = " + value + end;
+    size_t at = lines.size();  // where the line goes if the key is not there
+    bool inside = false, done = false;
+    for (size_t i = 0; i < lines.size() && !done; ++i) {
+        const std::string l = trim(stripComment(lines[i]));
+        if (!l.empty() && l.front() == '[' && l.back() == ']') {
+            inside = trim(l.substr(1, l.size() - 2)) == section;
+            if (inside) at = i + 1;
+        } else if (inside && trim(l.substr(0, l.find('='))) == key) {
+            lines[i] = line;
+            done = true;
+        }
+    }
+    if (!done) {
+        if (at == lines.size()) {
+            lines.push_back("[" + section + "]" + end);
+            at = lines.size();
+        }
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(at), line);
+    }
+    std::error_code ec;
+    fs::create_directories(file.parent_path(), ec);
+    const fs::path fresh = file.string() + ".new";
+    {
+        std::ofstream out(fresh, std::ios::binary);
+        for (const auto& l : lines) out << l << "\n";
+        if (!out.flush()) ec = std::make_error_code(std::errc::io_error);
+    }
+    if (!ec) fs::rename(fresh, file, ec);
+    if (!ec) return true;
+    std::error_code ignored;
+    fs::remove(fresh, ignored);
+    if (err_out) *err_out = "Unable to write config file: " + file.string();
+    return false;
+}
+
 } // namespace
 
 std::string detectRepoRoot() {
@@ -153,6 +197,17 @@ bool HydroXLConfig::load(const std::string& root_dir, std::string* err_out) {
         return false;
     }
 
+    read(in);
+    const std::vector<std::string> shared = external_dirs;
+    if (std::ifstream local(fs::path(repo_root) / ".hydroxl" / "local.toml"); local) {
+        external_dirs.clear();
+        read(local);
+        external_dirs.insert(external_dirs.begin(), shared.begin(), shared.end());
+    }
+    return true;
+}
+
+void HydroXLConfig::read(std::istream& in) {
     std::string section;
     std::string line;
     while (std::getline(in, line)) {
@@ -172,6 +227,7 @@ bool HydroXLConfig::load(const std::string& root_dir, std::string* err_out) {
                 if (key == "default_path") default_model = stripQuotes(val);
                 else if (key == "directories") model_dirs = parseStringArray(val);
                 else if (key == "external_directories") external_dirs = parseStringArray(val);
+                else if (key == "ask_to_search") ask_to_search = parseBool(val, false);
             } else if (section == "runtime") {
                 if (key == "default_backend") default_backend = stripQuotes(val);
                 else if (key == "context_length" || key == "max_tokens") {
@@ -207,6 +263,8 @@ bool HydroXLConfig::load(const std::string& root_dir, std::string* err_out) {
                 else if (key == "measured_runs") bench_measured_runs = std::stoi(val);
                 else if (key == "output_dir") bench_output_dir = stripQuotes(val);
                 else if (key == "log_dir") bench_log_dir = stripQuotes(val);
+            } else if (section == "updates") {
+                if (key == "check") update_check = parseBool(val, true);
             } else if (section == "paths") {
                 if (key == "history_dir") history_dir = stripQuotes(val);
                 else if (key == "log_dir") log_dir = stripQuotes(val);
@@ -216,7 +274,25 @@ bool HydroXLConfig::load(const std::string& root_dir, std::string* err_out) {
             // Keep default value on malformed numeric field rather than crashing.
         }
     }
-    return true;
+}
+
+bool HydroXLConfig::addExternalDirs(const std::vector<std::string>& dirs, std::string* err_out) {
+    external_dirs.insert(external_dirs.end(), dirs.begin(), dirs.end());
+#if defined(HYDROXL_PACKAGED)
+    return setInFile(config_path, "model", "external_directories", formatArray(external_dirs), err_out);
+#else
+    const fs::path file = fs::path(repo_root) / ".hydroxl" / "local.toml";
+    HydroXLConfig local;
+    if (std::ifstream in(file); in) local.read(in);
+    local.external_dirs.insert(local.external_dirs.end(), dirs.begin(), dirs.end());
+    return setInFile(file, "model", "external_directories", formatArray(local.external_dirs), err_out);
+#endif
+}
+
+bool HydroXLConfig::searchOffered() {
+    if (!ask_to_search) return true;
+    ask_to_search = false;
+    return setInFile(config_path, "model", "ask_to_search", "false", nullptr);
 }
 
 bool HydroXLConfig::save(std::string* err_out) const {
@@ -232,7 +308,8 @@ bool HydroXLConfig::save(std::string* err_out) const {
         << "[model]\n"
         << "default_path = " << quoted(default_model) << "\n"
         << "directories = " << formatArray(model_dirs) << "\n"
-        << "external_directories = " << formatArray(external_dirs) << "\n\n"
+        << "external_directories = " << formatArray(external_dirs) << "\n"
+        << "ask_to_search = " << (ask_to_search ? "true" : "false") << "\n\n"
         << "[runtime]\n"
         << "default_backend = " << quoted(default_backend) << "\n"
         << "context_length = " << (context_length > 0 ? std::to_string(context_length) : "\"auto\"") << "\n"
@@ -258,6 +335,8 @@ bool HydroXLConfig::save(std::string* err_out) const {
         << "measured_runs = " << bench_measured_runs << "\n"
         << "output_dir = " << quoted(bench_output_dir) << "\n"
         << "log_dir = " << quoted(bench_log_dir) << "\n\n"
+        << "[updates]\n"
+        << "check = " << (update_check ? "true" : "false") << "\n\n"
         << "[paths]\n"
         << "history_dir = " << quoted(history_dir) << "\n"
         << "log_dir = " << quoted(log_dir) << "\n"

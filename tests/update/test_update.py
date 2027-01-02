@@ -17,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -190,6 +191,53 @@ class Package(Base):
         self.run_exe("update", "--yes", "--channel", "nightly")
         self.assertEqual(self.version(), "1.1.0")
 
+    # The line in `hydroxl chat`
+
+    def notice(self, day, *args):
+        start = time.monotonic()
+        out = self.run_exe("notice", str(1_800_000_000 + int(day * 86400)), *args)
+        self.assertLess(time.monotonic() - start, 15)
+        return out.strip()
+
+    def test_notice_of_a_new_version(self):
+        self.env["FIXTURE_STATE"] = str(self.tmp / "cache" / "update_check")
+        self.publish()
+        line = "HydroXL 1.1.0 is available. Run: hydroxl update"
+        self.assertEqual(line, self.notice(0))
+        asked = len(self.server.log)
+        self.assertEqual(["/releases/latest/download/manifest.json"], self.server.log, "only the public manifest is fetched")
+        self.assertEqual(line, self.notice(0.9))
+        self.assertEqual(asked, len(self.server.log), "asked twice within a day")
+        self.assertEqual(line, self.notice(1.1))
+        self.assertEqual(asked + 1, len(self.server.log))
+        self.assertEqual("1.0.0", self.version(), "nothing is installed")
+        self.run_exe("update", "--yes")
+        self.assertEqual("", self.notice(1.2), "the new version is installed now")
+
+    def test_no_notice(self):
+        self.env["FIXTURE_STATE"] = str(self.tmp / "update_check")
+        self.assertEqual("", self.notice(0), "no release at all")
+        self.publish("1.0.0", ARGS.old)
+        self.assertEqual("", self.notice(2), "the same version")
+        self.publish("0.9.0", ARGS.old)
+        self.assertEqual("", self.notice(4), "an older one")
+        self.publish()
+        self.server.files["/releases/latest/download/manifest.json"] = b"<html>"
+        self.assertEqual("", self.notice(6), "nonsense")
+        Path(self.env["FIXTURE_STATE"]).write_text("\x1b[31m not a number")
+        self.server.close()
+        self.assertEqual("", self.notice(8), "no internet")
+        self.assertEqual("", self.notice(8.5))
+
+    def test_notice_can_be_turned_off_and_interrupted(self):
+        self.env["FIXTURE_STATE"] = str(self.tmp / "update_check")
+        self.publish()
+        self.notice(0, "leave at once")
+        self.env["HYDROXL_NO_UPDATE_CHECK"] = "1"
+        self.server.log.clear()
+        self.assertEqual("", self.notice(3))
+        self.assertEqual([], self.server.log)
+
     def test_rollback_without_previous(self):
         self.refuse("--rollback", expect="No previous version")
 
@@ -329,7 +377,7 @@ execute_process(COMMAND git rev-parse --short HEAD WORKING_DIRECTORY ${CMAKE_SOU
     OUTPUT_VARIABLE C OUTPUT_STRIP_TRAILING_WHITESPACE)
 set(A "@CLI@")
 include(CTest)
-add_library(engine STATIC ${A}/crypto.cpp ${A}/subprocess.cpp ${A}/terminal.cpp ${A}/updater.cpp)
+add_library(engine STATIC ${A}/crypto.cpp ${A}/subprocess.cpp ${A}/terminal.cpp ${A}/updater.cpp ${A}/update_notice.cpp)
 target_include_directories(engine PUBLIC ${A} "@JSON@")
 target_link_libraries(engine PUBLIC Threads::Threads)
 foreach(t hydroxl-cli hydroxl-cli-staged)

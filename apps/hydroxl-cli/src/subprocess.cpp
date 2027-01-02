@@ -1,6 +1,7 @@
 // apps/hydroxl-cli/src/subprocess.cpp
 #include "subprocess.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 
@@ -71,7 +72,7 @@ std::wstring resolveProgram(const std::string& name) {
 
 } // namespace
 
-ProcessResult runProcess(const std::vector<std::string>& argv, Output mode, int timeout_seconds) {
+ProcessResult runProcess(const std::vector<std::string>& argv, Output mode, int timeout_seconds, const std::atomic<bool>* cancel) {
     ProcessResult r;
     const std::wstring program = resolveProgram(argv[0]);
     if (program.empty()) return r;
@@ -106,7 +107,15 @@ ProcessResult runProcess(const std::vector<std::string>& argv, Output mode, int 
             while (ReadFile(rd, buf, sizeof(buf), &n, nullptr) && n > 0) r.out.append(buf, n);
         });
     }
-    if (WaitForSingleObject(pi.hProcess, timeout_seconds > 0 ? DWORD(timeout_seconds) * 1000 : INFINITE) == WAIT_TIMEOUT) {
+    const ULONGLONG begin = GetTickCount64();
+    DWORD waited = WAIT_TIMEOUT;
+    for (bool again = true; again && waited == WAIT_TIMEOUT;) {
+        const ULONGLONG limit = timeout_seconds > 0 ? ULONGLONG(timeout_seconds) * 1000 : 0, passed = GetTickCount64() - begin;
+        const DWORD rest = limit == 0 ? INFINITE : static_cast<DWORD>(limit > passed ? limit - passed : 0);
+        waited = WaitForSingleObject(pi.hProcess, cancel ? std::min<DWORD>(rest, 50) : rest);
+        again = cancel && !*cancel && rest > 0;
+    }
+    if (waited == WAIT_TIMEOUT) {
         r.timed_out = true;
         TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, INFINITE);
@@ -131,7 +140,7 @@ std::string currentExecutablePath() {
 
 #else
 
-ProcessResult runProcess(const std::vector<std::string>& argv, Output mode, int timeout_seconds) {
+ProcessResult runProcess(const std::vector<std::string>& argv, Output mode, int timeout_seconds, const std::atomic<bool>* cancel) {
     ProcessResult r;
     std::vector<char*> args;
     for (const auto& a : argv) args.push_back(const_cast<char*>(a.c_str()));
@@ -162,7 +171,7 @@ ProcessResult runProcess(const std::vector<std::string>& argv, Output mode, int 
 
     using clock = std::chrono::steady_clock;
     const auto deadline = clock::now() + std::chrono::seconds(timeout_seconds);
-    auto expired = [&] { return timeout_seconds > 0 && clock::now() >= deadline; };
+    auto expired = [&] { return (timeout_seconds > 0 && clock::now() >= deadline) || (cancel && *cancel); };
     bool open = fds[0] >= 0;
     int status = 0;
     for (;;) {
@@ -178,7 +187,7 @@ ProcessResult runProcess(const std::vector<std::string>& argv, Output mode, int 
                 if (n == 0 || errno != EINTR) open = false;
             }
         }
-        const pid_t w = waitpid(pid, &status, open || timeout_seconds > 0 ? WNOHANG : 0);
+        const pid_t w = waitpid(pid, &status, open || timeout_seconds > 0 || cancel ? WNOHANG : 0);
         if (w == pid) {
             // Collect what is left without waiting on grandchildren that hold the pipe.
             if (fds[0] >= 0) {

@@ -83,7 +83,8 @@ struct DiscoveredModel {
 DiscoveredModel inspectGgufModel(const std::string& path);
 
 /// GGUF models below a folder, sorted. A split model is one entry, its first part.
-std::vector<std::string> modelFilesIn(const std::string& dir);
+/// `levels`: how many folders deep, -1 for all.
+std::vector<std::string> modelFilesIn(const std::string& dir, int levels = -1);
 /// The same for all configured folders, each model once.
 std::vector<std::string> modelFiles(const HydroXLConfig& cfg);
 

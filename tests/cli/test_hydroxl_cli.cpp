@@ -6,6 +6,7 @@
 #include "commands.h"
 #include "hub.h"
 #include "config.h"
+#include "home.h"
 #include "monitor.h"
 #include "model_library.h"
 #include "performance.h"
@@ -14,6 +15,7 @@
 #include "tui.h"
 
 #include "hardware/MemoryBandwidthBench.h"
+#include "orchestration/HardwareDetector.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -231,6 +233,141 @@ system_prompt = "Be brief."
     auto found = scanModels(loaded);
     CHECK(found.size() == 1 && found[0].filename == "bad.gguf", "scanModels finds GGUF files");
 
+    fs::remove_all(tmp, ec);
+}
+
+/// Sets a variable of the environment, or removes it with nullptr.
+void setVariable(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+std::string contents(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void touch(const fs::path& p) {
+    fs::create_directories(p.parent_path());
+    std::ofstream(p) << "not read";
+}
+
+/// Where a package keeps its data, models of other programs, and the answers that are needed before they are used.
+void testHome() {
+    std::error_code ec;
+    const fs::path start = fs::current_path(), tmp = fs::canonical(fs::temp_directory_path()) / "hydroxl home test";
+    fs::remove_all(tmp, ec);
+    const fs::path home = tmp / "home", data = home / "data", project = tmp / "project";
+    fs::create_directories(home);
+    fs::create_directories(project / "a" / "b");
+    for (const char* v : {"HYDROXL_ROOT", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"}) setVariable(v, nullptr);
+    setVariable("HOME", home.string().c_str());
+    setVariable("USERPROFILE", home.string().c_str());
+    setVariable("LOCALAPPDATA", (home / "AppData" / "Local").string().c_str());
+
+    // The data folder
+    fs::current_path(project / "a" / "b");
+#if defined(_WIN32)
+    CHECK(userDataFolder() == (home / "AppData" / "Local" / "HydroXL").string(), "Data folder on Windows");
+#else
+    CHECK(userDataFolder() == (home / ".local/share/hydroxl/data").string(), "Data folder");
+#endif
+    CHECK(findRoot(true) == userDataFolder(), "A package uses the folder of the user");
+    touch(project / "CMakeLists.txt");
+    touch(project / "hydroxl");
+    CHECK(findRoot(true) == userDataFolder() && findRoot(false) == project.string(), "A source checkout is no data folder for a package, but is found without one");
+    touch(project / ".hydroxl" / "config.toml");
+    CHECK(findRoot(true) == project.string(), "A folder above with settings comes first");
+    setVariable("HYDROXL_ROOT", data.string().c_str());
+    CHECK(findRoot(true) == data.string() && findRoot(false) == data.string(), "HYDROXL_ROOT comes before everything");
+    setVariable("HYDROXL_ROOT", nullptr);
+    fs::current_path(start);
+
+    // The first start
+    HydroXLConfig cfg;
+    setPackageDefaults(cfg);
+    CHECK(!cfg.load(data.string()), "There are no settings yet");
+    std::string error;
+    CHECK(createSettings(cfg, error) && error.empty() && fs::is_directory(data / "models"), "Settings and models folder are created");
+    auto& hw = agr::orchestration::HardwareDetector::instance();
+    const bool metal = agr::orchestration::HardwareDetector::metal_inference_compiled() && hw.has_metal();
+    HydroXLConfig first;
+    CHECK(first.load(data.string()) && first.default_backend == (metal ? "metal" : "cpu") && first.ask_to_search && first.update_check &&
+              first.default_model.empty() && first.bench_output_dir == "benchmarks", "The backend suits this computer");
+    std::ofstream(data / ".hydroxl" / "config.toml", std::ios::app) << "# mine\n";
+    const std::string before = contents(data / ".hydroxl" / "config.toml");
+    CHECK(createSettings(cfg, error) && contents(data / ".hydroxl" / "config.toml") == before, "Existing settings stay as they are");
+
+    // Other programs
+    CHECK(knownModelPlaces().empty(), "Nothing is invented");
+    const fs::path lm = home / ".lmstudio" / "models", hub = home / ".cache" / "huggingface" / "hub", downloads = home / "Downloads";
+    touch(lm / "publisher" / "Model-GGUF" / "first.gguf");
+    touch(lm / "publisher" / "Model-GGUF" / "mmproj-first.gguf");
+    touch(hub / "models--a--b" / "blobs" / "0123");
+    fs::create_directories(hub / "models--a--b" / "snapshots" / "abc");
+    fs::create_symlink("../../blobs/0123", hub / "models--a--b" / "snapshots" / "abc" / "second.gguf", ec);
+    if (ec) touch(hub / "models--a--b" / "snapshots" / "abc" / "second.gguf");  // Windows without the right to make links
+    touch(downloads / "third.gguf");
+    touch(downloads / "one" / "two" / "fourth.gguf");
+    touch(downloads / "one" / "two" / "three" / "too-deep.gguf");
+    auto places = knownModelPlaces();
+    CHECK(places.size() == 2 && places[0].name == "LM Studio" && places[0].path == lm.string() && places[1].path == hub.string(), "LM Studio and Hugging Face are found");
+    touch(home / ".cache" / "lm-studio" / "models" / "old.gguf");
+    std::ofstream(home / ".lmstudio-home-pointer") << (home / "elsewhere").string() << "\n";
+    fs::create_directories(home / "elsewhere" / "models");
+    places = knownModelPlaces();
+    CHECK(places.size() == 4 && places[0].path == (home / "elsewhere" / "models").string(), "LM Studio: the folder it names, the new one and the old one");
+    setVariable("HF_HOME", (home / "hf").string().c_str());
+    fs::create_directories(home / "hf" / "hub");
+    CHECK(knownModelPlaces().back().path == (home / "hf" / "hub").string(), "HF_HOME");
+    setVariable("HF_HUB_CACHE", "~/hf");
+    CHECK(knownModelPlaces().back().path == (home / "hf").string(), "HF_HUB_CACHE comes before HF_HOME, with ~");
+    setVariable("HF_HUB_CACHE", nullptr);
+    setVariable("HF_HOME", nullptr);
+    places = {{"LM Studio", lm.string()}, {"Hugging Face cache", hub.string()}};
+
+    // Nothing without a yes
+    const auto search = [&](const std::string& answers, std::string& said) {
+        std::istringstream in(answers);
+        std::ostringstream out;
+        const int n = searchForModels(first, places, downloads.string(), in, out);
+        said = out.str();
+        return n;
+    };
+    std::string said;
+    CHECK(search("", said) == 0 && first.external_dirs.empty() && modelFiles(first).empty(), "The end of input is a no");
+    CHECK(said.find("third.gguf") == std::string::npos, "Downloads is not looked at without a yes");
+    CHECK(search("n\nn\nn\n", said) == 0 && said.find("first.gguf") != std::string::npos && said.find("1 GGUF model in") != std::string::npos,
+          "Found models are shown, companions are not");
+    CHECK(search("n\n\nn\n", said) == 1 && first.external_dirs == std::vector<std::string>({lm.string()}), "Enter means yes for a folder that was shown");
+    const bool near_top = downloadsFolder() == downloads.string();  // Windows takes the folder from the system, not from the environment
+    CHECK(search("y\ny\ny\n", said) == 2 && said.find("LM Studio") == std::string::npos && said.find("fourth.gguf") != std::string::npos &&
+              (said.find("too-deep") == std::string::npos) == near_top, "A folder is offered once; Downloads only near the top: " + said);
+    fs::create_directories(tmp / "empty");
+    places.push_back({"Empty", (tmp / "empty").string()});
+    places.push_back({"Gone", (tmp / "gone").string()});
+    CHECK(search("", said) == 0 && said.find("Empty: no GGUF models") != std::string::npos && said.find("Gone: no GGUF models") != std::string::npos,
+          "An empty folder and one without access are no error");
+
+    // What was written is read again, by a package here or by a source checkout from local.toml
+    HydroXLConfig again;
+    CHECK(again.load(data.string()) && again.external_dirs == first.external_dirs && again.external_dirs.size() == 3, "The folders are kept");
+    std::vector<std::string> names;
+    for (const auto& f : modelFiles(again)) names.push_back(fs::path(f).filename().string());
+    std::sort(names.begin(), names.end());
+    if (!near_top) names.pop_back();  // "too-deep.gguf"
+    CHECK(names == std::vector<std::string>({"first.gguf", "fourth.gguf", "mmproj-first.gguf", "second.gguf", "third.gguf"}), "Their models are in the list");
+    CHECK(contents(data / ".hydroxl" / "config.toml") == before, "config.toml of a source checkout is not touched, because Git tracks it");
+    CHECK(again.searchOffered() && !again.ask_to_search, "The first offer is over");
+    HydroXLConfig later;
+    const std::string after = contents(data / ".hydroxl" / "config.toml");
+    CHECK(later.load(data.string()) && !later.ask_to_search && after.find("# mine") != std::string::npos && after.size() == before.size() + 1,
+          "Only that value changed");
+    CHECK(contents(lm / "publisher" / "Model-GGUF" / "first.gguf") == "not read" && contents(downloads / "third.gguf") == "not read", "No model was changed");
     fs::remove_all(tmp, ec);
 }
 
@@ -592,6 +729,7 @@ int main() {
     testSlashCommands();
     testBackendNormalization();
     testConfigAndModelDiscovery();
+    testHome();
     testTelemetryAndBandwidthStubBehavior();
     testPerformanceObjectives();
     std::cout << "Passed: " << g_pass << ", Failed: " << g_fail << "\n";

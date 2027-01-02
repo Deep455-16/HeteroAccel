@@ -1,5 +1,7 @@
 // apps/hydroxl-cli/src/monitor.cpp
 #include "monitor.h"
+
+#include "home.h"
 #include "hub.h"
 #include "model_library.h"
 #include "terminal.h"
@@ -232,7 +234,7 @@ DiscoveredModel inspectGgufModel(const std::string& path) {
     return m;
 }
 
-std::vector<std::string> modelFilesIn(const std::string& dir) {
+std::vector<std::string> modelFilesIn(const std::string& dir, int levels) {
     // Parts of a split model: prefix and number of parts -> the first part that is there.
     std::map<std::string, std::pair<uint32_t, std::string>> split;
     std::vector<std::string> out;
@@ -240,6 +242,7 @@ std::vector<std::string> modelFilesIn(const std::string& dir) {
     fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
     for (; !ec && it != end; it.increment(ec)) {
         std::error_code file_ec;
+        if (levels >= 0 && it.depth() >= levels) it.disable_recursion_pending();
         if (!it->is_regular_file(file_ec) || toLowerCopy(it->path().extension().string()) != ".gguf") continue;
         const std::string path = it->path().string();
         std::string prefix;
@@ -260,7 +263,7 @@ std::vector<std::string> modelFiles(const HydroXLConfig& cfg) {
     std::vector<std::string> out;
     std::set<std::string> seen;  // folders may overlap or be linked
     for (const auto& dir : collectModelDirs(cfg)) {
-        for (const auto& p : modelFilesIn(dir.string())) {
+        for (const auto& p : modelFilesIn(dir.string(), levelsFor(dir.string()))) {
             std::error_code ec;
             const fs::path real = fs::canonical(p, ec);
             if (seen.insert(ec ? p : real.string()).second) out.push_back(p);
@@ -305,7 +308,7 @@ int runModelsCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, const S
     if (sub == "compatibility") return runModelCompatibility(cfg, cmd);
     if (sub == "discover" || (sub == "inspect" && !cmd.positional.empty() && looksLikeRepository(cmd.positional[0]))) {
         if (cmd.positional.empty() || !looksLikeRepository(cmd.positional[0])) {
-            std::cerr << "Usage: ./hydroxl models discover <owner/name> [--json]\n";
+            std::cerr << "Usage: " HYDROXL_COMMAND " models discover <owner/name> [--json]\n";
             return 1;
         }
         return runRepositoryReport(cmd.positional[0], cmd.json);
@@ -344,7 +347,7 @@ int runModelsCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, const S
 
     if (sub == "compare") {
         if (cmd.positional.size() < 2) {
-            std::cerr << "Usage: ./hydroxl models compare <model1.gguf> <model2.gguf> [--json]\n";
+            std::cerr << "Usage: " HYDROXL_COMMAND " models compare <model1.gguf> <model2.gguf> [--json]\n";
             return 1;
         }
         DiscoveredModel a = inspectGgufModel(cmd.positional[0]);
@@ -703,7 +706,7 @@ int runSpeedCommand(const HydroXLConfig& /*cfg*/, const ParsedCommand& cmd, cons
     }
     if (tel.history.empty()) {
         std::cout << "Speed metrics: N/A (no inference executed in this session yet).\n"
-                  << "Run './hydroxl bench' or send a prompt in './hydroxl chat'.\n";
+                  << "Run '" HYDROXL_COMMAND " bench' or send a prompt in '" HYDROXL_COMMAND " chat'.\n";
         return 0;
     }
     std::cout << std::fixed << std::setprecision(2)
@@ -747,7 +750,7 @@ int runPerfCommand(const HydroXLConfig& cfg, const ParsedCommand& cmd, const Ses
         return 0;
     }
     for (const auto& p : jsons) std::cout << "  - " << p.filename().string() << "\n";
-    std::cout << "Run './hydroxl bench' to collect a fresh live measurement.\n";
+    std::cout << "Run '" HYDROXL_COMMAND " bench' to collect a fresh live measurement.\n";
     return 0;
 }
 
