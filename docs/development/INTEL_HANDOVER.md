@@ -16,11 +16,11 @@ Apple M5 Pro, 5 + 10 CPU cores, 16 GPU cores, 24 GB, 2 January 2027. Tokens per 
 
 | Qwen3-30B-A3B IQ4_XS | HydroXL GPU | llama.cpp GPU | | HydroXL CPU | llama.cpp CPU | |
 |---|---:|---:|---:|---:|---:|---:|
-| pp32 | 525 | 360 | 1.46× | 236 | 99.8 | 2.4× |
-| pp128 | 1278 | 950 | 1.34× | 385 | 130.8 | 2.9× |
-| pp512 | 2211 | 1552 | 1.42× | 407 | 162.3 | 2.5× |
-| pp1024 | 2506 | 1470 | 1.71× | 384 | 142.3 | 2.7× |
-| tg128 | 117.1 | 93.4 | 1.25× | 76.9 | 70.8 | 1.09× |
+| pp32 | 525 | 360 | 1.46× | 248 | 99.8 | 2.5× |
+| pp128 | 1278 | 950 | 1.34× | 374 | 130.8 | 2.9× |
+| pp512 | 2211 | 1552 | 1.42× | 403 | 162.3 | 2.5× |
+| pp1024 | 2506 | 1470 | 1.71× | 382 | 142.3 | 2.7× |
+| tg128 | 117.1 | 93.4 | 1.25× | 77.2 | 70.8 | 1.09× |
 
 | Qwen3-Coder-Next 80B Q4_1 | HydroXL GPU | llama.cpp GPU | HydroXL CPU | llama.cpp CPU | |
 |---|---:|---:|---:|---:|---:|
@@ -88,6 +88,17 @@ ctest --test-dir build --output-on-failure -j 4
 - On Linux a system BLAS is used if found. Batched attention calls it from several threads at once. If it is slow, compare with
   `OPENBLAS_NUM_THREADS=1`. This has not been tried.
 
+## The first things to try on Windows
+
+These parts were written on the Mac and have never run on a real Windows PC:
+
+1. **The installer.** `ctest --test-dir build -C Release -R test_install_script --output-on-failure` runs it against a release on the same computer.
+   After the first release, run the one-line command of the README in a new PowerShell window, then `hydroxl version` in the same window and in a new one.
+2. **The model list** with arrow keys and mouse, and a model in a folder with umlauts or other special letters.
+3. **The data folder** `%LOCALAPPDATA%\HydroXL`, and the search for models of LM Studio and Hugging Face.
+
+When the installer has passed, remove "not tested on a real PC yet" from `README.md` and `docs/guides/INSTALL.md`.
+
 ## Comparing with llama.cpp on Intel
 
 1. Build `llama-bench` from the llama.cpp version HeteroAccel already fetched:
@@ -106,7 +117,9 @@ ctest --test-dir build --output-on-failure -j 4
 
 3. Count llama.cpp's best number of threads for every test. Add the figures to `docs/benchmarks/llama_cpp_reference.json` with
    `"backend": "cpu"` and the `machine` text that `bench --standard` prints. HydroXL then shows the ratio by itself. A CPU is only
-   compared with a CPU, and a GPU with a GPU.
+   compared with a CPU, and a GPU with a GPU. Add `date` and `runs` too.
+4. For the tables and images, add the computer to `docs/benchmarks/models.json` and run `python3 scripts/make_readme_charts.py`. The script draws one
+   computer only so far, so it needs a small change for a second one.
 
 On Intel the `machine` text names the GPU, not the processor. Two machines with the same graphics, threads and memory look alike.
 

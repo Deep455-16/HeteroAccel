@@ -89,3 +89,6 @@ profiles/performance.json
 
 # Misc
 .DS_Store
+
+# Folders that the model search added on this computer
+.hydroxl/local.toml

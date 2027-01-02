@@ -1,15 +1,11 @@
-# HydroXL CLI Reference (`./hydroxl`)
+# The command `hydroxl`
 
-The root `./hydroxl` launcher invokes the compiled `hydroxl-cli` binary (`apps/hydroxl-cli/`) relative to the repository root, providing a standalone command-line and interactive chat experience for HeteroAccel.
-
-> Build first if `build/hydroxl-cli` is missing:
-> `cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --target hydroxl-cli -j`
+After installing a package it is `hydroxl` in any folder. This page writes `./hydroxl`, as in a source checkout on macOS and Linux. On Windows, a source build is
+started as `build\Release\hydroxl-cli.exe` ([building](../development/BUILDING.md)).
 
 ---
 
 ## 1. Direct Commands
-
-Every command below is verified against `apps/hydroxl-cli/src/commands.cpp`.
 
 ```bash
 ./hydroxl                        # Choose a model and chat (default)
@@ -43,6 +39,8 @@ Which model do you want to benchmark?
 - The list comes from the files in the model folders of `.hydroxl/config.toml`. A model split into several files is one entry, and all its files are checked before loading.
 - `Backend` names only what this build can run with this file on this machine. Models that cannot be used are at the end, with the reason.
 - The model configured as the default is only where the list starts. It is never used without asking.
+- After installing, the first `chat` or `bench` offers to look for models of LM Studio, Hugging Face and in Downloads. If no model is found, it shows how to get one. See [models](../guides/MODELS.md).
+- If the backend in the settings does not exist on this computer, a message says so and the CPU is used. A backend given with `--backend` is never replaced.
 
 To skip the list, name the model. All forms also work with `--model`:
 
@@ -102,7 +100,7 @@ After choosing a model from the list, the settings (backend, context, warmup, ru
 | `--json-file <path>` | — | Also write the JSON report to this file |
 | `--help` | — | Show benchmark help |
 
-`./hydroxl bench` forces the requested backend with `allow_cpu_fallback = false` and aborts if `res.backend_used != requested` — it never silently substitutes CPU for GPU. Every result gets a status (`TARGET ACHIEVED`, `BELOW TARGET`, `HARDWARE LIMITED`, `UNSUPPORTED`, `NOT BENCHMARKED`) against the target of its model; see [MODEL_PERFORMANCE.md](../benchmarks/MODEL_PERFORMANCE.md#targets). Raw logs are written to `.hydroxl/logs/bench_<backend>_<timestamp>.log` and JSON reports to `docs/benchmarks/hydroxl_bench_<timestamp>.json`.
+`./hydroxl bench` forces the requested backend with `allow_cpu_fallback = false` and aborts if `res.backend_used != requested` — it never silently substitutes CPU for GPU. If the configured backend does not exist here, the CPU is used with a message, and the record says so in `configured_backend_missing`. Every result gets a status (`TARGET ACHIEVED`, `BELOW TARGET`, `HARDWARE LIMITED`, `UNSUPPORTED`, `NOT BENCHMARKED`) against the target of its model; see [MODEL_PERFORMANCE.md](../benchmarks/MODEL_PERFORMANCE.md#targets). Raw logs are written to `.hydroxl/logs/bench_<backend>_<timestamp>.log` and JSON reports to `docs/benchmarks/hydroxl_bench_<timestamp>.json`.
 
 ### Model discovery and compatibility
 
@@ -143,6 +141,7 @@ Measured speeds and limits per model are in [MODEL_PERFORMANCE.md](../benchmarks
 
 - A packaged installation downloads the official release, verifies it and replaces the executable.
 - A Git checkout fast-forwards, rebuilds under a separate name, runs the smoke test and only then replaces `build/hydroxl-cli`. It refuses modified or diverged checkouts and never runs `git reset`, `git clean` or a forced checkout.
+- In a package, the chat looks at most once a day for a newer release and shows one line. [Turn it off](CONFIGURATION.md#updates).
 - The previous executable is kept; models, configuration, logs and benchmark reports are not touched.
 
 Details, installation and release procedure: [RELEASING.md](../development/RELEASING.md).
@@ -151,11 +150,12 @@ Details, installation and release procedure: [RELEASING.md](../development/RELEA
 
 ```bash
 ./hydroxl models [scan|info|loaded] [--json]
+./hydroxl models scan <folder>                 # look in this folder and offer to use its models
 ./hydroxl models inspect <path> [--json]
 ./hydroxl models compare <model1> <model2> [--json]
 ```
 
-Discovers GGUF models in configured `directories` and `external_directories`, reporting filename, size, architecture, quantization, accessibility, and header metadata where available.
+Lists the GGUF models in the configured folders with size, architecture and quantization. In a terminal, `models scan` first looks in the folders of other programs and offers to use what it finds.
 
 ### Performance & Telemetry
 
@@ -233,45 +233,6 @@ Any unrecognized backend name exits non-zero with a clear error message.
 
 ---
 
-## 4. Configuration (`.hydroxl/config.toml`)
+## 4. Settings and problems
 
-```toml
-[model]
-default_path = "models/Qwen3-30B-A3B/Qwen_Qwen3-30B-A3B-IQ4_XS.gguf"
-directories = ["models"]
-external_directories = []
-
-[runtime]
-default_backend = "metal"
-context_length = "auto"    # up to 8192 tokens, as the model and the free memory allow; or a number
-max_tokens = "unlimited"   # the model ends its answers itself; or a number
-temperature = 0.6
-top_p = 0.9
-top_k = 20
-repeat_penalty = 1.05
-seed = 42
-threads = 0
-chat_mode = "auto"
-think = false
-
-[benchmark]
-prompt = "Explain heterogeneous Mixture-of-Experts inference."
-context_length = 2048
-max_tokens = 256
-warmup_runs = 1
-measured_runs = 5
-output_dir = "docs/benchmarks"
-log_dir = ".hydroxl/logs"
-```
-
----
-
-## 5. Troubleshooting
-
-| Issue | Guidance |
-|---|---|
-| `Backend 'metal' is unavailable` | Rebuild with `-DHETEROACCEL_ENABLE_METAL=ON` on macOS Apple Silicon. |
-| `Model file not found` | Verify `default_path` in `.hydroxl/config.toml` or pass `--model <path>`. |
-| `kIOGPUCommandBufferCallbackErrorOutOfMemory` on 24 GB Mac | Close memory-heavy desktop/browser apps, inspect `./hydroxl memory`, and reduce `--n-ctx` if needed. See [M2.5 Memory Pressure Audit](../history/M2_5_MEMORY_PRESSURE_AUDIT.md). |
-| `./hydroxl update` stops with dirty tree | Commit or stash local changes first; `./hydroxl update` never discards user modifications. |
-| `adaptive-gpu` legacy CLI needed | `./build/adaptive-gpu` remains fully supported for `collaborate`, `model`, `analyze`, `plan`, and `--trace-ops`. |
+All settings and environment variables: [configuration](CONFIGURATION.md). Common problems: [troubleshooting](../guides/TROUBLESHOOTING.md).

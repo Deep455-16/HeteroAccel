@@ -1,4 +1,4 @@
-# Supported Model Architectures & Quantization Matrix (Phases 27, 34 & 36)
+# Supported models and formats in detail
 
 This document defines the model architectures, tokenizers, chat templates, and GGML quantization formats supported by the native **HydroXL** inference engine (`hydroxl_cpu`, `hydroxl_vulkan`, `hydroxl_metal`) and the **HeteroAccel** orchestration layer (`metal`, `llamacpp_vulkan`, `cuda`, `llamacpp_cpu`), together with the formal four-level support classification enforced by [`src/compat/CapabilityRegistry.cpp`](../../src/compat/CapabilityRegistry.cpp) and [`src/compat/ModelValidator.cpp`](../../src/compat/ModelValidator.cpp).
 
@@ -33,18 +33,20 @@ Every architecture, quantization type, and `(architecture × quantization)` pair
 
 The registry also executes `gemma3`, `qwen2moe`, `granite`, `granitemoe`, `internlm2`, `xverse`, `ernie4_5`, `seed_oss`, `smollm3` and `qwen3next`; see the generated [COMPATIBILITY_MATRIX.md](../COMPATIBILITY_MATRIX.md) for per-engine levels.
 
-> **Important Chat-Template & Tokenizer Scope:**
-> - **Chat templates:** Only `qwen2` (`qwen2_vl`) has a native control-token chat template (`TemplateFamily::CHATML` with `<|im_start|>` / `<|im_end|>`). All other architectures currently format prompts with `TemplateFamily::PLAIN` (`User:` / `Assistant:` role labels) rather than guessing model-specific control tokens.
+> **Chat formats and tokenizers**
+> - **Chat formats:** `hydroxl chat` recognizes the formats of six families from the template inside the file: ChatML (Qwen and others), Llama 3, Mistral, Gemma, DeepSeek and Phi-3
+>   (`src/generation/ModelChatAdapter.cpp`). The column above is about the C, C++ and Python interface and `adaptive-gpu`: there only ChatML is built in, and all
+>   other models get plain `User:` and `Assistant:` labels.
 > - **Tokenizers:** `HydroXLTokenizer` supports `tokenizer.ggml.model` values `gpt2` (byte-level BPE, requires `tokenizer.ggml.merges`) and `llama` (SentencePiece BPE). Any other tokenizer model is rejected at validation time with `TOKENIZER_UNSUPPORTED`.
 
 ---
 
 ## 2. GGML Quantization Types (HydroXL Dequantization Engine)
 
-Thirteen GGML tensor types are decoded by [`src/hydroxl/HydroXLDequant.cpp`](../../src/hydroxl/HydroXLDequant.cpp) with block-size divisibility validation, disk byte-bounds checking, overflow protection, and reference equivalence against upstream `ggml-quants.c`. `Q8_1` (`id = 9`) is **recognized** by `GGUFLoader` for byte-offset calculation, but has **no HydroXL weight decoder** and is rejected with `QUANT_UNSUPPORTED` if used on a required model tensor.
+Fifteen GGML tensor types are decoded by [`src/hydroxl/HydroXLDequant.cpp`](../../src/hydroxl/HydroXLDequant.cpp) with block-size divisibility validation, disk byte-bounds checking, overflow protection, and reference equivalence against upstream `ggml-quants.c`. `Q8_1` (`id = 9`) is **recognized** by `GGUFLoader` for byte-offset calculation, but has **no HydroXL weight decoder** and is rejected with `QUANT_UNSUPPORTED` if used on a required model tensor.
 
-> **GPU Quantization Gates (`hydroxl_vulkan` vs. `hydroxl_metal` vs. `llama.cpp`):**  
-> `hydroxl_vulkan` and `hydroxl_metal` natively handle `F32` (`0`), `F16` (`1`), `Q5_1` (`7`), and `Q8_0` (`8`) (expanding dequantized F32 weights to device buffers, with `hydroxl_metal` hardware-validated for `F32`, `F16`, and `Q8_0` on Apple M5 Pro in `test_p36_metal_backend`). K-quants (`Q2_K`–`Q8_K`) and `Q4_0`/`Q4_1`/`Q5_0` route natively to `metal` (`GGML_METAL`), `llamacpp_vulkan`, `cuda`, or `hydroxl_cpu`.
+> **Formats on the GPU**  
+> `hydroxl_cpu` and `hydroxl_metal` compute with all 15 formats. `hydroxl_vulkan` supports `F32`, `F16`, `Q5_1` and `Q8_0` only; other formats need the CPU or llama.cpp. `IQ4_NL` and `IQ4_XS` are not in this table; see the [matrix](../COMPATIBILITY_MATRIX.md).
 
 | GGML Type Name | GGML Type ID | Elements / Block | Bytes / Block | Formula / Unpacking Summary | `hydroxl_cpu` Level | `hydroxl_vulkan` Gate | Reference & Smoke Evidence |
 | :--- | :---: | :---: | :---: | :--- | :--- | :--- | :--- |
@@ -65,18 +67,6 @@ Thirteen GGML tensor types are decoded by [`src/hydroxl/HydroXLDequant.cpp`](../
 
 ---
 
-## 3. Adapter Strategy: Adding an Architecture Without Destabilizing Existing Models
+## 3. Adding an architecture
 
-HydroXL separates **architecture metadata & tensor-layout mapping** from **shared runtime primitives** (`HydroXLOps`, `HydroXLDequant`, `HydroXLKVCache`, `HydroXLForwardPass`). To add a new GGUF architecture family safely:
-
-1. **Declare the enum and alias parser (`src/hydroxl/HydroXLTypes.h`):**
-   - Add the new `ModelArch` enum value and extend `parse_model_arch()` with the exact `general.architecture` string(s).
-2. **Map hyperparameters and tensor layout (`src/hydroxl/HydroXLModel.cpp`):**
-   - Add a `case` to `HydroXLModel::loadHParams()` specifying only the family's `RoPEType` (`NORM` vs. `NEOX`), `FFNActivation` (`SWIGLU` vs. `GEGLU`), `embedding_scale`, norm epsilon, default `rope_freq_base`, and optional softcapping/sliding-window keys.
-   - Do not modify existing `case` branches or shared `HydroXLForwardPass` math unless a new primitive is required behind an explicit `Qwen2HParams` flag defaulted to off (`0.0f` / `false`).
-3. **Register capability & preflight contract (`src/compat/CapabilityRegistry.cpp`, `src/compat/ModelValidator.cpp`, `src/orchestration/OrchestratorInit.cpp`):**
-   - Add the architecture entry to `CapabilityRegistry` and `register_default_backends()`. Because `test_p34_model_compat` checks that `parse_model_arch()`, `CapabilityRegistry`, and `OrchestratorInit` match, any omission fails the build test immediately.
-   - Start new `(architecture × quantization)` pairs at `loadable` until an end-to-end generation test is added.
-4. **Add a deterministic synthetic GGUF fixture and reference test (`tests/support/gguf_fixture.h`, `tests/hydroxl/test_p27_architectures.cpp`, `tests/compat/test_p34_model_compat.cpp`):**
-   - Verify forward-pass logit equivalence against `llama.cpp` (`cosine_sim >= 0.9999`) and multi-quant smoke generation before raising the registry level to `generates-correctly`.
-   - Regenerate [`docs/COMPATIBILITY_MATRIX.md`](../COMPATIBILITY_MATRIX.md) via `adaptive-gpu model matrix --markdown --output docs/COMPATIBILITY_MATRIX.md`.
+See [ARCHITECTURE_REGISTRY.md](../development/ARCHITECTURE_REGISTRY.md).

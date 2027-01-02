@@ -612,9 +612,10 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(test_hydroxl_select PROPERTIES TIMEOUT 300)
 endif()
 
-# The documents: links lead somewhere, with the right upper and lower case
+# The documents: links lead somewhere, with the right upper and lower case; images and tables match the benchmark records
 if(Python3_Interpreter_FOUND)
     add_test(NAME test_docs_links COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/docs/test_links.py)
+    add_test(NAME test_docs_benchmarks COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/make_readme_charts.py --check)
 endif()
 
 # A new installation from its first start: the program as in a package, in a user folder of its own

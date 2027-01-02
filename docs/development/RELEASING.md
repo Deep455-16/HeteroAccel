@@ -9,7 +9,12 @@
 | `update` does | download, verify, replace the executable | fast-forward, rebuild, test, replace the executable |
 | Previous version | `hydroxl.previous` next to it | `build/hydroxl-cli.previous` |
 
-### Install a package
+### Install with one command
+
+`scripts/install.sh` and `scripts/install.ps1` do everything below and put the program on the `PATH`: [guide](../guides/INSTALL.md).
+They take the newest release from `releases/latest/download/SHA256SUMS`, so they work only after the first release.
+
+### Install a package by hand
 
 Choose `macos-arm64`, `macos-x86_64`, `linux-x86_64`, `linux-arm64` or `windows-x86_64`, and the
 [release](https://github.com/Deep455-16/HeteroAccel/releases) version:
@@ -33,8 +38,7 @@ tar.exe -xzf "hydroxl-$V-windows-x86_64.tar.gz"
 cd "hydroxl-$V-windows-x86_64"; .\hydroxl.exe version
 ```
 
-HydroXL keeps `.hydroxl/`, `models/` and `docs/benchmarks/` in the folder it is started from, or in
-`HYDROXL_ROOT` if set.
+A package keeps settings, models and results in the user's folder: [configuration](../reference/CONFIGURATION.md#where-the-settings-are).
 
 What the packages contain: macOS arm64 has Metal; the others run on the **CPU only** (build from source for
 CUDA or Vulkan). x86-64 packages need a CPU with AVX2, Linux packages glibc 2.35 or later, macOS packages
@@ -92,16 +96,22 @@ To replace a key, first ship a release that trusts both the old and the new one.
 2. Rehearse: `gh workflow run release.yml -f mode=dry-run` builds and tests every package, publishing nothing.
 3. `git tag -a vX.Y.Z -m "HydroXL X.Y.Z" && git push origin vX.Y.Z`. The tag must match `VERSION`.
 
+4. `gh workflow run installers.yml -f published=true` runs the one-line install with the published release on all three systems.
+5. After the **first** release: in `README.md` and `docs/guides/INSTALL.md`, put the one-line install first and remove "available with the next release".
+
 `gh workflow run release.yml -f mode=nightly` refreshes the `nightly` pre-release.
+
+The packages for macOS are built in `release.yml` itself. They do not depend on `ENABLE_MACOS_RUNNER`, which only switches the macOS jobs of `ci.yml`.
 
 Release files: the packages, `manifest.json`, `manifest.json.sig` (when signing is set up) and `SHA256SUMS`.
 
 ## Tests
 
 ```bash
-ctest --test-dir build -R "test_hydroxl_(cli|updat)" --output-on-failure
+ctest --test-dir build -R "test_(hydroxl_(cli|updat|first)|install_script)" --output-on-failure
 ```
 
 `tests/update/test_update.py` runs complete updates of a small self-replacing program built from the real
-engine. `scripts/test_update_e2e.py --build DIR` does the same with the real CLI; the release workflow runs both on every
+engine, and the line about newer versions. `tests/install/test_install.py` runs the installers against a release on the same
+computer. `scripts/test_update_e2e.py --build DIR` does the same with the real CLI; the release workflow runs both on every
 platform it packages.

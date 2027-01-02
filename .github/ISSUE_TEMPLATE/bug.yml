@@ -1,0 +1,41 @@
+name: Something does not work
+description: A wrong result, an error message or a crash
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it too?
+      description: The command, and the model file (name and where it comes from).
+      placeholder: hydroxl chat ...
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: Version and computer
+      description: The output of `hydroxl version`, your operating system, processor, graphics and memory.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Output of `hydroxl diagnostics`
+      description: Please look through it first and remove anything private, such as folder names.
+      render: text
+  - type: dropdown
+    id: source
+    attributes:
+      label: How did you install it?
+      options:
+        - One-line install
+        - Built from source
+        - Another way
+    validations:
+      required: true

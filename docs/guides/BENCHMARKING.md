@@ -1,38 +1,57 @@
-# Benchmarking & Performance (Phase 29 & M0–M2.5)
+# Measuring speed
 
-> **Latest Apple Silicon M2.5 Results (`470c692`):** Native HydroXL Metal (`hydroxl_metal`) on Apple M5 Pro (`24 GiB` unified memory, `Qwen3-30B-A3B-IQ4_XS.gguf`, `n_ctx=2048`, `256` tokens, greedy) reached **`95.87 tok/s` median** (`mean=95.83 ± 0.11`, `NORMAL` memory pressure, `0.00 MiB` swap delta) — see [`docs/benchmarks/README.md`](../benchmarks/README.md) and [`hydroxl_bench_20261231_003638.json`](../benchmarks/hydroxl_bench_20261231_003638.json).
->
-> **Newer results (1 January 2027):** the same model now decodes at **`117.1 tok/s`** ([3 runs of 256 tokens, new prompts](../benchmarks/hydroxl_bench_20270101_165109.json)), and Qwen3-Coder-Next 80B at `50–54 tok/s`. [MODEL_PERFORMANCE.md](../benchmarks/MODEL_PERFORMANCE.md) has the current figures, targets and the comparison with llama.cpp for each model. `hydroxl bench --standard` measures like `llama-bench`, `--check` repeats the baselines, `--report` lists all models ([CLI.md](../reference/CLI.md#benchmarking)).
->
-> Reproduce on macOS Metal:
-> ```bash
-> ./hydroxl bench Qwen3-30B-A3B --backend metal --runs 5 --warmup 1 --max-tokens 256
-> ```
-> Out-of-process cross-engine comparison (`m0..m25_m5pro.json`):
-> ```bash
-> python3 scripts/benchmark_unified.py --backends hydroxl_metal --out docs/benchmarks/run.json
-> ```
->
-> | Milestone | Harness | Decode Median | Notes |
-> |---|---|---:|---|
-> | M0 Baseline | `benchmark_unified.py` | `76.76 tok/s` | [`m0_baseline_m5pro.json`](../benchmarks/m0_baseline_m5pro.json) |
-> | M1 Execution | `benchmark_unified.py` | `77.96 tok/s` | [`m1_m5pro.json`](../benchmarks/m1_m5pro.json) |
-> | M2 Kernels | `benchmark_unified.py` | `80.91 tok/s` | [`m2_m5pro.json`](../benchmarks/m2_m5pro.json) |
-> | M2.5 previous baseline (`06af2ac`) | `benchmark_unified.py` | `95.03 tok/s` | [`m25_m5pro.json`](../benchmarks/m25_m5pro.json) |
-> | **M2.5 latest verification (`470c692`)** | `./hydroxl bench` | **`95.87 tok/s`** | [`hydroxl_bench_20261231_003638.json`](../benchmarks/hydroxl_bench_20261231_003638.json) |
-> | Reference: orchestrated `llama.cpp` | `benchmark_unified.py` | `90.65 tok/s` | [`m0_baseline_m5pro.json`](../benchmarks/m0_baseline_m5pro.json) |
-> | Reference: standalone `llama.cpp` | `benchmark_unified.py` | `91.70 tok/s` | [`m0_baseline_m5pro.json`](../benchmarks/m0_baseline_m5pro.json) |
+Current results: [all tested models](../benchmarks/README.md). Have you measured another computer? [Please send it](../../.github/CONTRIBUTING.md#send-a-benchmark-from-new-hardware).
 
----
+## Quick start
 
-## Phase 29 Cross-Platform Harness (`heteroaccel-bench`)
+```bash
+hydroxl bench                                # choose a model and the settings
+hydroxl bench qwen3-30b                      # this model, without questions
+hydroxl bench qwen3-30b --backend cpu        # on the CPU
+hydroxl bench --standard                     # reading and writing, comparable with llama-bench
+hydroxl bench --all                          # every model you have, one after the other
+```
+
+In a source checkout on macOS and Linux it is `./hydroxl`. All options: [command line](../reference/CLI.md#benchmarking).
+
+## What is measured
+
+| Name | Meaning |
+|---|---|
+| `pp32`, `pp128`, `pp512`, `pp1024` | *Prompt processing:* reading a prompt of so many tokens |
+| `tg128` | *Text generation:* writing 128 tokens |
+| tokens per second | How many pieces of words are read or written in a second. Higher is better |
+| TTFT | *Time to first token:* how long you wait until the answer starts |
+
+- `hydroxl bench` answers a real question and reports the middle value of 5 runs.
+- `hydroxl bench --standard` uses random tokens as `llama-bench` does, with one run to warm up and 3 that count. It reports their mean.
+- Records are saved as JSON files. In a source checkout they go to `docs/benchmarks/`, in a package to `benchmarks/` in the [data folder](../reference/CONFIGURATION.md#where-the-settings-are).
+
+## Fair comparisons
+
+1. **The same computer, the same file, the same test.** Nothing else running, a laptop on power.
+2. **A GPU only with a GPU, a CPU only with a CPU.**
+3. Give the other program its best settings. For llama.cpp on the CPU, try several numbers of threads.
+4. Differences below 5% are noise.
+5. **Models larger than memory** are faster when a prompt repeats, because the needed parts are already in memory. HydroXL uses new prompts for them by itself
+   (`--new-prompts`).
+6. **Never load a model that is larger than the GPU's memory with llama.cpp on a Mac's GPU.** It can restart the computer.
+
+`hydroxl bench` never replaces a backend that you name. If the backend in the settings does not exist here, it uses the CPU, says so, and writes that into the record.
+
+## For developers
+
+- `hydroxl bench --check` repeats the stored speeds of this computer (`baselines.json`) and fails if one is more than 10% slower.
+- `hydroxl bench --report` lists every local model with its target and the distance to llama.cpp, without measuring.
+- `python3 scripts/make_readme_charts.py` writes the images and tables from the records. A test fails if they no longer match.
+- `scripts/benchmark_unified.py` was used for the results of December 2026. It starts the program anew for every run, so its figures cannot be compared with `hydroxl bench`.
+
+## Comparing engines in one run
 
 `heteroaccel-bench` measures **complete end-to-end inference** through the same
 `IInferenceEngine` implementations the SDK uses. Nothing is synthetic: every
 figure is wall-clock timing of real generation on the host, and metrics that
 cannot be measured portably are written as `null` with a note — never invented.
-
-## Reproduce
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -55,7 +74,7 @@ by earlier backends (`--in-process` disables this). All backends receive the
 same deterministic prompt token ids, greedy decoding (`temperature = 0`), and
 the same model file, so HydroXL vs llama.cpp comparisons use identical inputs.
 
-### Backend ids
+### Backends
 
 | id | engine | device |
 |---|---|---|
@@ -69,7 +88,7 @@ Backends that cannot run are reported honestly: `skipped` (no *physical* Vulkan
 GPU — software rasterizers such as llvmpipe are never benchmarked as GPUs) or
 `pending_hardware` (CUDA not compiled in / no NVIDIA device).
 
-### Metric definitions
+### What the figures mean
 
 * **load_ms** – `initialize()` wall time.
 * **ttft_ms** – wall time of a 1-token generation for the prompt (prefill + first sample).
@@ -96,24 +115,9 @@ HETEROACCEL_PERF_TOLERANCE=0.30         # allowed fractional slowdown (default 0
 rise, by more than the tolerance. Baselines are hardware-specific; do not reuse
 one across machines.
 
-## Measured results
+## Findings from November 2026
 
-Hardware: Intel Core i5-1235U (10 cores / 12 threads), 16 GB RAM, Intel Iris Xe
-(physical Vulkan, shared memory), Windows, MSVC Release, **no NVIDIA GPU**.
-Model: Qwen2.5-0.5B-Instruct Q4_K_M (491 MB). Reports:
-[before](../benchmarks/p29_before_i5-1235U_IrisXe.json),
-[after](../benchmarks/p29_after_i5-1235U_IrisXe.json). Single machine, 3 runs,
-laptop CPU — expect ±10 % run-to-run variation.
-
-| Backend | load ms | TTFT ms | decode tok/s | peak RSS MB | peak VRAM MB |
-|---|---:|---:|---:|---:|---:|
-| llama.cpp CPU | 444 | 330 | 61.0 | 532 | – |
-| **HydroXL CPU** | 1420 | 4881 | 5.7 | 2567 | – |
-| llama.cpp Vulkan (Iris Xe) | 843 | 123 | 48.9 | 1259 | 1043 |
-| **HydroXL Vulkan** (Iris Xe) | 3005 | 5805 | 5.8 | 4433 | n/a |
-| CUDA | – | – | – | – | **pending: no NVIDIA hardware** |
-
-HydroXL / llama.cpp decode ratio: **0.09× on CPU, 0.12× on Vulkan.**
+This and the next section are about version 0.24 on an Intel laptop ([results](../benchmarks/previous_bench.md#intel-core-i5-1235u-iris-xe-16-gb-windows)). Much has changed since: weights are now used in their stored format, and prompts are read in batches.
 
 ### Correctness against the reference
 Greedy generation with identical prompts matches llama.cpp **exactly**
