@@ -1,4 +1,4 @@
-﻿// tests/test_backend_cuda_graceful.cpp
+﻿// tests/cuda/test_backend_cuda_graceful.cpp
 // CUDA absence must NEVER fail the build or the test suite.
 #include "mini_test.h"
 #include "gpu/VulkanBackend.h"

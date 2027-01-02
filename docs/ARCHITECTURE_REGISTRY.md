@@ -20,7 +20,7 @@ validator, orchestrator, collaboration planner and compatibility matrix all read
 1. Read the reference graph. If it is the standard transformer with known variations, add a descriptor that sets the
    matching traits. If it needs a new operation, implement that first; a different layer structure gets its own graph
    file, as `GatedDeltaGraph.cpp` does.
-2. Add a case to `tests/test_arch_parity.cpp`. It must match llama.cpp in F32 and F16 to 0.1% of the logit range.
+2. Add a case to `tests/hydroxl/test_arch_parity.cpp`. It must match llama.cpp in F32 and F16 to 0.1% of the logit range.
 3. If the GPU graphs lack something the architecture needs, extend `archHasGpuGraph()` and `gpuGraphGap()` so they refuse it.
 4. Regenerate: `adaptive-gpu model matrix --markdown --output docs/COMPATIBILITY_MATRIX.md` and
    `python3 scripts/arch_discovery.py generate`.

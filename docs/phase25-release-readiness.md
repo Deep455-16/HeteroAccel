@@ -132,11 +132,11 @@ Expected: **120/120 tests pass**.
 | `include/heteroaccel/heteroaccel.h` | `VERSION_MINOR` 24 → 25 |
 | `src/cli/main.cpp` | `runInferOrchCommand()` + `infer` dispatch (already present from Phase 24 engineer) |
 | `LICENSE` | MIT license (already present) |
-| `tests/test_p25_version.cpp` | New |
-| `tests/test_p25_license.cpp` | New |
-| `tests/test_p25_orchestrator_cli.cpp` | New |
-| `tests/test_p25_release.cpp` | New |
-| `tests/test_p25_perf_persist.cpp` | New |
+| `tests/cli/test_p25_version.cpp` | New |
+| `tests/cli/test_p25_license.cpp` | New |
+| `tests/cli/test_p25_orchestrator_cli.cpp` | New |
+| `tests/cli/test_p25_release.cpp` | New |
+| `tests/cli/test_p25_perf_persist.cpp` | New |
 | `tests/CMakeLists.txt` | 5 Phase 25 test registrations appended |
 | `docs/phase25-release-readiness.md` | New (this file) |
 | `README.md` | Phase 25 row added to progress table |

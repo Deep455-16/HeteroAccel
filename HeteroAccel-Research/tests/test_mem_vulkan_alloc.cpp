@@ -1,4 +1,4 @@
-﻿// tests/test_mem_vulkan_alloc.cpp
+﻿// tests/vulkan/test_mem_vulkan_alloc.cpp
 #include "mini_test.h"
 #include "gpu/VulkanBackend.h"
 #include "mem/VulkanAllocator.h"

@@ -13,7 +13,7 @@
 Before any Phase 39.1 edits were made:
 - `git branch --show-current`: `main`
 - `git rev-parse HEAD`: `cc543f4a568fa82a6231d2c5a00f3d31b16dbd5c`
-- Preserved all existing uncommitted Phase 39 changes across HydroXL Metal/CPU/Vulkan kernels, `KernelSelector`, `shaders/*.comp`, `tests/test_p39_perf_intelligence.cpp`, `docs/phases/PHASE39_*.md`, `docs/benchmarks/phase39_qwen30b_mac.json`, `docs/benchmarks/phase38_qwen30b_mac.json`, `docs/COMPATIBILITY_MATRIX.md`, and `profiles/performance.json`.
+- Preserved all existing uncommitted Phase 39 changes across HydroXL Metal/CPU/Vulkan kernels, `KernelSelector`, `shaders/*.comp`, `tests/hydroxl/test_p39_perf_intelligence.cpp`, `docs/phases/PHASE39_*.md`, `docs/benchmarks/phase39_qwen30b_mac.json`, `docs/benchmarks/phase38_qwen30b_mac.json`, `docs/COMPATIBILITY_MATRIX.md`, and `profiles/performance.json`.
 - Zero `git reset`, `git clean`, commits, pushes, merges, or deployments performed.
 
 ---

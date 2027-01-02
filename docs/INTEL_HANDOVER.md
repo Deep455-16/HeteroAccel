@@ -121,7 +121,7 @@ In the order of what should bring most. These are expectations from reading the 
 3. **Use VNNI.** `vpdpbusd` does in one instruction what now takes three. Intel Core processors since the 12th generation have it
    as AVX-VNNI, servers as AVX-512 VNNI. `CPUDetector` does not look for AVX-VNNI yet.
 4. **A prompt kernel for several rows and tokens**, the counterpart of `QuantTiles.cpp`. Add it behind `quant_tiles_supported()`
-   and `quant_tiles_multiply()`; then `matmul_quant_shared`, the experts and `tests/test_quant_tiles.cpp` use it without changes.
+   and `quant_tiles_multiply()`; then `matmul_quant_shared`, the experts and `tests/hydroxl/test_quant_tiles.cpp` use it without changes.
    `KernelSelector.cpp` must name the kernel that really runs.
 5. **`swiglu` and `softmax_inplace`** are vectorized with NEON only.
 6. **Performance and efficiency cores** differ more on Intel than on the M5 Pro. Measure the number of threads for decoding.

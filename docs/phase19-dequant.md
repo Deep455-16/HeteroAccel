@@ -25,7 +25,7 @@ Phase 19 extends the HydroXL dequantization layer (`src/hydroxl/HydroXLDequant.c
 
 ### Reference Testing
 
-Dequantization correctness is verified by `tests/test_p19_dequant_ref.cpp`, which:
+Dequantization correctness is verified by `tests/hydroxl/test_p19_dequant_ref.cpp`, which:
 
 1. Generates deterministic pseudo-random input floats (`std::mt19937`).
 2. Quantizes them with the **real GGML** `quantize_row_*_ref()` functions from the bundled llama.cpp dependency.

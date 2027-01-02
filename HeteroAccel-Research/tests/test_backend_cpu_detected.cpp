@@ -1,4 +1,4 @@
-﻿// tests/test_backend_cpu_detected.cpp
+﻿// tests/hardware/test_backend_cpu_detected.cpp
 #include "mini_test.h"
 #include "gpu/VulkanBackend.h"
 #include "backend/BackendManager.h"

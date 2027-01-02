@@ -9,7 +9,7 @@
 //
 // Reference: ggml/src/ggml-quants.h, ggml/src/ggml-quants.c (bundled).
 // Numerical equivalence with that reference is enforced by
-// tests/test_p19_dequant_ref.cpp and tests/test_p27_quant_decoders.cpp.
+// tests/hydroxl/test_p19_dequant_ref.cpp and tests/hydroxl/test_p27_quant_decoders.cpp.
 
 #pragma once
 

@@ -1,4 +1,4 @@
-﻿// tests/test_backend_auto_select.cpp
+﻿// tests/hardware/test_backend_auto_select.cpp
 // Verifies automatic backend selection: no user configuration needed.
 #include "mini_test.h"
 #include "gpu/VulkanBackend.h"

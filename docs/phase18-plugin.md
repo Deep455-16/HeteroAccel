@@ -53,7 +53,7 @@ All plugin registry operations are protected by a `std::mutex`. Discovery, load,
 
 `test_plugin.cpp` builds as `hydroxl_test_plugin.dll`. It implements the full plugin ABI and returns `"test operation"` from `pluginExecute`, demonstrating a correct lifecycle.
 
-`tests/test_plugin_badabi.cpp` builds as `test_plugin_badabi.dll`. It reports `AGR_PLUGIN_ABI_VERSION + 99` and is rejected by the host.
+`tests/plugin/test_plugin_badabi.cpp` builds as `test_plugin_badabi.dll`. It reports `AGR_PLUGIN_ABI_VERSION + 99` and is rejected by the host.
 
 ## Build
 

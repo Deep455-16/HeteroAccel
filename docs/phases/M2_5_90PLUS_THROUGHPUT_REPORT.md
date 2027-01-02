@@ -32,8 +32,8 @@ Before modifying any code, we ran controlled pure-greedy benchmarks (`256` vs `1
 | [`src/hydroxl/MetalTensorOpsStub.cpp`](../../src/hydroxl/MetalTensorOpsStub.cpp) | Matched optional `GpuSampleFilter*` parameter on non-Metal stub definitions for portable `HETEROACCEL_ENABLE_METAL=OFF` builds. |
 | [`src/hydroxl/HydroXLSampler.h`](../../src/hydroxl/HydroXLSampler.h) / [`.cpp`](../../src/hydroxl/HydroXLSampler.cpp) | Eliminated per-token `std::unordered_set<TokenID>` allocation (replaced with reusable sorted `seen_tokens_` vector); added `HydroXLSampler::sampleCandidates()` for zero-vocab-scan sampling on pre-filtered GPU candidates. |
 | [`src/orchestration/HydroXLEngineAdapter.h`](../../src/orchestration/HydroXLEngineAdapter.h) / [`.cpp`](../../src/orchestration/HydroXLEngineAdapter.cpp) | Wired `GpuSampleFilter` into `HydroXLMetalEngineAdapter::run_stream()` and `runHydroXLStreamLoopEx()` with lossless CPU fallback; fixed exact `decode_steps` throughput denominator across CPU, Vulkan, and Metal adapters. |
-| [`tests/test_m1_m2_metal_kernels.cpp`](../../tests/test_m1_m2_metal_kernels.cpp) | Added multi-step `pos = 0..70` FlashDecoding GQA parity (`n_splits=1` and `n_splits>1`), bit-identical `GpuSampleFilter` (`temp=0.6`) parity, and penalized greedy (`temp=0.0, repeat_penalty=1.05`) parity tests. |
-| [`tests/test_conversational_intelligence.cpp`](../../tests/test_conversational_intelligence.cpp) | Added `HydroXLSampler::sampleCandidates()` bit-identical parity tests across 5 seeds × 3 temperatures. |
+| [`tests/metal/test_m1_m2_metal_kernels.cpp`](../../tests/metal/test_m1_m2_metal_kernels.cpp) | Added multi-step `pos = 0..70` FlashDecoding GQA parity (`n_splits=1` and `n_splits>1`), bit-identical `GpuSampleFilter` (`temp=0.6`) parity, and penalized greedy (`temp=0.0, repeat_penalty=1.05`) parity tests. |
+| [`tests/generation/test_conversational_intelligence.cpp`](../../tests/generation/test_conversational_intelligence.cpp) | Added `HydroXLSampler::sampleCandidates()` bit-identical parity tests across 5 seeds × 3 temperatures. |
 
 ---
 

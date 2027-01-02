@@ -23,7 +23,7 @@
 | `src/hydroxl/HydroXLDebugTrace.h` | Optional, zero-default-overhead numerical stage tracing API (`StageTensorSummary`, `TensorDiffMetrics`, `HydroXLDebugTrace`). |
 | `src/hydroxl/HydroXLDebugTrace.cpp` | Pure portable C++17 implementation of tensor summarization, tensor diffing, MoE expert logging, JSON & text report export. |
 | `src/hydroxl/HydroXLUnicodeTables.h` | Unicode character-class range tables generated directly from `llama.cpp`'s `unicode-data.cpp` (`kWhitespaceRanges`: 10, `kNumberRanges`: 137, `kLetterRanges`: 660). |
-| `tests/test_p39_1_inference_correctness.cpp` | Phase 39.1 automated correctness & reference-parity test suite (tokenizer, ops/quant, debug trace, sampler/KV/templates, synthetic KV isolation/batch parity, real Qwen3 parity). |
+| `tests/hydroxl/test_p39_1_inference_correctness.cpp` | Phase 39.1 automated correctness & reference-parity test suite (tokenizer, ops/quant, debug trace, sampler/KV/templates, synthetic KV isolation/batch parity, real Qwen3 parity). |
 
 ### Modified (Phase 39.1 scope; Phase 39 modifications preserved)
 | File | Summary of Change |

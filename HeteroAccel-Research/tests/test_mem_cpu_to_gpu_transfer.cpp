@@ -1,4 +1,4 @@
-﻿// tests/test_mem_cpu_to_gpu_transfer.cpp
+﻿// tests/memory/test_mem_cpu_to_gpu_transfer.cpp
 #include "mini_test.h"
 #include "gpu/VulkanBackend.h"
 #include "mem/VulkanAllocator.h"

@@ -1,4 +1,4 @@
-﻿// tests/test_mem_priority_eviction.cpp
+﻿// tests/memory/test_mem_priority_eviction.cpp
 #include "mini_test.h"
 #include "mem/EvictionPolicy.h"
 

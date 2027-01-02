@@ -76,7 +76,7 @@ All new files are strictly portable C++17 (zero Apple/Metal headers) and compile
 - [`src/generation/ModelChatAdapter.h`](../../src/generation/ModelChatAdapter.h) / [`.cpp`](../../src/generation/ModelChatAdapter.cpp): Auto-detects `ModelChatProfile` and renders multi-turn conversations across 6 model families + raw fallback with control-token sanitization.
 - [`src/generation/ReasoningParser.h`](../../src/generation/ReasoningParser.h) / [`.cpp`](../../src/generation/ReasoningParser.cpp): Chunk-boundary-safe `ReasoningStreamParser` + `splitReasoning()` supporting `<think>`, `[THINK]`, `<thought>`, and `<|thought|>`.
 - [`src/generation/ConversationManager.h`](../../src/generation/ConversationManager.h) / [`.cpp`](../../src/generation/ConversationManager.cpp): Model-agnostic system instruction management, strictly opt-in `include_runtime_identity` (OFF by default for API/generic isolation), clean reply commits (strips residual reasoning tags), rollback, reset, and token-budgeted deterministic rolling digest.
-- [`tests/test_conversational_intelligence.cpp`](../../tests/test_conversational_intelligence.cpp): 102-check cross-model, tokenizer, reasoning parser, isolation, fast top-$k$ sampler, and relevance rubric suite.
+- [`tests/generation/test_conversational_intelligence.cpp`](../../tests/generation/test_conversational_intelligence.cpp): 102-check cross-model, tokenizer, reasoning parser, isolation, fast top-$k$ sampler, and relevance rubric suite.
 
 ### Modified Files
 - [`src/generation/PromptTemplates.cpp`](../../src/generation/PromptTemplates.cpp): Added `<|end_of_text|>`, `<|eom_id|>`, `<｜begin▁of▁sentence｜>`, `<｜end▁of▁sentence｜>`, `<｜User｜>`, `<｜Assistant｜>` to `kControlMarkers` in `sanitizeControlTokens()`.
@@ -89,7 +89,7 @@ All new files are strictly portable C++17 (zero Apple/Metal headers) and compile
 - [`apps/hydroxl-cli/src/monitor.h`](../../apps/hydroxl-cli/src/monitor.h) / [`.cpp`](../../apps/hydroxl-cli/src/monitor.cpp): Extracted `tokenizer.chat_template` into `DiscoveredModel`.
 - [`apps/hydroxl-cli/src/config.h`](../../apps/hydroxl-cli/src/config.h) / [`.cpp`](../../apps/hydroxl-cli/src/config.cpp) & [`.hydroxl/config.toml`](../../.hydroxl/config.toml): Updated `[runtime]` defaults (`chat_mode = "auto"`, `max_tokens = 1024`, `temperature = 0.6`, `top_p = 0.9`, `top_k = 20`, `repeat_penalty = 1.05`, `think = false`, `runtime_identity = true`, `reuse_kv_prefix = true`). `[benchmark]` remains strictly greedy/raw.
 - [`apps/hydroxl-cli/src/commands.cpp`](../../apps/hydroxl-cli/src/commands.cpp) & [`chat.cpp`](../../apps/hydroxl-cli/src/chat.cpp): Integrated `ConversationManager`, `ModelChatProfile`, and `ReasoningStreamParser`; added `/think [on|off]`, `/mode [auto|chat|raw]`, `/system [show|reset|<prompt>]`.
-- [`CMakeLists.txt`](../../CMakeLists.txt), [`apps/hydroxl-cli/CMakeLists.txt`](../../apps/hydroxl-cli/CMakeLists.txt), [`tests/CMakeLists.txt`](../../tests/CMakeLists.txt), [`tests/test_hydroxl_cli.cpp`](../../tests/test_hydroxl_cli.cpp): Build wiring and unit tests.
+- [`CMakeLists.txt`](../../CMakeLists.txt), [`apps/hydroxl-cli/CMakeLists.txt`](../../apps/hydroxl-cli/CMakeLists.txt), [`tests/CMakeLists.txt`](../../tests/CMakeLists.txt), [`tests/cli/test_hydroxl_cli.cpp`](../../tests/cli/test_hydroxl_cli.cpp): Build wiring and unit tests.
 
 *Confirmed untouched:* `src/hydroxl/MetalTensorOps.mm` and `apps/hydroxl-cli/src/benchmark.cpp` have **empty `git diff`**.
 
@@ -112,8 +112,8 @@ All new files are strictly portable C++17 (zero Apple/Metal headers) and compile
 
 ## 6. Automated Conversational Regression & Quality Tests
 
-- **`tests/test_conversational_intelligence.cpp`:** 102 assertions covering all 6 model families + raw fallback, role-injection sanitization, synthetic GPT-2 & SentencePiece GGUF `parse_special` + EOG encoding, char-by-char `ReasoningStreamParser` streaming (including `initial_in_reasoning=true`, `[THINK]...[/THINK]`, unclosed blocks), `ConversationManager` identity isolation (`false` by default), rolling budget eviction, fast top-$k$ sampler determinism & latency (`0.089–0.095 ms/sample` on `V=151,936`), and response relevance rubric checks against Failures 1–5.
-- **`tests/test_hydroxl_cli.cpp`:** Extended to test `/think`, `/mode`, `/system` slash commands and config round-trip of `chat_mode = "auto"`, `runtime_identity`, `reuse_kv_prefix`.
+- **`tests/generation/test_conversational_intelligence.cpp`:** 102 assertions covering all 6 model families + raw fallback, role-injection sanitization, synthetic GPT-2 & SentencePiece GGUF `parse_special` + EOG encoding, char-by-char `ReasoningStreamParser` streaming (including `initial_in_reasoning=true`, `[THINK]...[/THINK]`, unclosed blocks), `ConversationManager` identity isolation (`false` by default), rolling budget eviction, fast top-$k$ sampler determinism & latency (`0.089–0.095 ms/sample` on `V=151,936`), and response relevance rubric checks against Failures 1–5.
+- **`tests/cli/test_hydroxl_cli.cpp`:** Extended to test `/think`, `/mode`, `/system` slash commands and config round-trip of `chat_mode = "auto"`, `runtime_identity`, `reuse_kv_prefix`.
 - **CTest results:**
   - `HETEROACCEL_ENABLE_METAL=ON` (`build/`): **148/148 passed** (initial 147/148 caught missing merged `"hi"` token in the synthetic GPT-2 test fixture; fixed and re-verified 100%).
   - `HETEROACCEL_ENABLE_METAL=OFF` (`build-metal-off/`, cleaned up after verification): **643/643 targets built cleanly; 148/148 passed** (same synthetic fixture fix verified).

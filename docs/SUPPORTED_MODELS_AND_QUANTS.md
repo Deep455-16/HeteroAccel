@@ -77,6 +77,6 @@ HydroXL separates **architecture metadata & tensor-layout mapping** from **share
 3. **Register capability & preflight contract (`src/compat/CapabilityRegistry.cpp`, `src/compat/ModelValidator.cpp`, `src/orchestration/OrchestratorInit.cpp`):**
    - Add the architecture entry to `CapabilityRegistry` and `register_default_backends()`. Because `test_p34_model_compat` checks that `parse_model_arch()`, `CapabilityRegistry`, and `OrchestratorInit` match, any omission fails the build test immediately.
    - Start new `(architecture × quantization)` pairs at `loadable` until an end-to-end generation test is added.
-4. **Add a deterministic synthetic GGUF fixture and reference test (`tests/gguf_fixture.h`, `tests/test_p27_architectures.cpp`, `tests/test_p34_model_compat.cpp`):**
+4. **Add a deterministic synthetic GGUF fixture and reference test (`tests/support/gguf_fixture.h`, `tests/hydroxl/test_p27_architectures.cpp`, `tests/compat/test_p34_model_compat.cpp`):**
    - Verify forward-pass logit equivalence against `llama.cpp` (`cosine_sim >= 0.9999`) and multi-quant smoke generation before raising the registry level to `generates-correctly`.
    - Regenerate [`docs/COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md) via `adaptive-gpu model matrix --markdown --output docs/COMPATIBILITY_MATRIX.md`.

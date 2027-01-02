@@ -141,7 +141,7 @@ Measured by `test_p20_benchmark.exe`:
 
 ## 6. Context Length & Generation Validation (Phase 20D)
 
-Validated by `tests/test_p20_context_validation.cpp`:
+Validated by `tests/hydroxl/test_p20_context_validation.cpp`:
 
 1. **Short Prompt Generation (5 tokens)**:
    - Evaluated prompt `"The capital of France is"`.

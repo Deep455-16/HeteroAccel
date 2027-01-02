@@ -101,7 +101,7 @@ From the Phase 38 `--trace-ops` hardware timestamp breakdown (`35`-tok prefill `
 2. **CPU Backend Optimization** (ARM NEON dotprod/fp16 + AVX2+FMA gated + Accelerate `cblas_sgemm`, `Q8_0`/`Q8_K` activation quantization, `15`-core spin-yield `ParallelPool`, `forwardBatch`, 2-dispatch parallel MoE decode, expert-grouped CPU MoE prefill).
 3. **Metal Backend & MoE Deep Optimization** (`NR0=2/4` decode kernels with `threadgroup float shmem_lut[16]`, warp-32 barrier-free MoE router, `NR0=2` fused MoE gate/up/swiglu & `IQ4_XS` down kernel, parallel 128-thread expert group builder, coalesced online-softmax `half4` GQA, fused `residual_rmsnorm`, `simdgroup_matrix` `64×32` `qmatmul` MMA, dedicated `Q8_0` `TILE_T=8` kernel).
 4. **Vulkan Backend Architecture Optimization** (software-ICD detection, `VkPipelineCache`, persistent fence & command buffer batching, descriptor reuse, 6 new GLSL `#version 450` shaders, keeping `OrchestratorInit`/`CapabilityRegistry` quant gates unchanged).
-5. **Correctness & Regression Suite** (`tests/test_p39_perf_intelligence.cpp`, full CTest on `METAL=ON` and `METAL=OFF`).
+5. **Correctness & Regression Suite** (`tests/hydroxl/test_p39_perf_intelligence.cpp`, full CTest on `METAL=ON` and `METAL=OFF`).
 6. **Controlled Benchmarks vs `llama.cpp` & Final Reports** (Metal + CPU, 1 warmup + 5 measured reps, `PHASE39_BENCHMARK_REPORT.md`, `PHASE39_IMPLEMENTATION_REPORT.md`, `docs/benchmarks/phase39_qwen30b_mac.json`, updated `docs/architecture.md`).
 
 ### Test Invariants to Preserve

@@ -78,7 +78,7 @@ Auditing `CollaborativeResourceManager`, `WorkloadPartitioner`, and `Collaborati
 | `src/colibri/ColibriEngine.cpp` | Checked `query_lower` (excluding `upstream_context`) for floating-point/quantization triggers and restricted GGUF/GQA metadata emission during collaborative runs (`!upstream_context.empty()`) to queries that explicitly ask about model/GGUF/GQA/attention/KV-cache metadata. |
 | `src/collaboration/ColibriVerifier.cpp` | Rejected off-topic GQA/GGUF model metadata claims into `ver.rejected_claims` when the user query does not ask about model architecture. |
 | `src/collaboration/ResultFusionEngine.cpp` | Filtered off-topic GQA/GGUF claims and unsubstantiated `"benchmark-verified"` / `"measured speedup"` claims (when `!t.output.benchmark_verified`) into `report.rejected_claims`; computed `VerificationLevel` and calibrated `overall_confidence` (`<= 0.65` on unresolved disagreements). |
-| `tests/test_p35_runtime_audit.cpp` & `tests/CMakeLists.txt` | Added 139th CTest target (`test_p35_runtime_audit`, 82 assertions across all 9 required audit categories). |
+| `tests/orchestration/test_p35_runtime_audit.cpp` & `tests/CMakeLists.txt` | Added 139th CTest target (`test_p35_runtime_audit`, 82 assertions across all 9 required audit categories). |
 
 ---
 

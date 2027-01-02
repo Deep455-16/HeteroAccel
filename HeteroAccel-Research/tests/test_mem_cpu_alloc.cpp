@@ -1,4 +1,4 @@
-﻿// tests/test_mem_cpu_alloc.cpp
+﻿// tests/memory/test_mem_cpu_alloc.cpp
 #include "mini_test.h"
 #include "mem/CPUAllocator.h"
 
