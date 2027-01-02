@@ -534,6 +534,11 @@ if(Python3_Interpreter_FOUND)
                 --cmake=${CMAKE_COMMAND} "--generator=${CMAKE_GENERATOR}" "--cxx=${CMAKE_CXX_COMPILER}")
         set_tests_properties(test_hydroxl_update_${_name} PROPERTIES TIMEOUT 600)
     endforeach()
+    # scripts/install.sh and scripts/install.ps1, with the same small program in real packages
+    add_test(NAME test_install_script
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/install/test_install.py
+            --old=$<TARGET_FILE:update_fixture_old> --new=$<TARGET_FILE:update_fixture_new> --fails=$<TARGET_FILE:update_fixture_fails>)
+    set_tests_properties(test_install_script PROPERTIES TIMEOUT 600)
 else()
     message(WARNING "Python 3 not found: the update integration tests are not registered.")
 endif()

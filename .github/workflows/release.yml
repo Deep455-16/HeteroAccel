@@ -88,8 +88,8 @@ jobs:
           cmake --build build --config Release --parallel 4 --target
           hydroxl-cli test_hydroxl_cli test_hydroxl_updater
           update_fixture_old update_fixture_new update_fixture_fails update_fixture_fails_when_installed
-      - name: Update tests
-        run: ctest --test-dir build -C Release -R "^test_hydroxl_(cli|updat)" --output-on-failure --no-tests=error
+      - name: Update and installer tests
+        run: ctest --test-dir build -C Release -R "^test_(hydroxl_(cli|updat)|install_script)" --output-on-failure --no-tests=error
       - name: Package
         run: |
           exe=build/hydroxl-cli

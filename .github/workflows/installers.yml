@@ -1,0 +1,88 @@
+# scripts/install.sh and scripts/install.ps1 on macOS, Linux and Windows, against a release on the runner itself:
+# install, version, install again, update, uninstall. Runs only when something changes that the installers depend on.
+name: Installers
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "scripts/install.*"
+      - "scripts/release_tool.py"
+      - "tests/install/**"
+      - "tests/update/**"
+      - "apps/hydroxl-cli/src/updater.*"
+      - "apps/hydroxl-cli/src/subprocess.*"
+      - ".github/workflows/installers.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "scripts/install.*"
+      - "scripts/release_tool.py"
+      - "tests/install/**"
+      - "tests/update/**"
+      - "apps/hydroxl-cli/src/updater.*"
+      - "apps/hydroxl-cli/src/subprocess.*"
+      - ".github/workflows/installers.yml"
+  workflow_dispatch:
+    inputs:
+      published:
+        description: "Also run the one-line install of the README with the newest published release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck --version && shellcheck scripts/install.sh
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { Install-Module PSScriptAnalyzer -Force -Scope CurrentUser }
+          $found = Invoke-ScriptAnalyzer -Path scripts/install.ps1
+          $found | Format-List RuleName, Severity, Line, Message
+          if ($found) { exit 1 }
+
+  test:
+    name: Installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-22.04, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DHETEROACCEL_ENABLE_VULKAN=OFF -DHETEROACCEL_ENABLE_CUDA=OFF
+      - name: Build the small test programs
+        run: cmake --build build --config Release --parallel 4 --target update_fixture_old update_fixture_new update_fixture_fails
+      - name: Test
+        run: ctest --test-dir build -C Release -R "^test_install_script$" --output-on-failure --no-tests=error
+
+  published:
+    name: Published release (${{ matrix.os }})
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.published }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, ubuntu-22.04, ubuntu-22.04-arm, windows-2022]
+    steps:
+      - name: macOS and Linux
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/scripts/install.sh" | sh
+          "$HOME/.local/bin/hydroxl" version
+          "$HOME/.local/bin/hydroxl" update --check
+      - name: Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          irm "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/main/scripts/install.ps1" | iex
+          hydroxl version
+          hydroxl update --check
